@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Errwise dedup verdicts",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdicts"],
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pair_id", "verdict", "reason"],
+        "properties": {
+          "pair_id": {
+            "type": "string",
+            "description": "The exact pair id from the request."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": ["same", "different", "unsure"],
+            "description": "same = one defect, different = two defects, unsure = evidence is not enough."
+          },
+          "reason": {
+            "type": "string",
+            "description": "One sentence that justifies the verdict."
+          }
+        }
+      }
+    }
+  }
+}

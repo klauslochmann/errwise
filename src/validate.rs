@@ -7,9 +7,11 @@ use crate::model::{Finding, ReviewInput};
 use crate::source::{safe_relative_path, Source, WorktreeSource};
 
 pub const FINDING_SCHEMA: &str = include_str!("../schemas/findings.schema.json");
+pub const DEDUP_SCHEMA: &str = include_str!("../schemas/dedup.schema.json");
 
 /// Validate a value against an embedded JSON schema and return the violations
-/// as human-readable strings.
+/// as human-readable strings. Shared by the finding submission and the dedup
+/// verdict contract.
 pub fn schema_violations(schema_text: &str, value: &Value) -> Result<Vec<String>> {
     let schema: Value = serde_json::from_str(schema_text).context("parse embedded JSON schema")?;
     let compiled = jsonschema::JSONSchema::compile(&schema)
@@ -22,6 +24,10 @@ pub fn schema_violations(schema_text: &str, value: &Value) -> Result<Vec<String>
 
 pub fn schema_errors(value: &Value) -> Result<Vec<String>> {
     schema_violations(FINDING_SCHEMA, value)
+}
+
+pub fn dedup_schema_errors(value: &Value) -> Result<Vec<String>> {
+    schema_violations(DEDUP_SCHEMA, value)
 }
 
 pub fn semantic_errors(

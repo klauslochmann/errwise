@@ -2,8 +2,9 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, build_request_with, endpoint, extract_payload, http_client, Completion, ProviderError,
-    ReviewProvider, SamplingOptions, SYSTEM_PROMPT,
+    api_key, build_request_for, build_request_with, endpoint, extract_payload,
+    extract_tool_payload, http_client, Completion, ProviderError, ReviewProvider, SamplingOptions,
+    ToolContract, SYSTEM_PROMPT,
 };
 use crate::model::ProviderKind;
 
@@ -46,6 +47,33 @@ impl OpenAiCompatible {
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
         self.send(body).await
+    }
+
+    /// Run one call under an arbitrary tool contract. The same transport, key
+    /// and sampling policy as a review call, but a different system prompt and
+    /// tool: this is how the dedup adjudication reaches the model without ever
+    /// gaining the ability to submit a finding.
+    ///
+    /// Deliberately not named `submit_contract`: that is the trait method, and
+    /// an inherent method would shadow the trait only for concrete calls, not
+    /// for calls through `&dyn ReviewProvider`.
+    async fn submit_via_contract(
+        &self,
+        contract: &ToolContract,
+        user_prompt: &str,
+    ) -> Result<Completion, ProviderError> {
+        let body = build_request_for(
+            self.kind,
+            &self.model,
+            contract,
+            user_prompt,
+            self.max_output_tokens,
+            Some(&self.sampling),
+        )
+        .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        let value = self.post(body).await?;
+        let payload = extract_tool_payload(&value, contract.tool_name)?;
+        Ok(Self::completion(value, payload, &self.model))
     }
 
     async fn send(&self, body: Value) -> Result<Completion, ProviderError> {
@@ -93,6 +121,14 @@ impl OpenAiCompatible {
 impl ReviewProvider for OpenAiCompatible {
     async fn submit(&self, user_prompt: &str) -> Result<Completion, ProviderError> {
         self.submit_inner(user_prompt).await
+    }
+
+    async fn submit_contract(
+        &self,
+        contract: &ToolContract,
+        user_prompt: &str,
+    ) -> Result<Completion, ProviderError> {
+        self.submit_via_contract(contract, user_prompt).await
     }
 
     fn name(&self) -> &'static str {

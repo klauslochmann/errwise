@@ -15,6 +15,11 @@ use crate::validate::FINDING_SCHEMA;
 
 pub const TOOL_NAME: &str = "submit_findings";
 pub const SYSTEM_PROMPT: &str = include_str!("../../prompts/system.md");
+/// The second, independent model contract: identity of two findings, never
+/// severity. Kept in its own tool so a dedup call can never submit a finding.
+pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
+pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
+pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
 #[derive(Debug, Clone)]
@@ -176,10 +181,14 @@ impl ProviderError {
     }
 
     pub fn missing_tool_call(response: &Value) -> Self {
+        Self::missing_tool_call_for(response, TOOL_NAME)
+    }
+
+    pub fn missing_tool_call_for(response: &Value, tool_name: &str) -> Self {
         Self {
             kind: ProviderErrorKind::MissingToolCall,
             message: format!(
-                "provider did not call {TOOL_NAME}; refusing to parse free-form output"
+                "provider did not call {tool_name}; refusing to parse free-form output"
             ),
             http_status: None,
             response: Some(response.clone()),
@@ -222,10 +231,32 @@ pub trait ReviewProvider: Send + Sync {
     async fn submit(&self, user_prompt: &str) -> Result<Completion, ProviderError>;
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
+
+    /// Run one call under an explicit tool contract. Providers that only know
+    /// the finding submission tool keep the default, which fails loudly rather
+    /// than silently reusing the wrong tool.
+    async fn submit_contract(
+        &self,
+        contract: &ToolContract,
+        user_prompt: &str,
+    ) -> Result<Completion, ProviderError> {
+        let _ = (contract, user_prompt);
+        Err(ProviderError::request(format!(
+            "provider {} does not support the {} contract",
+            self.name(),
+            contract.tool_name
+        )))
+    }
 }
 
 pub fn tool_parameters() -> Result<Value> {
-    let mut schema: Value = serde_json::from_str(FINDING_SCHEMA)?;
+    schema_parameters(FINDING_SCHEMA)
+}
+
+/// Strip the documentation-only keys from an embedded JSON schema so it can be
+/// used as the `parameters` object of a tool definition.
+fn schema_parameters(schema_text: &str) -> Result<Value> {
+    let mut schema: Value = serde_json::from_str(schema_text)?;
     if let Some(object) = schema.as_object_mut() {
         object.remove("$schema");
         object.remove("title");
@@ -233,16 +264,57 @@ pub fn tool_parameters() -> Result<Value> {
     Ok(schema)
 }
 
-pub fn openai_tools() -> Result<Value> {
-    Ok(json!([{
+/// One tool call, fully described: which system prompt frames it, which tool the
+/// model must call, and the schema its arguments must satisfy.
+///
+/// A contract is data, not behaviour, so the same provider can serve the finding
+/// submission and the dedup adjudication without either borrowing the other's
+/// tool. A dedup call cannot submit a finding because the finding tool is not in
+/// its request at all.
+#[derive(Debug, Clone)]
+pub struct ToolContract {
+    pub system_prompt: &'static str,
+    pub tool_name: &'static str,
+    pub description: &'static str,
+    pub parameters: Value,
+}
+
+pub fn findings_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: SYSTEM_PROMPT,
+        tool_name: TOOL_NAME,
+        description: "Submit evidence-backed error-handling findings. Never assign severity.",
+        parameters: tool_parameters()?,
+    })
+}
+
+pub fn dedup_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: DEDUP_SYSTEM_PROMPT,
+        tool_name: DEDUP_TOOL_NAME,
+        description: "Report one identity verdict per finding pair. Never assign severity.",
+        parameters: schema_parameters(DEDUP_SCHEMA)?,
+    })
+}
+
+fn tools_for(contract: &ToolContract) -> Value {
+    json!([{
         "type": "function",
         "function": {
-            "name": TOOL_NAME,
-            "description": "Submit evidence-backed error-handling findings. Never assign severity.",
+            "name": contract.tool_name,
+            "description": contract.description,
             "strict": true,
-            "parameters": tool_parameters()?
+            "parameters": contract.parameters.clone()
         }
-    }]))
+    }])
+}
+
+fn forced_tool_choice_for(contract: &ToolContract) -> Value {
+    json!({"type": "function", "function": {"name": contract.tool_name}})
+}
+
+pub fn openai_tools() -> Result<Value> {
+    Ok(tools_for(&findings_contract()?))
 }
 
 pub fn forced_tool_choice() -> Value {
@@ -250,12 +322,19 @@ pub fn forced_tool_choice() -> Value {
 }
 
 pub fn extract_payload(response: &Value) -> Result<Value, ProviderError> {
+    extract_tool_payload(response, TOOL_NAME)
+}
+
+/// Pull the arguments of the named tool call out of a response. Any other tool
+/// call is ignored, so a provider that answers with the wrong tool is a typed
+/// `MissingToolCall` error rather than silently accepted output.
+pub fn extract_tool_payload(response: &Value, tool_name: &str) -> Result<Value, ProviderError> {
     let message = response.pointer("/choices/0/message").ok_or_else(|| {
         ProviderError::invalid_response(response, "provider response has no choices[0].message")
     })?;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in tool_calls {
-            if call.pointer("/function/name").and_then(Value::as_str) == Some(TOOL_NAME) {
+            if call.pointer("/function/name").and_then(Value::as_str) == Some(tool_name) {
                 let arguments = call
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
@@ -274,7 +353,7 @@ pub fn extract_payload(response: &Value) -> Result<Value, ProviderError> {
             }
         }
     }
-    Err(ProviderError::missing_tool_call(response))
+    Err(ProviderError::missing_tool_call_for(response, tool_name))
 }
 
 pub fn build_request(
@@ -292,6 +371,46 @@ pub fn build_request(
         max_output_tokens,
         None,
     )
+}
+
+/// Build a request for an explicit tool contract, so a second kind of call
+/// (dedup adjudication) can reuse the provider without inheriting the finding
+/// submission tool.
+pub fn build_request_for(
+    kind: ProviderKind,
+    model: &str,
+    contract: &ToolContract,
+    user_prompt: &str,
+    max_output_tokens: u32,
+    sampling: Option<&SamplingOptions>,
+) -> Result<Value> {
+    let mut request = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": contract.system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
+        "tools": tools_for(contract),
+        "tool_choice": forced_tool_choice_for(contract),
+        "parallel_tool_calls": false,
+    });
+    match kind {
+        ProviderKind::Openai => {
+            request["max_completion_tokens"] = json!(max_output_tokens);
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, false);
+            }
+        }
+        ProviderKind::Openrouter => {
+            request["max_tokens"] = json!(max_output_tokens);
+            request["temperature"] = json!(sampling.and_then(|s| s.temperature).unwrap_or(0.0));
+            request["provider"] = json!({"require_parameters": true});
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, true);
+            }
+        }
+    }
+    Ok(request)
 }
 
 /// Sampling and routing controls that a stability experiment needs to hold
@@ -454,6 +573,63 @@ mod tests {
         assert_eq!(request["provider"]["allow_fallbacks"], false);
         assert_eq!(request["provider"]["require_parameters"], true);
         assert_eq!(request["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn the_dedup_contract_replaces_the_submission_tool_entirely() {
+        let contract = dedup_contract().unwrap();
+        assert_eq!(contract.tool_name, DEDUP_TOOL_NAME);
+        assert_ne!(contract.tool_name, TOOL_NAME);
+        let request = build_request_for(
+            ProviderKind::Openrouter,
+            "deepseek/test",
+            &contract,
+            "u",
+            100,
+            None,
+        )
+        .unwrap();
+        // The finding tool must not be reachable from a dedup call: the model
+        // gets exactly one tool, and it is the verdict tool.
+        assert_eq!(request["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(request["tools"][0]["function"]["name"], DEDUP_TOOL_NAME);
+        assert_eq!(request["tool_choice"]["function"]["name"], DEDUP_TOOL_NAME);
+        // The system prompt is the dedup one, not the finding one.
+        assert_ne!(
+            request["messages"][0]["content"].as_str().unwrap(),
+            SYSTEM_PROMPT
+        );
+        assert!(request["tools"][0]["function"]["parameters"]
+            .get("$schema")
+            .is_none());
+        assert_eq!(
+            request["tools"][0]["function"]["parameters"]["properties"]["verdicts"]["type"],
+            "array"
+        );
+    }
+
+    #[test]
+    fn a_dedup_call_extracts_its_own_tool_and_ignores_the_finding_tool() {
+        // A provider that answers a dedup call with the finding tool is wrong:
+        // the arguments of the other tool must never be accepted as verdicts.
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": TOOL_NAME, "arguments": "{\"findings\":[]}"}}
+            ]}}]
+        });
+        let error = extract_tool_payload(&response, DEDUP_TOOL_NAME).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MissingToolCall);
+        assert!(error.message.contains(DEDUP_TOOL_NAME));
+
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": DEDUP_TOOL_NAME, "arguments": "{\"verdicts\":[]}"}}
+            ]}}]
+        });
+        assert_eq!(
+            extract_tool_payload(&response, DEDUP_TOOL_NAME).unwrap(),
+            serde_json::json!({"verdicts": []})
+        );
     }
 
     #[test]

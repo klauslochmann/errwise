@@ -17,6 +17,13 @@ use crate::providers::{
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors, semantic_errors_with_source, DiffScope};
 
+pub mod multi;
+
+pub use multi::{
+    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,
+    RunSummary,
+};
+
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub repo: PathBuf,

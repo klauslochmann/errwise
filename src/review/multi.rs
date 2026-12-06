@@ -1,0 +1,2452 @@
+//! Multi-run review with union and deduplication.
+//!
+//! A single LLM review is not reproducible: which defects are found varies
+//! between identical runs, even though the priorities assigned to a given
+//! finding are stable. Running the review several times and taking the union of
+//! the findings removes most of that detection variance, at the cost of
+//! duplicates: the same defect reappears in several runs with a drifted line
+//! range and a reworded message.
+//!
+//! Deduplication therefore decides identity only — "are these two findings the
+//! same defect?" — and never severity. The priorities still come from
+//! `Policy::score`, which is deterministic, so the product claim ("Findings can
+//! vary. Priorities don't.") survives the union step unchanged.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::model::{Evidence, Facts, Finding, ReviewInput, ScoredReport};
+use crate::policy::Policy;
+use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
+use crate::validate::dedup_schema_errors;
+
+use super::{
+    finding_record, write_json, ProgressReport, ReviewOptions, ReviewOutcome, Reviewer,
+    RunEnvironment,
+};
+
+/// Runs per review when the caller does not ask for a specific count.
+pub const DEFAULT_RUNS: usize = 3;
+/// Line window used to propose candidate pairs for adjudication.
+pub const DEFAULT_DEDUP_WINDOW: usize = 15;
+/// Candidate pairs per adjudication call.
+pub const DEFAULT_DEDUP_BATCH: usize = 40;
+
+/// How the union of several runs is deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DedupMode {
+    /// Adjudicate candidate pairs with an LLM. Falls back to `exact` when the
+    /// adjudication call cannot be completed.
+    Llm,
+    /// Merge only findings with an identical fingerprint. No model call.
+    Exact,
+    /// Do not merge at all; keep every run's findings side by side.
+    Off,
+}
+
+#[derive(Debug, Clone)]
+pub struct DedupOptions {
+    pub mode: DedupMode,
+    /// Line window (inclusive) within which two findings in the same file are
+    /// proposed as a candidate pair.
+    pub window: usize,
+    /// Candidate pairs per adjudication call.
+    pub batch: usize,
+    /// Verdict cache. Reusing the same path lets a repeated review inherit
+    /// earlier decisions instead of re-rolling them.
+    pub cache_path: Option<PathBuf>,
+}
+
+impl Default for DedupOptions {
+    fn default() -> Self {
+        Self {
+            mode: DedupMode::Llm,
+            window: DEFAULT_DEDUP_WINDOW,
+            batch: DEFAULT_DEDUP_BATCH,
+            cache_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiReviewOptions {
+    pub review: ReviewOptions,
+    pub runs: usize,
+    pub dedup: DedupOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub index: usize,
+    pub directory: String,
+    pub status: String,
+    pub findings: usize,
+    pub priorities: BTreeMap<String, usize>,
+    pub blocking: bool,
+    pub exit_code: i32,
+    pub duration_ms: u128,
+    pub units: usize,
+    pub protocol_retries: usize,
+    pub repair_attempts: usize,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DedupReport {
+    /// `llm`, `exact`, `fallback` or `off`.
+    pub status: String,
+    pub requested: String,
+    pub window: usize,
+    pub batch: usize,
+    pub candidates: usize,
+    pub batches: usize,
+    pub calls: usize,
+    /// Raw `usage` object of every adjudication call, in call order. A call that
+    /// was billed but rejected — an unparseable answer, a transport failure — is
+    /// kept here too, so the cost of the dedup step is never silently dropped.
+    /// Without this the review cost is visible and the dedup cost is not.
+    pub usage: Vec<Value>,
+    pub cache_hits: usize,
+    pub same: usize,
+    pub different: usize,
+    pub unsure: usize,
+    /// Findings removed by merging.
+    pub merged_away: usize,
+    pub clusters: usize,
+    pub model: String,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiRunReport {
+    pub tool: String,
+    pub version: String,
+    pub status: String,
+    pub mode: String,
+    pub runs_requested: usize,
+    pub runs_completed: usize,
+    pub runs_failed: usize,
+    pub runs_blocking: usize,
+    pub findings_union: usize,
+    pub findings_total_across_runs: usize,
+    pub findings_per_run: Vec<usize>,
+    pub blocking: bool,
+    pub exit_code: i32,
+    pub duration_ms: u128,
+    pub dedup: DedupReport,
+    /// SHA-256 over the union findings and the effective policy: the identity of
+    /// the reviewed input, so two aggregates can be compared without diffing
+    /// every finding by hand.
+    pub input_fingerprint: String,
+    /// Environment of the first completed run. Every run shares it, and the
+    /// individual run reports are listed below.
+    #[serde(flatten)]
+    pub environment: RunEnvironment,
+    pub run_reports: Vec<RunSummary>,
+}
+
+pub struct MultiReviewOutcome {
+    pub report: ScoredReport,
+    pub union: ReviewInput,
+    pub runs: Vec<ReviewOutcome>,
+    pub run: MultiRunReport,
+}
+
+pub struct MultiReviewer<'a> {
+    provider: &'a dyn ReviewProvider,
+    dedup_provider: Option<&'a dyn ReviewProvider>,
+}
+
+impl<'a> MultiReviewer<'a> {
+    pub fn new(provider: &'a dyn ReviewProvider) -> Self {
+        Self {
+            provider,
+            dedup_provider: None,
+        }
+    }
+
+    /// Use a different model for the dedup adjudication than for the review.
+    pub fn with_dedup_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.dedup_provider = Some(provider);
+        self
+    }
+
+    pub async fn run(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
+        let started = Instant::now();
+        let output = options.review.output_dir.clone();
+        std::fs::create_dir_all(&output)
+            .with_context(|| format!("create output directory {}", output.display()))?;
+        clean_stale(&output)?;
+
+        let runs = options.runs.max(1);
+        let mut outcomes: Vec<ReviewOutcome> = Vec::new();
+        let mut summaries: Vec<RunSummary> = Vec::new();
+        let mut failures: Vec<(usize, String)> = Vec::new();
+
+        for index in 1..=runs {
+            let run_dir = output.join(format!("run-{index}"));
+            let mut run_options = options.review.clone();
+            run_options.output_dir = run_dir.clone();
+            write_progress(
+                options,
+                &output,
+                "running",
+                summaries.len(),
+                runs,
+                summaries.iter().map(|summary| summary.findings).sum(),
+                None,
+                started,
+            )?;
+            eprintln!("errwise: run {index}/{runs} started");
+            match Reviewer::new(self.provider).run(&run_options).await {
+                Ok(outcome) => {
+                    let counts = outcome.report.counts();
+                    summaries.push(RunSummary {
+                        index,
+                        directory: format!("run-{index}"),
+                        status: outcome.run.status.clone(),
+                        findings: outcome.report.findings.len(),
+                        priorities: priority_map(&outcome.report),
+                        blocking: outcome.run.blocking,
+                        exit_code: outcome.run.exit_code,
+                        duration_ms: outcome.run.duration_ms,
+                        units: outcome.run.units,
+                        protocol_retries: outcome.run.protocol_retries,
+                        repair_attempts: outcome.run.repair_attempts,
+                        model: outcome.run.model.clone(),
+                        error: None,
+                    });
+                    eprintln!(
+                        "errwise: run {index}/{runs} complete: {} finding(s) (P0 {}, P1 {}, P2 {}, P3 {})",
+                        outcome.report.findings.len(),
+                        counts[0],
+                        counts[1],
+                        counts[2],
+                        counts[3]
+                    );
+                    outcomes.push(outcome);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    eprintln!("errwise: run {index}/{runs} failed: {message}");
+                    summaries.push(RunSummary {
+                        index,
+                        directory: format!("run-{index}"),
+                        status: "error".into(),
+                        findings: 0,
+                        priorities: BTreeMap::new(),
+                        blocking: false,
+                        exit_code: 2,
+                        duration_ms: 0,
+                        units: 0,
+                        protocol_retries: 0,
+                        repair_attempts: 0,
+                        model: String::new(),
+                        error: Some(message.clone()),
+                    });
+                    failures.push((index, message));
+                }
+            }
+        }
+
+        if outcomes.is_empty() {
+            let detail = failures
+                .iter()
+                .map(|(index, message)| format!("run {index}: {message}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            write_json(
+                &output.join("error.json"),
+                &json!({
+                    "status": "error",
+                    "stage": "multi_run",
+                    "message": format!("all {runs} run(s) failed: {detail}"),
+                    "runs_failed": failures.len(),
+                }),
+            )?;
+            write_progress(
+                options,
+                &output,
+                "error",
+                summaries.len(),
+                runs,
+                0,
+                Some(format!("all {runs} run(s) failed")),
+                started,
+            )?;
+            anyhow::bail!("all {runs} run(s) failed: {detail}");
+        }
+
+        let policy = Policy::load(options.review.policy_path.as_deref())?;
+        let runs_total = outcomes.len();
+        let (union_input, dedup_report, run_runs) = self
+            .build_union(options, &outcomes, runs_total, &output)
+            .await?;
+
+        let mut report = policy.score(&union_input);
+        let baseline_diff = match &options.review.baseline_path {
+            Some(path) if path.is_file() => {
+                Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
+            }
+            Some(path) => {
+                eprintln!(
+                    "errwise: baseline {} does not exist; all findings are new",
+                    path.display()
+                );
+                None
+            }
+            None => None,
+        };
+        let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
+        let exit_code = if blocking { 1 } else { 0 };
+
+        let environment = outcomes[0].run.environment.clone();
+        let input_fingerprint = super::fingerprint_input(&union_input, &policy)?;
+        let run = MultiRunReport {
+            tool: "errwise".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            status: "ok".into(),
+            mode: outcomes[0].run.mode.clone(),
+            runs_requested: runs,
+            runs_completed: runs_total,
+            runs_failed: failures.len(),
+            runs_blocking: summaries.iter().filter(|summary| summary.blocking).count(),
+            findings_union: report.findings.len(),
+            findings_total_across_runs: summaries.iter().map(|summary| summary.findings).sum(),
+            findings_per_run: summaries.iter().map(|summary| summary.findings).collect(),
+            blocking,
+            exit_code,
+            duration_ms: started.elapsed().as_millis(),
+            dedup: dedup_report,
+            input_fingerprint,
+            environment,
+            run_reports: summaries,
+        };
+
+        write_union_artifacts(
+            &output,
+            &union_input,
+            &report,
+            &run,
+            baseline_diff.as_ref(),
+            &run_runs,
+        )?;
+        write_json(
+            &output.join("runs.json"),
+            &json!({ "runs": run.run_reports }),
+        )?;
+        write_progress(
+            options,
+            &output,
+            "ok",
+            runs_total,
+            runs,
+            report.findings.len(),
+            None,
+            started,
+        )?;
+
+        Ok(MultiReviewOutcome {
+            report,
+            union: union_input,
+            runs: outcomes,
+            run,
+        })
+    }
+
+    /// Merge the findings of every completed run into one union, deduplicated
+    /// according to `options.dedup`. Returns the union, the dedup report and the
+    /// run index set of every merged finding.
+    async fn build_union(
+        &self,
+        options: &MultiReviewOptions,
+        outcomes: &[ReviewOutcome],
+        runs_total: usize,
+        output: &Path,
+    ) -> Result<(ReviewInput, DedupReport, BTreeMap<String, BTreeSet<usize>>)> {
+        let mut entries: Vec<UnionEntry> = Vec::new();
+        for (offset, outcome) in outcomes.iter().enumerate() {
+            for finding in &outcome.raw.findings {
+                entries.push(UnionEntry {
+                    finding: finding.clone(),
+                    runs: BTreeSet::from([offset + 1]),
+                });
+            }
+        }
+        sort_entries(&mut entries);
+
+        let exact = exact_clusters(&entries);
+        let (clusters, report) = match options.dedup.mode {
+            DedupMode::Off => (
+                entries.iter().map(|_| None).collect::<Vec<_>>(),
+                DedupReport::disabled(DedupMode::Off),
+            ),
+            DedupMode::Exact => (exact, DedupReport::disabled(DedupMode::Exact)),
+            DedupMode::Llm => self.adjudicate(options, &entries, &exact, output).await,
+        };
+
+        let runs_seen = merged_runs(&entries, &clusters);
+        let mut merged = merge_clusters(&entries, &clusters);
+        merged.sort_by(|a, b| {
+            (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
+                &b.path,
+                b.line_start,
+                b.line_end,
+                b.pattern_id,
+            ))
+        });
+
+        let mut report = report;
+        report.merged_away = entries.len().saturating_sub(merged.len());
+        report.clusters = merged.len();
+        let _ = runs_total;
+        write_json(&output.join("dedup-report.json"), &report)?;
+        Ok((ReviewInput { findings: merged }, report, runs_seen))
+    }
+
+    /// Adjudicate candidate pairs with the model, with an exact-key fallback.
+    async fn adjudicate(
+        &self,
+        options: &MultiReviewOptions,
+        entries: &[UnionEntry],
+        exact: &[Option<usize>],
+        output: &Path,
+    ) -> (Vec<Option<usize>>, DedupReport) {
+        let candidates = candidate_pairs(entries, options.dedup.window);
+        let provider = self.dedup_provider.unwrap_or(self.provider);
+        let mut report = DedupReport::disabled(DedupMode::Llm);
+        report.model = provider.model().to_string();
+        report.candidates = candidates.len();
+        if candidates.is_empty() {
+            return (exact.to_vec(), report);
+        }
+        let contract = match dedup_contract() {
+            Ok(contract) => contract,
+            Err(error) => {
+                report.status = "fallback".into();
+                report.reason = Some(format!("dedup contract is unavailable: {error:#}"));
+                return (exact.to_vec(), report);
+            }
+        };
+
+        let cache_path = options
+            .dedup
+            .cache_path
+            .clone()
+            .unwrap_or_else(|| output.join("dedup-cache.jsonl"));
+        let mut cache = load_cache(&cache_path);
+
+        let mut audit: Vec<Value> = Vec::new();
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let batch_size = options.dedup.batch.max(1);
+        for (batch_index, chunk) in candidates.chunks(batch_size).enumerate() {
+            let mut pending: Vec<(usize, usize)> = Vec::new();
+            for (i, j) in chunk {
+                let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
+                match cache.get(&key) {
+                    Some(hit) => {
+                        report.cache_hits += 1;
+                        if hit.verdict == "same" {
+                            edges.push((*i, *j));
+                        }
+                        audit.push(audit_line(
+                            entries,
+                            *i,
+                            *j,
+                            &hit.verdict,
+                            hit.reason.clone(),
+                            &report.model,
+                            &report.prompt_sha256,
+                            &report.schema_sha256,
+                            batch_index,
+                            "cache",
+                        ));
+                    }
+                    None => pending.push((*i, *j)),
+                }
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            report.batches += 1;
+            let mut calls = 0usize;
+            let mut batch_usage: Vec<Value> = Vec::new();
+            match self
+                .call_adjudication(
+                    provider,
+                    &contract,
+                    entries,
+                    &pending,
+                    &mut calls,
+                    &mut batch_usage,
+                )
+                .await
+            {
+                Ok(verdicts) => {
+                    report.calls += calls;
+                    report.usage.extend(batch_usage);
+                    for ((i, j), (verdict, reason)) in pending.iter().zip(verdicts) {
+                        let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
+                        cache.insert(
+                            key,
+                            CacheEntry {
+                                verdict: verdict.clone(),
+                                reason: reason.clone(),
+                            },
+                        );
+                        if verdict == "same" {
+                            edges.push((*i, *j));
+                        }
+                        audit.push(audit_line(
+                            entries,
+                            *i,
+                            *j,
+                            &verdict,
+                            reason,
+                            &report.model,
+                            &report.prompt_sha256,
+                            &report.schema_sha256,
+                            batch_index,
+                            "llm",
+                        ));
+                    }
+                }
+                Err(error) => {
+                    report.status = "fallback".into();
+                    // The rejected attempts were billed too: a repair that never
+                    // arrived still consumed tokens, so both the count and the
+                    // usage of this batch stay in the report.
+                    report.calls += calls;
+                    report.usage.extend(batch_usage);
+                    report.reason = Some(format!(
+                        "adjudication failed, fell back to exact keys: {error:#}"
+                    ));
+                    eprintln!("errwise: dedup fell back to exact keys: {error:#}");
+                    return (exact.to_vec(), report);
+                }
+            }
+        }
+
+        for line in &audit {
+            match line["verdict"].as_str().unwrap_or_default() {
+                "same" => report.same += 1,
+                "different" => report.different += 1,
+                _ => report.unsure += 1,
+            }
+        }
+        save_cache(&cache_path, &cache).ok();
+
+        // Union-find over the `same` edges. `unsure` is deliberately not an
+        // edge: a wrong merge hides a finding, a missed merge only adds one.
+        let clusters = components(entries.len(), &edges);
+        write_audit(output, &audit, entries, &clusters).ok();
+        (clusters, report)
+    }
+
+    async fn call_adjudication(
+        &self,
+        provider: &dyn ReviewProvider,
+        contract: &ToolContract,
+        entries: &[UnionEntry],
+        pairs: &[(usize, usize)],
+        calls: &mut usize,
+        usage: &mut Vec<Value>,
+    ) -> Result<Vec<(String, String)>> {
+        let prompt = adjudication_prompt(entries, pairs);
+        let mut attempt_prompt = prompt.clone();
+        for attempt in 0..2 {
+            let completion = match provider.submit_contract(contract, &attempt_prompt).await {
+                Ok(completion) => completion,
+                Err(error) => {
+                    // A transport failure can still be billed (for example a
+                    // truncated tool call), so its usage is kept as well.
+                    *calls += 1;
+                    if let Some(reported) = error.usage.clone() {
+                        usage.push(*reported);
+                    }
+                    return Err(anyhow::anyhow!("{error}"));
+                }
+            };
+            // Record the usage before inspecting the payload: a billed call
+            // whose answer is rejected still costs money.
+            *calls += 1;
+            if let Some(reported) = completion.usage.clone() {
+                usage.push(reported);
+            }
+            match parse_verdicts(&completion.payload, pairs) {
+                Ok(verdicts) => return Ok(verdicts),
+                Err(error) => {
+                    if attempt == 1 {
+                        anyhow::bail!("{error}");
+                    }
+                    attempt_prompt = format!(
+                        "{prompt}\n\nThe previous answer was rejected: {error}\nReturn one verdict for every pair id, using the exact ids above.\n"
+                    );
+                }
+            }
+        }
+        unreachable!("loop either returns or bails")
+    }
+}
+
+struct UnionEntry {
+    finding: Finding,
+    runs: BTreeSet<usize>,
+}
+
+fn sort_entries(entries: &mut [UnionEntry]) {
+    entries.sort_by(|a, b| {
+        (
+            &a.finding.path,
+            a.finding.line_start,
+            a.finding.line_end,
+            a.finding.pattern_id,
+        )
+            .cmp(&(
+                &b.finding.path,
+                b.finding.line_start,
+                b.finding.line_end,
+                b.finding.pattern_id,
+            ))
+    });
+}
+
+fn priority_map(report: &ScoredReport) -> BTreeMap<String, usize> {
+    let counts = report.counts();
+    BTreeMap::from([
+        ("P0".to_string(), counts[0]),
+        ("P1".to_string(), counts[1]),
+        ("P2".to_string(), counts[2]),
+        ("P3".to_string(), counts[3]),
+    ])
+}
+
+/// Findings sharing a path and (overlapping or near) line ranges.
+fn candidate_pairs(entries: &[UnionEntry], window: usize) -> Vec<(usize, usize)> {
+    let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        by_path
+            .entry(entry.finding.path.as_str())
+            .or_default()
+            .push(index);
+    }
+    let mut pairs = Vec::new();
+    for indexes in by_path.values() {
+        for (position, i) in indexes.iter().enumerate() {
+            for j in indexes.iter().skip(position + 1) {
+                let a = &entries[*i].finding;
+                let b = &entries[*j].finding;
+                if a.pattern_id == b.pattern_id || ranges_within(a, b, window) {
+                    pairs.push((*i, *j));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// `true` when the two ranges overlap or are at most `window` lines apart.
+fn ranges_within(a: &Finding, b: &Finding, window: usize) -> bool {
+    let gap = if a.line_end < b.line_start {
+        b.line_start - a.line_end
+    } else {
+        a.line_start.saturating_sub(b.line_end)
+    };
+    gap <= window
+}
+
+/// Merge only findings with an identical fingerprint.
+fn exact_clusters(entries: &[UnionEntry]) -> Vec<Option<usize>> {
+    let mut first: BTreeMap<String, usize> = BTreeMap::new();
+    let mut clusters = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let fingerprint = entry.finding.fingerprint();
+        let root = *first.entry(fingerprint).or_insert(index);
+        clusters.push((root != index).then_some(root));
+    }
+    clusters
+}
+
+/// Union-find over the accepted `same` edges.
+fn components(len: usize, edges: &[(usize, usize)]) -> Vec<Option<usize>> {
+    let mut parent: Vec<usize> = (0..len).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for (i, j) in edges {
+        let (ri, rj) = (find(&mut parent, *i), find(&mut parent, *j));
+        if ri != rj {
+            parent[ri.max(rj)] = ri.min(rj);
+        }
+    }
+    (0..len)
+        .map(|index| {
+            let root = find(&mut parent, index);
+            (root != index).then_some(root)
+        })
+        .collect()
+}
+
+/// Turn the cluster assignment into merged findings.
+fn merge_clusters(entries: &[UnionEntry], clusters: &[Option<usize>]) -> Vec<Finding> {
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut merged = Vec::new();
+    for members in groups.values() {
+        if members.len() == 1 {
+            merged.push(entries[members[0]].finding.clone());
+        } else {
+            merged.push(merge_group(entries, members));
+        }
+    }
+    merged
+}
+
+fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
+    // Deterministic order: by anchor, so the representative never depends on the
+    // order in which the runs happened to finish.
+    let mut ordered = members.to_vec();
+    ordered.sort_by(|a, b| {
+        let (a, b) = (&entries[*a].finding, &entries[*b].finding);
+        (a.line_start, a.line_end, a.pattern_id).cmp(&(b.line_start, b.line_end, b.pattern_id))
+    });
+
+    // Line range: the most frequently reported exact range, tie to the smallest.
+    let mut range_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for index in &ordered {
+        let finding = &entries[*index].finding;
+        *range_counts
+            .entry((finding.line_start, finding.line_end))
+            .or_default() += 1;
+    }
+    let (line_start, line_end) = range_counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(range, _)| *range)
+        .unwrap_or_else(|| {
+            let finding = &entries[ordered[0]].finding;
+            (finding.line_start, finding.line_end)
+        });
+
+    // Pattern: most frequent, tie to the lowest pattern id.
+    let mut pattern_counts: BTreeMap<crate::model::PatternId, usize> = BTreeMap::new();
+    for index in &ordered {
+        *pattern_counts
+            .entry(entries[*index].finding.pattern_id)
+            .or_default() += 1;
+    }
+    let pattern_id = pattern_counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(pattern, _)| *pattern)
+        .unwrap_or(entries[ordered[0]].finding.pattern_id);
+
+    let representative = &entries[ordered[0]].finding;
+    Finding {
+        pattern_id,
+        path: representative.path.clone(),
+        line_start,
+        line_end,
+        facts: merge_facts(&ordered, entries),
+        evidence: merge_evidence(&ordered, entries),
+        message: representative.message.clone(),
+        suggestion: ordered
+            .iter()
+            .find_map(|index| entries[*index].finding.suggestion.clone()),
+        confidence: ordered
+            .iter()
+            .map(|index| entries[*index].finding.confidence)
+            .fold(f64::MIN, f64::max),
+    }
+}
+
+/// Majority vote per fact field. A tie resolves to `unknown`: the merged finding
+/// must not look more certain than its sources.
+fn merge_facts(ordered: &[usize], entries: &[UnionEntry]) -> Facts {
+    const FIELDS: [&str; 8] = [
+        "failure_point",
+        "failure_effect",
+        "data_class",
+        "blast_radius",
+        "exposure",
+        "test_covers_path",
+        "observability",
+        "recoverability",
+    ];
+    let values: Vec<Value> = ordered
+        .iter()
+        .map(|index| serde_json::to_value(&entries[*index].finding.facts).unwrap_or(Value::Null))
+        .collect();
+    let mut merged = serde_json::Map::new();
+    for field in FIELDS {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for value in &values {
+            let key = match value.get(field) {
+                Some(Value::Bool(true)) => "true".to_string(),
+                Some(Value::Bool(false)) => "false".to_string(),
+                Some(Value::String(text)) => text.clone(),
+                _ => continue,
+            };
+            *counts.entry(key).or_default() += 1;
+        }
+        let best = counts.values().copied().max().unwrap_or(0);
+        let mut winners: Vec<&String> = counts
+            .iter()
+            .filter(|(_, count)| **count == best)
+            .map(|(key, _)| key)
+            .collect();
+        winners.sort();
+        // A majority wins; a tie resolves to `unknown`, never to one of the
+        // tied values: a merged finding must not look more certain than its
+        // sources, and a tie is exactly the case where the sources disagree.
+        let chosen = if winners.len() == 1 {
+            winners[0].clone()
+        } else {
+            "unknown".to_string()
+        };
+        merged.insert(field.to_string(), Value::String(chosen));
+    }
+    serde_json::from_value(Value::Object(merged))
+        .unwrap_or_else(|_| entries[ordered[0]].finding.facts.clone())
+}
+
+/// Union of the evidence, deduplicated and ordered.
+fn merge_evidence(ordered: &[usize], entries: &[UnionEntry]) -> Vec<Evidence> {
+    let mut seen: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let mut evidence = Vec::new();
+    for index in ordered {
+        for item in &entries[*index].finding.evidence {
+            let key = (item.path.clone(), item.line, item.quote.clone());
+            if seen.insert(key) {
+                evidence.push(item.clone());
+            }
+        }
+    }
+    evidence.sort_by(|a, b| (&a.path, a.line, &a.quote).cmp(&(&b.path, b.line, &b.quote)));
+    evidence
+}
+
+/// Runs that reported each merged finding, keyed by the merged fingerprint.
+///
+/// Keyed by the merged anchor, not by the cluster root: the union findings are
+/// sorted before they are written, so a positional lookup would only line up by
+/// accident.
+fn merged_runs(
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut result = BTreeMap::new();
+    for members in groups.values() {
+        let mut runs = BTreeSet::new();
+        for index in members {
+            runs.extend(entries[*index].runs.iter().copied());
+        }
+        let merged = if members.len() == 1 {
+            entries[members[0]].finding.clone()
+        } else {
+            merge_group(entries, members)
+        };
+        result.insert(merged.fingerprint(), runs);
+    }
+    result
+}
+
+/// Runs that reported each merged finding, keyed by the cluster root. Used for
+/// the audit trail, where the root is the stable identity.
+fn run_indexes(
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut result = BTreeMap::new();
+    for (root, members) in groups {
+        let mut runs = BTreeSet::new();
+        for index in members {
+            runs.extend(entries[index].runs.iter().copied());
+        }
+        result.insert(root, runs);
+    }
+    result
+}
+
+fn adjudication_prompt(entries: &[UnionEntry], pairs: &[(usize, usize)]) -> String {
+    let mut prompt = String::from(
+        "Decide for each pair whether the two findings describe the same defect. \
+         Report exactly one verdict per pair id.\n",
+    );
+    for (number, (i, j)) in pairs.iter().enumerate() {
+        let a = &entries[*i].finding;
+        let b = &entries[*j].finding;
+        prompt.push_str(&format!(
+            "\nPair {}\n  A: {} pattern {} lines {}-{}\n     message: {}\n{}\n  B: {} pattern {} lines {}-{}\n     message: {}\n{}\n",
+            pair_id(number),
+            a.path,
+            a.pattern_id,
+            a.line_start,
+            a.line_end,
+            a.message,
+            evidence_lines(a),
+            b.path,
+            b.pattern_id,
+            b.line_start,
+            b.line_end,
+            b.message,
+            evidence_lines(b),
+        ));
+    }
+    prompt
+}
+
+fn evidence_lines(finding: &Finding) -> String {
+    finding
+        .evidence
+        .iter()
+        .take(2)
+        .map(|item| {
+            format!(
+                "     evidence: {}:{} {:?}\n",
+                item.path, item.line, item.quote
+            )
+        })
+        .collect()
+}
+
+fn pair_id(number: usize) -> String {
+    format!("p{number:03}")
+}
+
+fn parse_verdicts(payload: &Value, pairs: &[(usize, usize)]) -> Result<Vec<(String, String)>> {
+    let errors = dedup_schema_errors(payload)?;
+    if !errors.is_empty() {
+        anyhow::bail!("verdicts do not match the schema: {}", errors.join("; "));
+    }
+    let list = payload
+        .get("verdicts")
+        .and_then(Value::as_array)
+        .context("verdicts is not an array")?;
+    let mut by_id: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for entry in list {
+        let id = entry
+            .get("pair_id")
+            .and_then(Value::as_str)
+            .context("verdict has no pair_id")?;
+        let verdict = entry
+            .get("verdict")
+            .and_then(Value::as_str)
+            .context("verdict has no verdict")?;
+        let reason = entry
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        by_id.insert(id.to_string(), (verdict.to_string(), reason));
+    }
+    let mut verdicts = Vec::with_capacity(pairs.len());
+    for number in 0..pairs.len() {
+        let id = pair_id(number);
+        let (verdict, reason) = by_id
+            .remove(&id)
+            .with_context(|| format!("no verdict for pair {id}"))?;
+        verdicts.push((verdict, reason));
+    }
+    if let Some(extra) = by_id.keys().next() {
+        anyhow::bail!("verdict for unknown pair {extra}");
+    }
+    Ok(verdicts)
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    verdict: String,
+    reason: String,
+}
+
+fn load_cache(path: &Path) -> BTreeMap<String, CacheEntry> {
+    let mut cache = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return cache;
+    };
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let (Some(key), Some(verdict)) = (
+            value.get("key").and_then(Value::as_str),
+            value.get("verdict").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        cache.insert(
+            key.to_string(),
+            CacheEntry {
+                verdict: verdict.to_string(),
+                reason: value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            },
+        );
+    }
+    cache
+}
+
+fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
+    let mut out = String::new();
+    for (key, entry) in cache {
+        out.push_str(&serde_json::to_string(&json!({
+            "key": key,
+            "verdict": entry.verdict,
+            "reason": entry.reason,
+        }))?);
+        out.push('\n');
+    }
+    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+}
+
+/// Cache key for a pair: the content hash of both findings, order-independent.
+fn pair_cache_key(a: &Finding, b: &Finding) -> String {
+    let ha = finding_content_hash(a);
+    let hb = finding_content_hash(b);
+    let (first, second) = if ha <= hb { (ha, hb) } else { (hb, ha) };
+    format!("{first}:{second}")
+}
+
+fn finding_content_hash(finding: &Finding) -> String {
+    let mut canonical = serde_json::to_value(finding).unwrap_or(Value::Null);
+    if let Some(object) = canonical.as_object_mut() {
+        object.sort_keys();
+    }
+    crate::hash::sha256_hex(canonical.to_string().as_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_line(
+    entries: &[UnionEntry],
+    i: usize,
+    j: usize,
+    verdict: &str,
+    reason: String,
+    model: &str,
+    prompt_sha256: &str,
+    schema_sha256: &str,
+    batch: usize,
+    source: &str,
+) -> Value {
+    let a = &entries[i].finding;
+    let b = &entries[j].finding;
+    json!({
+        "record": "pair",
+        "a": finding_content_hash(a),
+        "b": finding_content_hash(b),
+        "path": a.path,
+        "a_lines": [a.line_start, a.line_end],
+        "b_lines": [b.line_start, b.line_end],
+        "a_pattern": a.pattern_id,
+        "b_pattern": b.pattern_id,
+        "verdict": verdict,
+        "reason": reason,
+        "model": model,
+        "prompt_sha256": prompt_sha256,
+        "schema_sha256": schema_sha256,
+        "batch": batch,
+        "source": source,
+    })
+}
+
+fn write_audit(
+    output: &Path,
+    audit: &[Value],
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+) -> Result<()> {
+    let mut out = String::new();
+    for line in audit {
+        out.push_str(&serde_json::to_string(line)?);
+        out.push('\n');
+    }
+    // The cluster assignment is the outcome of the audit: which findings were
+    // merged into which representative.
+    for (root, runs) in run_indexes(entries, clusters) {
+        out.push_str(&serde_json::to_string(&json!({
+            "record": "cluster",
+            "cluster": root,
+            "representative": entries[root].finding.fingerprint(),
+            "runs": runs,
+        }))?);
+        out.push('\n');
+    }
+    std::fs::write(output.join("dedup.jsonl"), out)
+        .with_context(|| format!("write {}/dedup.jsonl", output.display()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_union_artifacts(
+    output: &Path,
+    union: &ReviewInput,
+    report: &ScoredReport,
+    run: &MultiRunReport,
+    baseline_diff: Option<&crate::baseline::BaselineDiff>,
+    runs_seen: &BTreeMap<String, BTreeSet<usize>>,
+) -> Result<()> {
+    write_json(&output.join("findings.raw.json"), union)?;
+    write_json(&output.join("findings.union.json"), union)?;
+    write_json(&output.join("findings.scored.json"), report)?;
+    write_json(&output.join("run.json"), run)?;
+    let mut jsonl = String::new();
+    for finding in &report.findings {
+        let extra = json!({
+            "runs_seen": runs_seen
+                .get(&finding.fingerprint)
+                .map(|runs| runs.len())
+                .unwrap_or(0),
+            "runs_total": run.runs_completed,
+        });
+        jsonl.push_str(&serde_json::to_string(&finding_record(finding, extra))?);
+        jsonl.push('\n');
+    }
+    std::fs::write(output.join("findings.jsonl"), jsonl)
+        .with_context(|| format!("write {}/findings.jsonl", output.display()))?;
+    std::fs::write(
+        output.join("review.md"),
+        crate::report::render_markdown(report, baseline_diff),
+    )?;
+    write_json(
+        &output.join("results.sarif"),
+        &crate::report::render_sarif(report),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_progress(
+    options: &MultiReviewOptions,
+    output: &Path,
+    status: &str,
+    runs_completed: usize,
+    runs_total: usize,
+    findings: usize,
+    error: Option<String>,
+    started: Instant,
+) -> Result<()> {
+    write_json(
+        &output.join("progress.json"),
+        &ProgressReport {
+            status: status.into(),
+            mode: "multi".into(),
+            provider: "multi".into(),
+            configured_model: options
+                .review
+                .sampling
+                .provider_slug
+                .clone()
+                .unwrap_or_default(),
+            units_total: runs_total,
+            units_completed: runs_completed,
+            findings,
+            current_unit: None,
+            repair_attempts: 0,
+            protocol_retries: 0,
+            duration_ms: started.elapsed().as_millis(),
+            error,
+        },
+    )
+}
+
+fn clean_stale(output: &Path) -> Result<()> {
+    for name in [
+        "error.json",
+        "progress.json",
+        "findings.raw.json",
+        "findings.union.json",
+        "findings.scored.json",
+        "findings.jsonl",
+        "review.md",
+        "results.sarif",
+        "run.json",
+        "runs.json",
+        "dedup.jsonl",
+        "dedup-report.json",
+        "coverage.json",
+        "baseline-diff.json",
+    ] {
+        let path = output.join(name);
+        if path.is_file() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("remove stale {}", path.display()))?;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(output) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_string();
+            if name.starts_with("run-") && entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path())
+                    .with_context(|| format!("remove stale {}", entry.path().display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl DedupReport {
+    /// The report for a run that did not adjudicate anything: dedup disabled, or
+    /// exact-key merging only.
+    fn disabled(mode: DedupMode) -> Self {
+        let name = match mode {
+            DedupMode::Off => "off",
+            DedupMode::Exact => "exact",
+            DedupMode::Llm => "llm",
+        };
+        Self {
+            status: name.into(),
+            requested: name.into(),
+            window: DEFAULT_DEDUP_WINDOW,
+            batch: DEFAULT_DEDUP_BATCH,
+            candidates: 0,
+            batches: 0,
+            calls: 0,
+            usage: Vec::new(),
+            cache_hits: 0,
+            same: 0,
+            different: 0,
+            unsure: 0,
+            merged_away: 0,
+            clusters: 0,
+            model: String::new(),
+            prompt_sha256: format!(
+                "sha256:{}",
+                crate::hash::sha256_hex(crate::providers::DEDUP_SYSTEM_PROMPT.as_bytes())
+            ),
+            schema_sha256: format!(
+                "sha256:{}",
+                crate::hash::sha256_hex(crate::validate::DEDUP_SCHEMA.as_bytes())
+            ),
+            reason: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        BlastRadius, DataClass, Exposure, FailureEffect, FailurePoint, Observability, PatternId,
+        Recoverability, TestCoverage,
+    };
+    use crate::providers::{Completion, ProviderError};
+    use crate::review::{ReviewMode, SamplingOptions};
+
+    fn facts(effect: FailureEffect, exposure: Exposure, test: TestCoverage) -> Facts {
+        Facts {
+            failure_point: FailurePoint::Persistence,
+            failure_effect: effect,
+            data_class: DataClass::Money,
+            blast_radius: BlastRadius::Request,
+            exposure,
+            test_covers_path: test,
+            observability: Observability::Neither,
+            recoverability: Recoverability::Unknown,
+        }
+    }
+
+    fn finding(
+        pattern: PatternId,
+        start: usize,
+        end: usize,
+        message: &str,
+        facts: Facts,
+    ) -> Finding {
+        Finding {
+            pattern_id: pattern,
+            path: "payment.py".into(),
+            line_start: start,
+            line_end: end,
+            facts,
+            evidence: vec![Evidence {
+                path: "payment.py".into(),
+                line: end,
+                quote: "pass".into(),
+            }],
+            message: message.into(),
+            suggestion: None,
+            confidence: 0.9,
+        }
+    }
+
+    fn entry(finding: Finding, run: usize) -> UnionEntry {
+        UnionEntry {
+            finding,
+            runs: BTreeSet::from([run]),
+        }
+    }
+
+    #[test]
+    fn candidate_pairs_need_the_same_path_and_a_near_range_or_pattern() {
+        let mut entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            // same file, 2 lines later, different pattern: still a candidate
+            entry(
+                finding(
+                    PatternId::EH01,
+                    21,
+                    22,
+                    "b",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+            // same file, far away, different pattern: not a candidate
+            entry(
+                finding(
+                    PatternId::EH05,
+                    400,
+                    405,
+                    "c",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                3,
+            ),
+            // same pattern, far away: a candidate anyway
+            entry(
+                finding(
+                    PatternId::EH02,
+                    900,
+                    901,
+                    "d",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                4,
+            ),
+        ];
+        let pairs = candidate_pairs(&entries, DEFAULT_DEDUP_WINDOW);
+        assert!(pairs.contains(&(0, 1)));
+        assert!(pairs.contains(&(0, 3)));
+        assert!(!pairs.contains(&(1, 2)));
+        assert!(!pairs.contains(&(2, 3)));
+
+        // A far-away pair with a different pattern is only dropped because of the
+        // window: widening it brings the pair back.
+        entries[2].finding.pattern_id = PatternId::EH06;
+        let wide = candidate_pairs(&entries, 1000);
+        assert!(wide.contains(&(1, 2)));
+    }
+
+    #[test]
+    fn merge_takes_the_modal_range_and_the_majority_facts() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "swallowed",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::InternalAuthenticated,
+                        TestCoverage::False,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "swallowed commit",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::InternalAuthenticated,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    18,
+                    19,
+                    "commit ignored",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::ExternalUntrusted,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                3,
+            ),
+        ];
+        let clusters = vec![None, Some(0), Some(0)];
+        let merged = merge_clusters(&entries, &clusters);
+        assert_eq!(merged.len(), 1);
+        let merged = &merged[0];
+        // 17-19 was reported twice, 18-19 once.
+        assert_eq!((merged.line_start, merged.line_end), (17, 19));
+        assert_eq!(
+            merged.facts.failure_effect,
+            FailureEffect::SilentWrongPersisted
+        );
+        assert_eq!(merged.facts.exposure, Exposure::InternalAuthenticated);
+        // test_covers_path is 1x false and 2x unknown: unknown wins on majority.
+        assert_eq!(merged.facts.test_covers_path, TestCoverage::Unknown);
+        // Evidence is the union, deduplicated: all three shared the same quote.
+        assert_eq!(merged.evidence.len(), 1);
+    }
+
+    #[test]
+    fn a_tied_fact_resolves_to_unknown_not_to_a_confident_value() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::ExternalUntrusted,
+                        TestCoverage::False,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "b",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::InternalAuthenticated,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+        ];
+        let merged = merge_clusters(&entries, &[None, Some(0)]);
+        // 1:1 tie: the merged finding must not claim a definite exposure.
+        assert_eq!(merged[0].facts.exposure, Exposure::Unknown);
+    }
+
+    #[test]
+    fn exact_dedup_merges_only_identical_fingerprints() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a reworded",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+            // same defect, drifted range: not merged under exact keys
+            entry(
+                finding(
+                    PatternId::EH02,
+                    18,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                3,
+            ),
+        ];
+        let clusters = exact_clusters(&entries);
+        assert_eq!(clusters, vec![None, Some(0), None]);
+        assert_eq!(merge_clusters(&entries, &clusters).len(), 2);
+    }
+
+    #[test]
+    fn run_indexes_union_the_runs_that_reported_a_cluster() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                3,
+            ),
+            entry(
+                finding(
+                    PatternId::EH05,
+                    40,
+                    41,
+                    "b",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+        ];
+        let clusters = vec![None, Some(0), None];
+        let indexes = run_indexes(&entries, &clusters);
+        assert_eq!(indexes[&0], BTreeSet::from([1, 3]));
+        assert_eq!(indexes[&2], BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn verdicts_must_cover_every_pair_exactly_once() {
+        let pairs = vec![(0, 1), (2, 3)];
+        let good = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "same", "reason": "same line"},
+            {"pair_id": "p001", "verdict": "different", "reason": "two defects"}
+        ]});
+        let verdicts = parse_verdicts(&good, &pairs).unwrap();
+        assert_eq!(verdicts[0].0, "same");
+        assert_eq!(verdicts[1].0, "different");
+
+        let missing = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "same", "reason": "same line"}
+        ]});
+        assert!(parse_verdicts(&missing, &pairs)
+            .unwrap_err()
+            .to_string()
+            .contains("no verdict for pair p001"));
+
+        let unknown = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "same", "reason": "x"},
+            {"pair_id": "p001", "verdict": "same", "reason": "x"},
+            {"pair_id": "p007", "verdict": "same", "reason": "x"}
+        ]});
+        assert!(parse_verdicts(&unknown, &pairs)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown pair p007"));
+
+        let bad_verdict = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "maybe", "reason": "x"},
+            {"pair_id": "p001", "verdict": "same", "reason": "x"}
+        ]});
+        assert!(parse_verdicts(&bad_verdict, &pairs).is_err());
+    }
+
+    #[test]
+    fn the_cache_key_is_order_independent() {
+        let a = finding(
+            PatternId::EH02,
+            17,
+            19,
+            "a",
+            facts(
+                FailureEffect::SilentWrongPersisted,
+                Exposure::Unknown,
+                TestCoverage::Unknown,
+            ),
+        );
+        let b = finding(
+            PatternId::EH02,
+            17,
+            19,
+            "b",
+            facts(
+                FailureEffect::SilentWrongPersisted,
+                Exposure::Unknown,
+                TestCoverage::Unknown,
+            ),
+        );
+        assert_eq!(pair_cache_key(&a, &b), pair_cache_key(&b, &a));
+        assert_ne!(pair_cache_key(&a, &b), pair_cache_key(&a, &a));
+    }
+
+    #[test]
+    fn an_unsure_verdict_does_not_merge() {
+        // `unsure` is not a `same` edge, so the pair stays two findings.
+        let clusters = components(3, &[(0, 1)]);
+        assert_eq!(clusters, vec![None, Some(0), None]);
+    }
+
+    #[test]
+    fn identical_findings_across_runs_collapse_to_one() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                3,
+            ),
+        ];
+        let clusters = components(entries.len(), &[(0, 1), (1, 2)]);
+        let merged = merge_clusters(&entries, &clusters);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            run_indexes(&entries, &clusters)[&0],
+            BTreeSet::from([1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn adjudication_prompt_names_every_pair_and_shows_no_severity() {
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "swallowed commit",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    20,
+                    21,
+                    "ignored insert",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+        ];
+        let prompt = adjudication_prompt(&entries, &[(0, 1)]);
+        assert!(prompt.contains("Pair p000"));
+        assert!(prompt.contains("swallowed commit"));
+        assert!(prompt.contains("ignored insert"));
+        assert!(!prompt.contains("P0"));
+        assert!(!prompt.contains("P1"));
+        assert!(!prompt.contains("priority"));
+    }
+
+    // A provider that answers the review with scripted findings and the dedup
+    // call with scripted verdicts, keyed by the pair ids it was asked about.
+    struct ScriptedProvider {
+        review: std::sync::Mutex<std::collections::VecDeque<Value>>,
+        verdicts: std::sync::Mutex<std::collections::VecDeque<Value>>,
+        prompts: std::sync::Mutex<Vec<String>>,
+        dedup_prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(review: Vec<Value>, verdicts: Vec<Value>) -> Self {
+            Self {
+                review: std::sync::Mutex::new(review.into()),
+                verdicts: std::sync::Mutex::new(verdicts.into()),
+                prompts: std::sync::Mutex::new(Vec::new()),
+                dedup_prompts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    fn completion(payload: Value) -> Completion {
+        Completion {
+            payload: payload.clone(),
+            usage: Some(json!({"total_tokens": 12})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [
+                {"function": {"name": "submit_findings", "arguments": payload.to_string()}}
+            ]}}]}),
+        }
+    }
+
+    fn verdict_completion(payload: Value) -> Completion {
+        Completion {
+            payload: payload.clone(),
+            usage: Some(json!({"total_tokens": 5})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [
+                {"function": {"name": "submit_verdicts", "arguments": payload.to_string()}}
+            ]}}]}),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewProvider for ScriptedProvider {
+        async fn submit(
+            &self,
+            user_prompt: &str,
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.prompts.lock().unwrap().push(user_prompt.into());
+            let payload = self
+                .review
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted review provider ran out of responses");
+            Ok(completion(payload))
+        }
+
+        async fn submit_contract(
+            &self,
+            _contract: &ToolContract,
+            user_prompt: &str,
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.dedup_prompts.lock().unwrap().push(user_prompt.into());
+            let payload = self
+                .verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted dedup provider ran out of responses");
+            Ok(verdict_completion(payload))
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    fn payload(start: usize, end: usize, message: &str) -> Value {
+        payload_full("EH02", start, end, message, "pass")
+    }
+
+    /// A one-finding payload with an explicit pattern and evidence quote. The
+    /// quote has to occur at `end` in the fixture, otherwise the submission is
+    /// rejected and the provider is asked a second time.
+    fn payload_full(pattern: &str, start: usize, end: usize, message: &str, quote: &str) -> Value {
+        payload_in("payment.py", pattern, start, end, message, quote)
+    }
+
+    fn payload_in(
+        path: &str,
+        pattern: &str,
+        start: usize,
+        end: usize,
+        message: &str,
+        quote: &str,
+    ) -> Value {
+        json!({"findings": [{
+            "pattern_id": pattern,
+            "path": path,
+            "line_start": start,
+            "line_end": end,
+            "facts": {
+                "failure_point": "persistence",
+                "failure_effect": "silent_wrong_persisted",
+                "data_class": "money",
+                "blast_radius": "request",
+                "exposure": "unknown",
+                "test_covers_path": "unknown",
+                "observability": "neither",
+                "recoverability": "unknown"
+            },
+            "evidence": [{"path": path, "line": end, "quote": quote}],
+            "message": message,
+            "suggestion": null,
+            "confidence": 0.9
+        }]})
+    }
+
+    fn test_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "errwise@example.invalid"]);
+        run_git(&["config", "user.name", "Errwise Test"]);
+        std::fs::write(
+            repo.path().join("payment.py"),
+            include_str!("../../tests/fixtures/source/payment.py"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("ledger.py"),
+            "def post(db, entry):\n    try:\n        db.commit()\n    except Exception:\n        pass\n    return True\n",
+        )
+        .unwrap();
+        run_git(&["add", "payment.py", "ledger.py"]);
+        run_git(&["commit", "-q", "-m", "fixture"]);
+        repo
+    }
+
+    fn multi_options(
+        repo: &Path,
+        output: &Path,
+        runs: usize,
+        dedup: DedupMode,
+    ) -> MultiReviewOptions {
+        MultiReviewOptions {
+            review: ReviewOptions {
+                repo: repo.to_path_buf(),
+                mode: ReviewMode::Repo,
+                policy_path: None,
+                output_dir: output.to_path_buf(),
+                baseline_path: None,
+                include: vec!["**".into()],
+                exclude: crate::review::default_excludes(),
+                max_file_bytes: 200_000,
+                max_unit_chars: 60_000,
+                context_lines: 30,
+                max_units: 10,
+                fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
+                baseline_aware: false,
+                max_output_tokens: 16_000,
+                sampling: SamplingOptions::default(),
+            },
+            runs,
+            dedup: DedupOptions {
+                mode: dedup,
+                ..DedupOptions::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn three_runs_produce_one_union_with_drifted_ranges_merged() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The same defect three times with a drifted range and reworded message,
+        // plus one defect only the second run found.
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(18, 19, "swallowed commit"),
+                payload(17, 19, "commit result ignored"),
+            ],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same commit call"},
+                {"pair_id": "p001", "verdict": "same", "reason": "same commit call"},
+                {"pair_id": "p002", "verdict": "same", "reason": "same commit call"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.run.runs_completed, 3);
+        assert_eq!(outcome.run.runs_failed, 0);
+        assert_eq!(outcome.run.findings_total_across_runs, 3);
+        assert_eq!(outcome.report.findings.len(), 1);
+        assert_eq!(outcome.run.dedup.status, "llm");
+        assert_eq!(outcome.run.dedup.same, 3);
+        assert_eq!(outcome.run.dedup.merged_away, 2);
+        // Each run reported the defect, so the union finding is 3/3.
+        let record: Value = serde_json::from_str(
+            std::fs::read_to_string(output.path().join("findings.jsonl"))
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["runs_seen"], 3);
+        assert_eq!(record["runs_total"], 3);
+
+        assert!(output.path().join("run-1/run.json").is_file());
+        assert!(output.path().join("run-3/findings.jsonl").is_file());
+        assert!(output.path().join("runs.json").is_file());
+        assert!(output.path().join("findings.union.json").is_file());
+        let audit = std::fs::read_to_string(output.path().join("dedup.jsonl")).unwrap();
+        assert!(audit.contains("\"record\":\"pair\""));
+        assert!(audit.contains("\"record\":\"cluster\""));
+        let run_report: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_report["runs_requested"], 3);
+        assert_eq!(run_report["findings_union"], 1);
+        assert_eq!(run_report["dedup"]["status"], "llm");
+    }
+
+    #[tokio::test]
+    async fn different_verdicts_keep_both_findings() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "swallowed commit"),
+                payload(18, 19, "unrelated second defect"),
+                payload(17, 19, "swallowed commit"),
+            ],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same call"},
+                {"pair_id": "p001", "verdict": "different", "reason": "two defects"},
+                {"pair_id": "p002", "verdict": "different", "reason": "two defects"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.findings.len(), 2);
+        assert_eq!(outcome.run.dedup.same, 1);
+        assert_eq!(outcome.run.dedup.different, 2);
+        assert_eq!(outcome.run.dedup.merged_away, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unsure_verdict_leaves_the_findings_separate() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "swallowed commit"),
+                payload(18, 19, "maybe the same"),
+                payload(17, 19, "swallowed commit"),
+            ],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same call"},
+                {"pair_id": "p001", "verdict": "unsure", "reason": "not enough evidence"},
+                {"pair_id": "p002", "verdict": "unsure", "reason": "not enough evidence"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.dedup.unsure, 2);
+        assert_eq!(outcome.report.findings.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failing_run_is_recorded_and_the_rest_still_merge() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        struct FlakyProvider {
+            inner: ScriptedProvider,
+            calls: std::sync::Mutex<usize>,
+        }
+        #[async_trait::async_trait]
+        impl ReviewProvider for FlakyProvider {
+            async fn submit(
+                &self,
+                user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if call == 2 {
+                    return Err(ProviderError::http(500, "upstream exploded".into()));
+                }
+                self.inner.submit(user_prompt).await
+            }
+            async fn submit_contract(
+                &self,
+                contract: &ToolContract,
+                user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                self.inner.submit_contract(contract, user_prompt).await
+            }
+            fn name(&self) -> &'static str {
+                "openrouter"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+        }
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![payload(17, 19, "a"), payload(17, 19, "c")],
+                vec![json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "same", "reason": "same"}
+                ]})],
+            ),
+            calls: std::sync::Mutex::new(0),
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.runs_completed, 2);
+        assert_eq!(outcome.run.runs_failed, 1);
+        assert_eq!(outcome.run.run_reports.len(), 3);
+        assert_eq!(outcome.run.run_reports[1].status, "error");
+        assert!(outcome.run.run_reports[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("HTTP 500"));
+        // The union still merged the two survivors.
+        assert_eq!(outcome.report.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dedup_failure_falls_back_to_exact_keys_and_says_so() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        struct NoDedupProvider {
+            inner: ScriptedProvider,
+        }
+        #[async_trait::async_trait]
+        impl ReviewProvider for NoDedupProvider {
+            async fn submit(
+                &self,
+                user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                self.inner.submit(user_prompt).await
+            }
+            async fn submit_contract(
+                &self,
+                _contract: &ToolContract,
+                _user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                Err(ProviderError::request("no dedup endpoint"))
+            }
+            fn name(&self) -> &'static str {
+                "openrouter"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+        }
+        let provider = NoDedupProvider {
+            inner: ScriptedProvider::new(
+                vec![
+                    payload(17, 19, "a"),
+                    payload(18, 19, "b"),
+                    payload(17, 19, "c"),
+                ],
+                vec![],
+            ),
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.dedup.status, "fallback");
+        assert!(outcome
+            .run
+            .dedup
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("exact"));
+        // Exact keys merged runs 1 and 3 (17-19) but not the drifted 18-19.
+        assert_eq!(outcome.report.findings.len(), 2);
+        let run_report: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_report["dedup"]["status"], "fallback");
+    }
+
+    #[tokio::test]
+    async fn dedup_off_keeps_every_run_finding() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "a"),
+                payload(18, 19, "b"),
+                payload(17, 19, "c"),
+            ],
+            vec![],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Off,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.findings.len(), 3);
+        assert_eq!(outcome.run.dedup.status, "off");
+        assert_eq!(outcome.run.dedup.calls, 0);
+    }
+
+    #[tokio::test]
+    async fn the_adjudication_usage_is_recorded_per_call() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "a"), payload(18, 19, "b")],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.dedup.calls, 1);
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
+        assert_eq!(outcome.run.dedup.usage[0]["total_tokens"], 5);
+        // The usage must survive into the artifact that reports the dedup step.
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("dedup-report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["usage"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_repair_attempt_still_counts_its_cost() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // First answer does not cover the pair, so the client asks again; the
+        // rejected answer was billed and must not vanish from the report.
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "a"), payload(18, 19, "b")],
+            vec![
+                json!({"verdicts": []}),
+                json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "different", "reason": "two defects"}
+                ]}),
+            ],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.dedup.calls, 2);
+        assert_eq!(outcome.run.dedup.usage.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_adjudication_keeps_the_usage_it_already_paid_for() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        struct OneAnswerThenFailure {
+            inner: ScriptedProvider,
+            calls: std::sync::Mutex<usize>,
+        }
+        #[async_trait::async_trait]
+        impl ReviewProvider for OneAnswerThenFailure {
+            async fn submit(
+                &self,
+                user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                self.inner.submit(user_prompt).await
+            }
+            async fn submit_contract(
+                &self,
+                contract: &ToolContract,
+                user_prompt: &str,
+            ) -> std::result::Result<Completion, ProviderError> {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if call == 1 {
+                    return self.inner.submit_contract(contract, user_prompt).await;
+                }
+                Err(ProviderError::request("upstream gone"))
+            }
+            fn name(&self) -> &'static str {
+                "openrouter"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+        }
+        let provider = OneAnswerThenFailure {
+            inner: ScriptedProvider::new(
+                vec![payload(17, 19, "a"), payload(18, 19, "b")],
+                vec![json!({"verdicts": []})],
+            ),
+            calls: std::sync::Mutex::new(0),
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.dedup.status, "fallback");
+        // One billed, rejected answer plus one failed transport call.
+        assert_eq!(outcome.run.dedup.calls, 2);
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_verdict_cache_is_reused_on_a_second_review() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "a"), payload(18, 19, "b")],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same call"}
+            ]})],
+        );
+        let options = multi_options(repo.path(), output.path(), 2, DedupMode::Llm);
+        let first = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(first.run.dedup.calls, 1);
+        assert_eq!(first.run.dedup.cache_hits, 0);
+        assert!(output.path().join("dedup-cache.jsonl").is_file());
+
+        // Second review of the same content: the verdict comes from the cache.
+        let provider =
+            ScriptedProvider::new(vec![payload(17, 19, "a"), payload(18, 19, "b")], vec![]);
+        let second = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(second.run.dedup.calls, 0);
+        assert_eq!(second.run.dedup.cache_hits, 1);
+        assert_eq!(second.report.findings.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_run_count_belongs_to_the_merged_finding_not_to_its_position() {
+        // Four runs, two defects far apart in the same file: A is reported by
+        // runs 1+2, B by runs 3+4. Each union finding must carry its own run
+        // count. A positional lookup would give B the count of A.
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "A commit swallowed"),
+                payload(17, 19, "A commit swallowed"),
+                payload_in("ledger.py", "EH05", 4, 5, "B swallowed commit", "pass"),
+                payload_in("ledger.py", "EH05", 4, 5, "B swallowed commit", "pass"),
+            ],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same commit call"},
+                {"pair_id": "p001", "verdict": "same", "reason": "same failure"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                4,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.findings.len(), 2);
+        let text = std::fs::read_to_string(output.path().join("findings.jsonl")).unwrap();
+        let records: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["runs_seen"], 2, "{records:?}");
+        assert_eq!(records[1]["runs_seen"], 2, "{records:?}");
+        assert_eq!(records[0]["runs_total"], 4);
+    }
+
+    #[tokio::test]
+    async fn a_fingerprint_identical_finding_is_merged_by_union_key() {
+        // Two runs report the exact same anchor: the union must contain it once
+        // even without any model call, and the run count must be 2.
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+        ];
+        let clusters = exact_clusters(&entries);
+        assert_eq!(clusters, vec![None, Some(0)]);
+        assert_eq!(run_indexes(&entries, &clusters)[&0].len(), 2);
+    }
+}
