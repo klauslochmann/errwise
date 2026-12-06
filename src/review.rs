@@ -91,6 +91,8 @@ pub struct RunReport {
 pub struct RunEnvironment {
     /// Model as requested on the command line, before any provider routing.
     pub requested_model: String,
+    /// `None` means the request carried no temperature at all and the provider
+    /// default applied — which is what the recorded run actually sampled at.
     pub temperature: Option<f64>,
     /// OpenRouter upstream the run was pinned to, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1093,9 +1095,11 @@ fn validate_payload(
 /// The real source text behind every evidence item in a rejected submission.
 ///
 /// A repair prompt that only repeats the model's own quote gives it nothing new
-/// to compare against; with `temperature 0` we observed byte-identical
-/// resubmissions. Printing the actual line, character-exact, gives the model
-/// the ground truth it must copy.
+/// to compare against: we observed a reasoning model reproduce its rejected
+/// payload character-identically after a second, much shorter answer, and the
+/// recorded answers were not identical — the model reasoned again and arrived
+/// at the same wrong quote without re-reading the line. Printing the actual
+/// line gives it the ground truth it must copy.
 fn evidence_hints(payload: &Value, source: &dyn Source) -> String {
     let mut hints: Vec<String> = Vec::new();
     let Some(findings) = payload.get("findings").and_then(Value::as_array) else {

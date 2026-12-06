@@ -74,19 +74,24 @@ Each inner review is preserved in `run-1/`, `run-2/`, … and the merge adds:
 - `findings.jsonl`: scored findings with `runs_seen`/`runs_total`,
 - `dedup-report.json` and `dedup.jsonl`: adjudication status, verdicts and
   costs; the verdict cache is `dedup-cache.jsonl`,
-- `run.json`: the environment record (model, temperature, provider slug,
+- `run.json`: the environment record (model, sampling parameters — `temperature`
+  is `null` unless `--temperature` was passed — provider slug,
   policy/schema/prompt hashes, repo head/tree) for reproducibility.
 
 `--runs 1` disables the union. `--dedup llm` (default) adjudicates candidate
 pairs with the model; `--dedup exact` merges only identical fingerprints;
 `--dedup off` keeps every run's findings. Adjudication that cannot be completed
 falls back to `exact`. Use `--provider-slug` to pin the OpenRouter upstream and
-`--temperature` to control sampling.
+`--temperature` to control sampling; temperature is omitted unless you set it,
+so the provider default applies.
 
 A submission that fails validation is sent back to the model with the errors
 and the character-exact source lines, up to `--max-repairs` times (default 2).
 The repair prompt prints the real line next to the rejected quote, because a
-model at `temperature 0` otherwise resubmits its mistake byte-identically. A
+model that only sees its own rejected quote tends to reproduce it verbatim
+instead of re-reading the file; sampling does not change that (the model
+reasoned again and emitted the same character-identical wrong payload, at
+`temperature 0` and with the provider default alike). A
 quote that differs only by a trailing `,`/`;`, whitespace or a `\u{...}` escape
 of a character the file contains literally counts as matching: the model read
 the line, and presentation is not evidence quality.
