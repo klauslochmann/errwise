@@ -13,7 +13,7 @@ inputs:
   base:
     description: Base ref for diff mode
     required: false
-    default: origin/main
+    default: origin/master
   head:
     description: Head ref for diff mode
     required: false
@@ -44,6 +44,10 @@ inputs:
     description: Comma-separated blocking priorities
     required: false
     default: P0,P1
+  runs:
+    description: Independent reviews to merge; 1 is the cheapest
+    required: false
+    default: "3"
   output:
     description: Artifact output directory
     required: false
@@ -73,9 +77,9 @@ inputs:
     required: false
     default: "30"
   errwise-version:
-    description: Release version to download, for example v0.1.0
+    description: Release tag to install, for example v0.1.0
     required: false
-    default: v0.1.0
+    default: latest
   upload-sarif:
     description: Upload results.sarif as a workflow artifact
     required: false
@@ -106,21 +110,30 @@ runs:
           Windows-X64) target=x86_64-pc-windows-msvc ;;
           *) echo "unsupported runner ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 2 ;;
         esac
-        if [[ "${RUNNER_OS}" == "Windows" ]]; then
-          archive="errwise-${ERRWISE_VERSION}-${target}.zip"
-          binary="errwise.exe"
+        if [[ -n "${ERRWISE_VERSION}" && "${ERRWISE_VERSION}" != "latest" ]]; then
+          base="https://github.com/klauslochmann/errwise/releases/download/${ERRWISE_VERSION}"
         else
-          archive="errwise-${ERRWISE_VERSION}-${target}.tar.gz"
-          binary="errwise"
+          base="https://github.com/klauslochmann/errwise/releases/latest/download"
         fi
-        url="https://github.com/errwise/errwise/releases/download/${ERRWISE_VERSION}/${archive}"
-        work="${RUNNER_TEMP}/errwise-${ERRWISE_VERSION}"
+        archive="errwise-${target}.tar.gz"
+        binary=errwise
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          # The release ships .tar.gz for every target; bsdtar on the Windows
+          # runner extracts them, so no separate archive format is needed.
+          binary=errwise.exe
+        fi
+        work="${RUNNER_TEMP}/errwise-install"
         mkdir -p "$work"
-        curl --fail --silent --show-error --location "$url" --output "${work}/${archive}"
-        case "$archive" in
-          *.zip) unzip -q "${work}/${archive}" -d "$work" ;;
-          *.tar.gz) tar -xzf "${work}/${archive}" -C "$work" ;;
-        esac
+        curl --fail --silent --show-error --location "${base}/${archive}" --output "${work}/${archive}"
+        curl --fail --silent --show-error --location "${base}/${archive}.sha256" --output "${work}/${archive}.sha256"
+        expected=$(cut -d' ' -f1 < "${work}/${archive}.sha256")
+        actual=$(sha256sum "${work}/${archive}" | cut -d' ' -f1)
+        if [[ "$expected" != "$actual" ]]; then
+          echo "errwise: checksum mismatch for ${archive}" >&2
+          exit 2
+        fi
+        tar -xzf "${work}/${archive}" -C "$work"
+        cp "${work}/errwise-${target}/${binary}" "${work}/${binary}"
         chmod +x "${work}/${binary}" 2>/dev/null || true
         echo "${work}" >> "$GITHUB_PATH"
         echo "binary=${work}/${binary}" >> "$GITHUB_OUTPUT"
@@ -146,6 +159,7 @@ runs:
         INPUT_MAX_UNIT_CHARS: ${{ inputs.max-unit-chars }}
         INPUT_MAX_FILE_BYTES: ${{ inputs.max-file-bytes }}
         INPUT_CONTEXT_LINES: ${{ inputs.context-lines }}
+        INPUT_RUNS: ${{ inputs.runs }}
       run: |
         set -uo pipefail
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
@@ -153,7 +167,8 @@ runs:
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
           --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
           --max-units "$INPUT_MAX_UNITS" --max-unit-chars "$INPUT_MAX_UNIT_CHARS"
-          --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES")
+          --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES"
+          --runs "$INPUT_RUNS")
         if [[ "$INPUT_MODE" == "diff" ]]; then
           args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")
         fi
