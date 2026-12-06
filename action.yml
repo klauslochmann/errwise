@@ -1,0 +1,182 @@
+name: Errwise
+description: Evidence-backed error-handling review with deterministic priorities
+author: Errwise contributors
+branding:
+  icon: alert-triangle
+  color: orange
+
+inputs:
+  mode:
+    description: diff or repo
+    required: false
+    default: diff
+  base:
+    description: Base ref for diff mode
+    required: false
+    default: origin/main
+  head:
+    description: Head ref for diff mode
+    required: false
+    default: HEAD
+  provider:
+    description: openai or openrouter
+    required: false
+    default: openai
+  model:
+    description: Provider model ID
+    required: true
+  api-key:
+    description: API key for the selected provider
+    required: true
+  policy:
+    description: Optional policy YAML path
+    required: false
+    default: ""
+  baseline:
+    description: Optional baseline JSON path
+    required: false
+    default: ""
+  baseline-aware:
+    description: Block only on new/changed findings when baseline is set
+    required: false
+    default: "false"
+  fail-on:
+    description: Comma-separated blocking priorities
+    required: false
+    default: P0,P1
+  output:
+    description: Artifact output directory
+    required: false
+    default: .errwise
+  include:
+    description: Optional newline- or comma-separated include globs
+    required: false
+    default: ""
+  exclude:
+    description: Optional newline- or comma-separated exclude globs
+    required: false
+    default: ""
+  max-units:
+    description: Hard cap on review units / LLM calls
+    required: false
+    default: "100"
+  max-unit-chars:
+    description: Maximum review unit size in characters
+    required: false
+    default: "60000"
+  max-file-bytes:
+    description: Maximum source file size in bytes
+    required: false
+    default: "200000"
+  context-lines:
+    description: Context lines around changed lines
+    required: false
+    default: "30"
+  errwise-version:
+    description: Release version to download, for example v0.1.0
+    required: false
+    default: v0.1.0
+  upload-sarif:
+    description: Upload results.sarif as a workflow artifact
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: Errwise exit code (0 clean, 1 blocking finding, 2 technical error)
+    value: ${{ steps.run.outputs.exit-code }}
+  output-dir:
+    description: Directory containing the review artifacts
+    value: ${{ inputs.output }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        ERRWISE_VERSION: ${{ inputs.errwise-version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64) target=x86_64-unknown-linux-musl ;;
+          Linux-ARM64) target=aarch64-unknown-linux-musl ;;
+          macOS-X64) target=x86_64-apple-darwin ;;
+          macOS-ARM64) target=aarch64-apple-darwin ;;
+          Windows-X64) target=x86_64-pc-windows-msvc ;;
+          *) echo "unsupported runner ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 2 ;;
+        esac
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          archive="errwise-${ERRWISE_VERSION}-${target}.zip"
+          binary="errwise.exe"
+        else
+          archive="errwise-${ERRWISE_VERSION}-${target}.tar.gz"
+          binary="errwise"
+        fi
+        url="https://github.com/errwise/errwise/releases/download/${ERRWISE_VERSION}/${archive}"
+        work="${RUNNER_TEMP}/errwise-${ERRWISE_VERSION}"
+        mkdir -p "$work"
+        curl --fail --silent --show-error --location "$url" --output "${work}/${archive}"
+        case "$archive" in
+          *.zip) unzip -q "${work}/${archive}" -d "$work" ;;
+          *.tar.gz) tar -xzf "${work}/${archive}" -C "$work" ;;
+        esac
+        chmod +x "${work}/${binary}" 2>/dev/null || true
+        echo "${work}" >> "$GITHUB_PATH"
+        echo "binary=${work}/${binary}" >> "$GITHUB_OUTPUT"
+
+    - id: run
+      shell: bash
+      env:
+        ERRWISE_MODEL: ${{ inputs.model }}
+        OPENAI_API_KEY: ${{ inputs.provider == 'openai' && inputs.api-key || '' }}
+        OPENROUTER_API_KEY: ${{ inputs.provider == 'openrouter' && inputs.api-key || '' }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_BASELINE_AWARE: ${{ inputs.baseline-aware }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_INCLUDE: ${{ inputs.include }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_MAX_UNITS: ${{ inputs.max-units }}
+        INPUT_MAX_UNIT_CHARS: ${{ inputs.max-unit-chars }}
+        INPUT_MAX_FILE_BYTES: ${{ inputs.max-file-bytes }}
+        INPUT_CONTEXT_LINES: ${{ inputs.context-lines }}
+      run: |
+        set -uo pipefail
+        case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
+        case "$INPUT_PROVIDER" in openai|openrouter) ;; *) echo "provider must be openai or openrouter" >&2; exit 2 ;; esac
+        args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
+          --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
+          --max-units "$INPUT_MAX_UNITS" --max-unit-chars "$INPUT_MAX_UNIT_CHARS"
+          --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES")
+        if [[ "$INPUT_MODE" == "diff" ]]; then
+          args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")
+        fi
+        [[ -z "$INPUT_POLICY" ]] || args+=(--policy "$INPUT_POLICY")
+        [[ -z "$INPUT_BASELINE" ]] || args+=(--baseline "$INPUT_BASELINE")
+        [[ "$INPUT_BASELINE_AWARE" == "true" ]] && args+=(--baseline-aware)
+        while IFS= read -r pattern; do
+          [[ -z "$pattern" ]] || args+=(--include "$pattern")
+        done < <(printf '%s\n' "$INPUT_INCLUDE" | tr ',' '\n')
+        while IFS= read -r pattern; do
+          [[ -z "$pattern" ]] || args+=(--exclude "$pattern")
+        done < <(printf '%s\n' "$INPUT_EXCLUDE" | tr ',' '\n')
+        set +e
+        errwise "${args[@]}"
+        code=$?
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"
+
+    - id: upload
+      if: always() && inputs.upload-sarif == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: errwise-results
+        path: ${{ inputs.output }}
+        if-no-files-found: warn

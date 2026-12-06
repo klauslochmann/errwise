@@ -1,0 +1,103 @@
+use serde_json::{json, Value};
+
+use crate::model::{PatternId, ScoredReport};
+
+pub fn render_sarif(report: &ScoredReport) -> Value {
+    let mut rule_ids: Vec<PatternId> = report
+        .findings
+        .iter()
+        .map(|finding| finding.pattern_id)
+        .collect();
+    rule_ids.sort_by_key(|id| id.as_str());
+    rule_ids.dedup();
+    let rules: Vec<Value> = rule_ids
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id.as_str(),
+                "name": id.title().replace(' ', ""),
+                "shortDescription": { "text": id.title() },
+                "helpUri": "https://github.com/errwise/errwise",
+                "properties": {
+                    "category": "reliability",
+                    "tags": ["error-handling", "reliability"]
+                }
+            })
+        })
+        .collect();
+    let results: Vec<Value> = report
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "ruleId": finding.pattern_id.as_str(),
+                "level": finding.priority.sarif_level(),
+                "message": {
+                    "text": format!("{}: {}", finding.priority, finding.message)
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": finding.path },
+                        "region": {
+                            "startLine": finding.line_start,
+                            "endLine": finding.line_end
+                        }
+                    }
+                }],
+                "partialFingerprints": {
+                    "errwiseFingerprint": finding.fingerprint
+                },
+                "properties": {
+                    "priority": finding.priority.as_str(),
+                    "policy": report.policy,
+                    "policyVersion": report.policy_version,
+                    "matchedRule": finding.matched_rule,
+                    "baselineStatus": finding.baseline_status.as_str(),
+                    "unverified": finding.unverified,
+                    "facts": finding.facts_used,
+                    "confidence": finding.confidence
+                }
+            })
+        })
+        .collect();
+    json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "Errwise",
+                    "informationUri": "https://github.com/errwise/errwise",
+                    "semanticVersion": env!("CARGO_PKG_VERSION"),
+                    "rules": rules
+                }
+            },
+            "results": results
+        }]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Policy;
+
+    #[test]
+    fn sarif_has_rule_and_fingerprint() {
+        let input: crate::model::ReviewInput = serde_json::from_str(
+            r#"{"findings":[{"pattern_id":"EH10","path":"src/a.java","line_start":1,"line_end":2,"facts":{"failure_point":"network","failure_effect":"silent_wrong_persisted","data_class":"money","blast_radius":"request","exposure":"external_untrusted","test_covers_path":"false","observability":"logged","recoverability":"unknown"},"evidence":[{"path":"src/a.java","line":1,"quote":"x"}],"message":"m","suggestion":null,"confidence":0.9}]}"#,
+        )
+        .unwrap();
+        let report = Policy::from_yaml(crate::policy::BUILTIN_POLICY)
+            .unwrap()
+            .score(&input);
+        let sarif = render_sarif(&report);
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "EH10");
+        assert!(
+            sarif["runs"][0]["results"][0]["partialFingerprints"]["errwiseFingerprint"]
+                .as_str()
+                .unwrap()
+                .contains("EH10")
+        );
+    }
+}

@@ -1,0 +1,167 @@
+# Errwise
+
+**Findings can vary. Priorities don’t.**
+
+Errwise is a CI-native review agent for error-handling defects. An LLM extracts
+findings and evidence; deterministic Rust code assigns priorities. It works with
+OpenAI or OpenRouter, reviews pull-request diffs or a full repository, and does
+not require GitHub Copilot or MCP.
+
+## What makes it different
+
+The model returns only observations:
+
+- one of twelve error-handling patterns (EH01–EH12),
+- a source location and verbatim evidence,
+- eight facts such as failure effect, exposure and observability,
+- a confidence value for the observation.
+
+It has **no severity, priority, risk or critical field**. A versioned policy
+then applies ordered rules, first match wins. Every priority in the output names
+the rule, policy version and facts that produced it. Missing facts are `unknown`;
+they are never treated as the worst case. A P0/P1 decision with an unknown
+decisive fact is downgraded to P2 and marked `unverified`.
+
+This makes priorities repeatable for identical findings and policy input. It
+does **not** prove that a finding is true. A wrong observation can be stably
+wrong. Evidence validation and human review remain necessary.
+
+## Install
+
+Download a release binary for Linux (x86_64/aarch64), macOS or Windows from the
+GitHub releases page, or build from source:
+
+```sh
+cargo install --path .
+```
+
+Errwise needs `git` only for `review diff` and `review repo`.
+
+## Quick start
+
+```sh
+export OPENAI_API_KEY=...       # or OPENROUTER_API_KEY
+errwise review diff \
+  --repo . \
+  --base origin/main \
+  --head HEAD \
+  --provider openai \
+  --model gpt-5.1
+```
+
+Use `--provider openrouter` with a provider-prefixed model ID. The CLI exits
+with:
+
+- `0`: completed, no blocking finding,
+- `1`: at least one blocking finding,
+- `2`: technical or validation failure.
+
+Artifacts are written to `.errwise/` by default:
+
+- `findings.raw.json`: validated model observations, no priority,
+- `findings.scored.json`: deterministic priorities and rule explanations,
+- `review.md`: human-readable review,
+- `results.sarif`: SARIF 2.1.0 for code scanning,
+- `run.json`: status, model, duration and usage metadata,
+- `coverage.json`: repository-mode coverage and skipped files,
+- `baseline-diff.json`: baseline comparison, when configured.
+
+A validation failure is a technical failure, not an empty successful review.
+There is no silent pass.
+
+## Full repository scans
+
+```sh
+errwise review repo \
+  --repo . \
+  --provider openrouter \
+  --model anthropic/claude-sonnet-4 \
+  --baseline .errwise-baseline.json \
+  --baseline-aware
+```
+
+`repo` mode uses `git ls-files`, stable sorting, include/exclude globs and
+size-bounded units. Findings must point to existing files, lines and verbatim
+source quotes. Create a baseline from a reviewed run with:
+
+```sh
+errwise baseline create \
+  --input .errwise/findings.raw.json \
+  --output .errwise-baseline.json
+```
+
+Baseline states are `new`, `known`, `changed`, `accepted` and
+`false_positive`. With `--baseline-aware`, only `new` and `changed` findings can
+block. Accepted and false-positive entries stay visible in the report. Removing
+a finding from a later scan produces a `fixed` entry in
+`baseline-diff.json`.
+
+Fingerprints currently use `path:pattern:line_start-line_end`; moved code can
+therefore look new. Treat baselines as a review aid, not as proof of a fix.
+
+## Offline scoring and validation
+
+The deterministic parts run without an API key:
+
+```sh
+errwise validate --input findings.json --repo .
+errwise score --input findings.json --output .errwise
+errwise policy check --policy policy.yaml
+```
+
+`validate` checks the strict schema, forbidden severity fields, paths, line
+ranges and source quotes. `score` repeats the same policy decision for the same
+JSON and policy and writes byte-identical scored JSON.
+
+## Policy
+
+Show the built-in policy:
+
+```sh
+errwise policy show-builtin > policy.yaml
+```
+
+The built-in policy is German-labeled for historical reasons; rule IDs are
+stable. An example custom policy is in [`examples/policy.yaml`](examples/policy.yaml).
+Rules are ordered and use `all`, `any`, `pattern_id`, fact comparisons and
+`any_other`. Unknown fields are rejected.
+
+Priorities by intent:
+
+- P0: externally reachable data/integrity damage, or material partial writes,
+- P1: silent failures or recoverable failures escalating to a larger outage,
+- P2: default / unverified / tested-and-observed paths,
+- P3: logged or propagated diagnostic findings.
+
+A policy change is a review-policy change and should be versioned and tested.
+
+## GitHub Action
+
+The composite action is in [`action.yml`](action.yml). A workflow example is in
+[`.github/workflows/review-example.yml`](.github/workflows/review-example.yml).
+The SARIF upload job needs `security-events: write`.
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+Tests include golden policy cases, schema rejection of a severity leak,
+evidence verification against real source lines, deterministic score bytes,
+baseline transitions, CLI exit codes and provider request shape. Provider calls
+are deliberately forced through a single `submit_findings` tool; free-form
+answers are rejected.
+
+## Scope and non-goals
+
+Errwise reviews error handling. It is not a general AI reviewer and not a proof
+that generated findings are correct. Executable witness tests and automated
+fix verification are not part of the current scope. Findings should be reviewed
+like any other automated review comment.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,102 @@
+use std::fmt::Write;
+
+use crate::baseline::{baseline_summary, BaselineDiff};
+use crate::model::{Priority, ScoredFinding, ScoredReport};
+
+pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
+    let mut out = String::new();
+    let counts = report.counts();
+    let _ = writeln!(out, "## Errwise error-handling review");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Policy `{}` v{} · {} finding(s): P0 {}, P1 {}, P2 {}, P3 {}",
+        report.policy,
+        report.policy_version,
+        report.findings.len(),
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3]
+    );
+    if let Some(baseline) = baseline {
+        let summary = baseline_summary(baseline);
+        let parts: Vec<String> = summary
+            .iter()
+            .map(|(kind, count)| format!("{kind}: {count}"))
+            .collect();
+        if !parts.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Baseline: {}", parts.join(", "));
+        }
+    }
+    if report.findings.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "No error-handling findings.");
+        return out;
+    }
+    for priority in [Priority::P0, Priority::P1, Priority::P2, Priority::P3] {
+        let findings: Vec<&ScoredFinding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.priority == priority)
+            .collect();
+        if findings.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### {priority}");
+        for finding in findings {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "**{} · {}:{}–{} · {}**",
+                finding.pattern_id,
+                finding.path,
+                finding.line_start,
+                finding.line_end,
+                finding.pattern_id_title()
+            );
+            let _ = writeln!(out);
+            let _ = writeln!(out, "{}", finding.message);
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "- Rule: `{}` · {}{}",
+                finding.matched_rule.as_deref().unwrap_or("default"),
+                finding.reason,
+                if finding.unverified {
+                    " · **unverified**"
+                } else {
+                    ""
+                }
+            );
+            if !finding.facts_used.is_empty() {
+                let _ = writeln!(out, "- Facts: {}", finding.facts_used.join(", "));
+            }
+            let _ = writeln!(out, "- Baseline: `{}`", finding.baseline_status.as_str());
+            for evidence in &finding.evidence {
+                let _ = writeln!(
+                    out,
+                    "- Evidence: `{}:{}` — `{}`",
+                    evidence.path, evidence.line, evidence.quote
+                );
+            }
+            if let Some(suggestion) = &finding.suggestion {
+                let _ = writeln!(out, "- Suggestion: {suggestion}");
+            }
+            let _ = writeln!(out, "- Fingerprint: `{}`", finding.fingerprint);
+        }
+    }
+    out
+}
+
+trait PatternTitle {
+    fn pattern_id_title(&self) -> &'static str;
+}
+
+impl PatternTitle for ScoredFinding {
+    fn pattern_id_title(&self) -> &'static str {
+        self.pattern_id.title()
+    }
+}

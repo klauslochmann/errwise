@@ -1,0 +1,26 @@
+{
+  "findings": [
+    {
+      "pattern_id": "EH03",
+      "path": "payment.py",
+      "line_start": 24,
+      "line_end": 27,
+      "facts": {
+        "failure_point": "io",
+        "failure_effect": "silent_wrong_value",
+        "data_class": "unknown",
+        "blast_radius": "single_call",
+        "exposure": "unknown",
+        "test_covers_path": "unknown",
+        "observability": "neither",
+        "recoverability": "recoverable_by_fallback"
+      },
+      "evidence": [
+        {"path": "payment.py", "line": 27, "quote": "return 1000"}
+      ],
+      "message": "Any read or parse failure silently becomes a fixed limit of 1000.",
+      "suggestion": "Distinguish an absent file from unreadable or malformed content and make the fallback explicit.",
+      "confidence": 0.94
+    }
+  ]
+}

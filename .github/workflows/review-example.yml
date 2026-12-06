@@ -1,0 +1,52 @@
+name: Errwise review
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: diff or repo
+        type: choice
+        options: [diff, repo]
+        default: diff
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: errwise
+        uses: errwise/errwise@v0.1.0
+        with:
+          mode: ${{ github.event_name == 'pull_request' && 'diff' || inputs.mode || 'repo' }}
+          base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          provider: openai
+          model: gpt-5.1
+          api-key: ${{ secrets.OPENAI_API_KEY }}
+          baseline: .errwise-baseline.json
+          baseline-aware: "false"
+          fail-on: P0,P1
+          output: .errwise
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('.errwise/results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .errwise/results.sarif
+          category: errwise
+
+      - name: Fail on blocking findings
+        if: always() && steps.errwise.outputs.exit-code != '0'
+        run: exit "${{ steps.errwise.outputs.exit-code }}"

@@ -1,0 +1,38 @@
+[package]
+name = "errwise"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Deterministic error-handling reviews for pull requests and repositories"
+license = "Apache-2.0"
+repository = "https://github.com/errwise/errwise"
+readme = "README.md"
+keywords = ["code-review", "error-handling", "static-analysis", "sarif"]
+categories = ["development-tools", "command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+globset = "0.4"
+jsonschema = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
