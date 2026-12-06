@@ -6,6 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{ProviderKind, ReviewInput};
 use errwise::policy::Policy;
+use errwise::providers::SamplingOptions;
 use errwise::review::{default_excludes, parse_fail_on, ReviewMode, ReviewOptions, Reviewer};
 use errwise::validate::{read_input, schema_errors, semantic_errors};
 use errwise::{EXIT_BLOCKED, EXIT_ERROR, EXIT_OK};
@@ -27,7 +28,7 @@ enum Command {
     /// Review a pull-request diff or an entire repository.
     Review {
         #[command(subcommand)]
-        mode: ReviewCommand,
+        mode: Box<ReviewCommand>,
     },
     /// Re-score an existing findings.raw.json without calling an LLM.
     Score(ScoreArgs),
@@ -88,6 +89,16 @@ struct ReviewArgs {
     /// Maximum completion tokens per review unit.
     #[arg(long, default_value_t = 16_000)]
     max_output_tokens: u32,
+    /// Sampling temperature. Omitted means the provider default.
+    #[arg(long)]
+    temperature: Option<f64>,
+    /// OpenRouter provider slug to pin the request to (for example `cohere`).
+    /// Requests are not allowed to fall back to another upstream.
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    /// Disable reasoning tokens (`--no-reasoning`) for models that emit them.
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
     /// Include glob, repeatable.
     #[arg(long = "include", default_values_t = default_include())]
     include: Vec<String>,
@@ -163,6 +174,22 @@ fn default_include() -> Vec<String> {
     vec!["**".into()]
 }
 
+fn print_findings(report: &errwise::model::ScoredReport) {
+    for finding in &report.findings {
+        println!(
+            "{} {} {}:{}-{} {} [{}] {}",
+            finding.priority,
+            finding.pattern_id,
+            finding.path,
+            finding.line_start,
+            finding.line_end,
+            finding.baseline_status.as_str(),
+            finding.matched_rule.as_deref().unwrap_or("default"),
+            finding.message
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -177,7 +204,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Review { mode } => {
-            let (review_mode, args) = match mode {
+            let (review_mode, args) = match *mode {
                 ReviewCommand::Diff(args) => (
                     ReviewMode::Diff {
                         base: args.base.clone(),
@@ -187,10 +214,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 ),
                 ReviewCommand::Repo(args) => (ReviewMode::Repo, args),
             };
+            let sampling = SamplingOptions {
+                temperature: args.temperature,
+                provider_slug: args.provider_slug.clone(),
+                reasoning_enabled: args.no_reasoning.then_some(false),
+            };
             let provider = errwise::providers::make_provider(
                 args.provider,
                 args.model.clone(),
                 args.max_output_tokens,
+                sampling.clone(),
             )?;
             let exclude = if args.exclude.is_empty() {
                 default_excludes()
@@ -211,7 +244,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 max_units: args.max_units,
                 fail_on: parse_fail_on(&args.fail_on)?,
                 baseline_aware: args.baseline_aware,
+                max_output_tokens: args.max_output_tokens,
+                sampling,
             };
+
             let outcome = Reviewer::new(&provider).run(&options).await?;
             println!(
                 "errwise: {} finding(s), exit {} — artifacts in {}",
@@ -219,19 +255,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 outcome.run.exit_code,
                 args.output.display()
             );
-            for finding in &outcome.report.findings {
-                println!(
-                    "{} {} {}:{}-{} {} [{}] {}",
-                    finding.priority,
-                    finding.pattern_id,
-                    finding.path,
-                    finding.line_start,
-                    finding.line_end,
-                    finding.baseline_status.as_str(),
-                    finding.matched_rule.as_deref().unwrap_or("default"),
-                    finding.message
-                );
-            }
+            print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
         }
         Command::Score(args) => {

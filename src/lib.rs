@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod git;
+pub mod hash;
 pub mod model;
 pub mod policy;
 pub mod providers;

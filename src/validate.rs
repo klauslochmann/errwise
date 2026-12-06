@@ -8,15 +8,20 @@ use crate::source::{safe_relative_path, Source, WorktreeSource};
 
 pub const FINDING_SCHEMA: &str = include_str!("../schemas/findings.schema.json");
 
-pub fn schema_errors(value: &Value) -> Result<Vec<String>> {
-    let schema: Value =
-        serde_json::from_str(FINDING_SCHEMA).context("parse embedded finding schema")?;
+/// Validate a value against an embedded JSON schema and return the violations
+/// as human-readable strings.
+pub fn schema_violations(schema_text: &str, value: &Value) -> Result<Vec<String>> {
+    let schema: Value = serde_json::from_str(schema_text).context("parse embedded JSON schema")?;
     let compiled = jsonschema::JSONSchema::compile(&schema)
-        .map_err(|error| anyhow::anyhow!("compile finding schema: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("compile embedded schema: {error}"))?;
     if let Err(errors) = compiled.validate(value) {
         return Ok(errors.map(|error| error.to_string()).collect());
     }
     Ok(Vec::new())
+}
+
+pub fn schema_errors(value: &Value) -> Result<Vec<String>> {
+    schema_violations(FINDING_SCHEMA, value)
 }
 
 pub fn semantic_errors(

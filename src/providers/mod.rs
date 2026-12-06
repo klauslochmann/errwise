@@ -22,9 +22,78 @@ pub struct Completion {
     pub payload: Value,
     pub usage: Option<Value>,
     pub model: String,
+    /// Transport-level facts about this call. Does not influence scoring.
+    pub metadata: ResponseMetadata,
     /// Complete provider response, retained so a failed review can be
     /// diagnosed without repeating the paid request.
     pub raw_response: Value,
+}
+
+/// Transport-level facts about a single provider call that are needed to
+/// explain run-to-run variation: which upstream served the request, whether
+/// the response was truncated, and what the provider called the answer.
+///
+/// None of these fields are allowed to influence scoring. They are recorded so
+/// that a stability experiment can separate "the model changed its mind" from
+/// "a different backend answered".
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ResponseMetadata {
+    /// Identifier assigned by the provider (`id` on the response body).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    /// OpenRouter's `provider` field, i.e. the upstream that served this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_provider: Option<String>,
+    /// Model identifier reported by the provider for this call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+}
+
+impl ResponseMetadata {
+    /// Extract the transport facts from a raw provider response. Missing fields
+    /// stay `None` instead of being guessed: an absent `system_fingerprint`
+    /// means the backend does not report one, not that nothing changed.
+    pub fn from_response(response: &Value) -> Self {
+        let choice = response.pointer("/choices/0");
+        let text = |pointer: &str| -> Option<String> {
+            response
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        };
+        Self {
+            response_id: text("/id"),
+            serving_provider: text("/provider"),
+            reported_model: text("/model"),
+            finish_reason: choice
+                .and_then(|choice| choice.get("finish_reason"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            native_finish_reason: choice
+                .and_then(|choice| choice.get("native_finish_reason"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            system_fingerprint: text("/system_fingerprint"),
+            created: response.get("created").and_then(Value::as_i64),
+        }
+    }
+
+    /// `true` when the provider stopped because it ran out of output budget
+    /// rather than because it finished the answer.
+    pub fn truncated(&self) -> bool {
+        matches!(
+            self.finish_reason.as_deref(),
+            Some("length") | Some("max_tokens")
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,6 +117,13 @@ pub struct ProviderError {
     pub response: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_text: Option<String>,
+    /// Usage reported by the provider for a failed call. Some failures (for
+    /// example a truncated tool call) are still billed, so the tokens and cost
+    /// must not be dropped just because the payload was unusable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Box<ResponseMetadata>>,
 }
 
 impl ProviderError {
@@ -58,6 +134,8 @@ impl ProviderError {
             http_status: None,
             response: None,
             response_text: None,
+            usage: None,
+            metadata: None,
         }
     }
 
@@ -68,6 +146,8 @@ impl ProviderError {
             http_status: Some(status),
             response: None,
             response_text: Some(cap_text(body)),
+            usage: None,
+            metadata: None,
         }
     }
 
@@ -78,6 +158,8 @@ impl ProviderError {
             http_status: None,
             response: None,
             response_text: Some(cap_text(body)),
+            usage: None,
+            metadata: None,
         }
     }
 
@@ -88,6 +170,8 @@ impl ProviderError {
             http_status: None,
             response: Some(response.clone()),
             response_text: None,
+            usage: response.get("usage").cloned().map(Box::new),
+            metadata: Some(Box::new(ResponseMetadata::from_response(response))),
         }
     }
 
@@ -100,6 +184,8 @@ impl ProviderError {
             http_status: None,
             response: Some(response.clone()),
             response_text: None,
+            usage: response.get("usage").cloned().map(Box::new),
+            metadata: Some(Box::new(ResponseMetadata::from_response(response))),
         }
     }
 
@@ -110,6 +196,8 @@ impl ProviderError {
             http_status: None,
             response: Some(response.clone()),
             response_text: None,
+            usage: response.get("usage").cloned().map(Box::new),
+            metadata: Some(Box::new(ResponseMetadata::from_response(response))),
         }
     }
 }
@@ -196,6 +284,37 @@ pub fn build_request(
     user_prompt: &str,
     max_output_tokens: u32,
 ) -> Result<Value> {
+    build_request_with(
+        kind,
+        model,
+        system_prompt,
+        user_prompt,
+        max_output_tokens,
+        None,
+    )
+}
+
+/// Sampling and routing controls that a stability experiment needs to hold
+/// constant. `temperature` stays at the provider's default when the caller does
+/// not ask for anything else.
+#[derive(Debug, Clone, Default)]
+pub struct SamplingOptions {
+    pub temperature: Option<f64>,
+    /// OpenRouter provider slug. Pins the request to one upstream.
+    pub provider_slug: Option<String>,
+    /// Ask the provider to omit reasoning tokens from the answer. Unset leaves
+    /// the provider default (DeepSeek reasons by default).
+    pub reasoning_enabled: Option<bool>,
+}
+
+pub fn build_request_with(
+    kind: ProviderKind,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_output_tokens: u32,
+    sampling: Option<&SamplingOptions>,
+) -> Result<Value> {
     let mut request = json!({
         "model": model,
         "messages": [
@@ -209,19 +328,48 @@ pub fn build_request(
     match kind {
         ProviderKind::Openai => {
             // Chat Completions reasoning models require this name and may reject
-            // the deprecated max_tokens. temperature is deliberately omitted:
-            // several current models only accept their default sampling value.
+            // the deprecated max_tokens. temperature is deliberately omitted
+            // unless the caller pins it: several current models only accept
+            // their default sampling value.
             request["max_completion_tokens"] = json!(max_output_tokens);
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, false);
+            }
         }
         ProviderKind::Openrouter => {
             // OpenRouter accepts max_tokens across its provider pool and routes
             // to providers that declare support for the parameters we send.
             request["max_tokens"] = json!(max_output_tokens);
-            request["temperature"] = json!(0);
+            request["temperature"] = json!(sampling.and_then(|s| s.temperature).unwrap_or(0.0));
             request["provider"] = json!({"require_parameters": true});
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, true);
+            }
         }
     }
     Ok(request)
+}
+
+fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: bool) {
+    if let Some(temperature) = sampling.temperature {
+        request["temperature"] = json!(temperature);
+    }
+    if let Some(enabled) = sampling.reasoning_enabled {
+        // OpenRouter speaks "reasoning": {"enabled": bool}; the OpenAI-compatible
+        // reasoning field is "reasoning_effort". Only the portable form is used.
+        request["reasoning"] = json!({"enabled": enabled});
+    }
+    if openrouter {
+        if let Some(slug) = &sampling.provider_slug {
+            let mut provider = request
+                .get("provider")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            provider["only"] = json!([slug]);
+            provider["allow_fallbacks"] = json!(false);
+            request["provider"] = provider;
+        }
+    }
 }
 
 pub fn http_client() -> Result<reqwest::Client> {
@@ -236,10 +384,11 @@ pub fn make_provider(
     kind: ProviderKind,
     model: String,
     max_output_tokens: u32,
+    sampling: SamplingOptions,
 ) -> Result<OpenAiCompatible> {
     match kind {
-        ProviderKind::Openai => OpenAiCompatible::new(kind, model, max_output_tokens),
-        ProviderKind::Openrouter => openrouter::make(model, max_output_tokens),
+        ProviderKind::Openai => OpenAiCompatible::new(kind, model, max_output_tokens, sampling),
+        ProviderKind::Openrouter => openrouter::make(model, max_output_tokens, sampling),
     }
 }
 
@@ -282,7 +431,94 @@ mod tests {
         assert_eq!(request["provider"]["require_parameters"], true);
         assert_eq!(request["max_tokens"], 100);
         assert!(request.get("max_completion_tokens").is_none());
-        assert_eq!(request["temperature"], 0);
+        assert_eq!(request["temperature"], 0.0);
+    }
+
+    #[test]
+    fn openrouter_pins_a_single_upstream_when_asked() {
+        let sampling = SamplingOptions {
+            temperature: Some(0.0),
+            provider_slug: Some("cohere".into()),
+            reasoning_enabled: Some(false),
+        };
+        let request = build_request_with(
+            ProviderKind::Openrouter,
+            "deepseek/test",
+            "s",
+            "u",
+            100,
+            Some(&sampling),
+        )
+        .unwrap();
+        assert_eq!(request["provider"]["only"], serde_json::json!(["cohere"]));
+        assert_eq!(request["provider"]["allow_fallbacks"], false);
+        assert_eq!(request["provider"]["require_parameters"], true);
+        assert_eq!(request["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn openai_request_never_pins_an_openrouter_upstream() {
+        let sampling = SamplingOptions {
+            temperature: Some(0.3),
+            provider_slug: Some("cohere".into()),
+            reasoning_enabled: None,
+        };
+        let request = build_request_with(
+            ProviderKind::Openai,
+            "gpt-test",
+            "s",
+            "u",
+            100,
+            Some(&sampling),
+        )
+        .unwrap();
+        assert_eq!(request["temperature"], 0.3);
+        assert!(request.get("provider").is_none());
+        assert!(request.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn response_metadata_records_the_serving_upstream_and_truncation() {
+        let response = serde_json::json!({
+            "id": "gen-123",
+            "model": "deepseek/deepseek-v4.1-flash",
+            "provider": "Cohere",
+            "system_fingerprint": "vllm-test",
+            "created": 1_700_000_000,
+            "choices": [{
+                "finish_reason": "length",
+                "native_finish_reason": "length",
+                "message": {"content": "truncated"}
+            }]
+        });
+        let metadata = ResponseMetadata::from_response(&response);
+        assert_eq!(metadata.serving_provider.as_deref(), Some("Cohere"));
+        assert_eq!(metadata.response_id.as_deref(), Some("gen-123"));
+        assert_eq!(metadata.system_fingerprint.as_deref(), Some("vllm-test"));
+        assert_eq!(metadata.finish_reason.as_deref(), Some("length"));
+        assert_eq!(metadata.created, Some(1_700_000_000));
+        assert!(metadata.truncated());
+    }
+
+    #[test]
+    fn failed_calls_keep_usage_and_transport_metadata() {
+        let response = serde_json::json!({
+            "id": "gen-truncated",
+            "provider": "BaseTen",
+            "usage": {"completion_tokens": 16000, "cost": 0.02},
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "no tool call"}
+            }]
+        });
+        let error = extract_payload(&response).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MissingToolCall);
+        assert_eq!(error.usage.as_ref().unwrap()["completion_tokens"], 16000);
+        assert_eq!(
+            error.metadata.as_ref().unwrap().serving_provider.as_deref(),
+            Some("BaseTen")
+        );
+        assert!(error.metadata.as_ref().unwrap().truncated());
     }
 
     #[test]

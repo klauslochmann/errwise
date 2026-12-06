@@ -2,8 +2,8 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, endpoint, extract_payload, http_client, Completion, ProviderError, ReviewProvider,
-    SYSTEM_PROMPT,
+    api_key, build_request_with, endpoint, extract_payload, http_client, Completion, ProviderError,
+    ReviewProvider, SamplingOptions, SYSTEM_PROMPT,
 };
 use crate::model::ProviderKind;
 
@@ -14,10 +14,16 @@ pub struct OpenAiCompatible {
     model: String,
     kind: ProviderKind,
     max_output_tokens: u32,
+    sampling: SamplingOptions,
 }
 
 impl OpenAiCompatible {
-    pub fn new(kind: ProviderKind, model: String, max_output_tokens: u32) -> Result<Self> {
+    pub fn new(
+        kind: ProviderKind,
+        model: String,
+        max_output_tokens: u32,
+        sampling: SamplingOptions,
+    ) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
             endpoint: endpoint(kind),
@@ -25,18 +31,30 @@ impl OpenAiCompatible {
             model,
             kind,
             max_output_tokens,
+            sampling,
         })
     }
 
     async fn submit_inner(&self, user_prompt: &str) -> Result<Completion, ProviderError> {
-        let body = super::build_request(
+        let body = build_request_with(
             self.kind,
             &self.model,
             SYSTEM_PROMPT,
             user_prompt,
             self.max_output_tokens,
+            Some(&self.sampling),
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        self.send(body).await
+    }
+
+    async fn send(&self, body: Value) -> Result<Completion, ProviderError> {
+        let value = self.post(body).await?;
+        let payload = extract_payload(&value)?;
+        Ok(Self::completion(value, payload, &self.model))
+    }
+
+    async fn post(&self, body: Value) -> Result<Value, ProviderError> {
         let response = self
             .http
             .post(&self.endpoint)
@@ -53,19 +71,21 @@ impl OpenAiCompatible {
         if !status.is_success() {
             return Err(ProviderError::http(status.as_u16(), text));
         }
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|error| ProviderError::invalid_json(text, error))?;
-        let payload = extract_payload(&value)?;
-        Ok(Completion {
+        serde_json::from_str(&text).map_err(|error| ProviderError::invalid_json(text, error))
+    }
+
+    fn completion(value: Value, payload: Value, fallback_model: &str) -> Completion {
+        Completion {
             payload,
             usage: value.get("usage").cloned(),
             model: value
                 .get("model")
                 .and_then(Value::as_str)
-                .unwrap_or(&self.model)
+                .unwrap_or(fallback_model)
                 .to_string(),
+            metadata: super::ResponseMetadata::from_response(&value),
             raw_response: value,
-        })
+        }
     }
 }
 
