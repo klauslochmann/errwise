@@ -83,6 +83,14 @@ pairs with the model; `--dedup exact` merges only identical fingerprints;
 falls back to `exact`. Use `--provider-slug` to pin the OpenRouter upstream and
 `--temperature` to control sampling.
 
+A submission that fails validation is sent back to the model with the errors
+and the character-exact source lines, up to `--max-repairs` times (default 2).
+The repair prompt prints the real line next to the rejected quote, because a
+model at `temperature 0` otherwise resubmits its mistake byte-identically. A
+quote that differs only by a trailing `,`/`;`, whitespace or a `\u{...}` escape
+of a character the file contains literally counts as matching: the model read
+the line, and presentation is not evidence quality.
+
 A validation failure is a technical failure, not an empty successful review.
 There is no silent pass.
 
