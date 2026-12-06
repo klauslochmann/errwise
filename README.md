@@ -66,6 +66,23 @@ Artifacts are written to `.errwise/` by default:
 - `coverage.json`: repository-mode coverage and skipped files,
 - `baseline-diff.json`: baseline comparison, when configured.
 
+By default a review runs `--runs 3` independent times and merges the results.
+Each inner review is preserved in `run-1/`, `run-2/`, … and the merge adds:
+
+- `runs.json`: status, duration and findings per inner review,
+- `findings.union.json`: deduplicated union before scoring,
+- `findings.jsonl`: scored findings with `runs_seen`/`runs_total`,
+- `dedup-report.json` and `dedup.jsonl`: adjudication status, verdicts and
+  costs; the verdict cache is `dedup-cache.jsonl`,
+- `run.json`: the environment record (model, temperature, provider slug,
+  policy/schema/prompt hashes, repo head/tree) for reproducibility.
+
+`--runs 1` disables the union. `--dedup llm` (default) adjudicates candidate
+pairs with the model; `--dedup exact` merges only identical fingerprints;
+`--dedup off` keeps every run's findings. Adjudication that cannot be completed
+falls back to `exact`. Use `--provider-slug` to pin the OpenRouter upstream and
+`--temperature` to control sampling.
+
 A validation failure is a technical failure, not an empty successful review.
 There is no silent pass.
 
@@ -161,6 +178,20 @@ Errwise reviews error handling. It is not a general AI reviewer and not a proof
 that generated findings are correct. Executable witness tests and automated
 fix verification are not part of the current scope. Findings should be reviewed
 like any other automated review comment.
+
+## Stability
+
+Five independent full-repository reviews of the same frozen codebase produce
+different findings. In our measurements, three runs merged with LLM dedup raise
+the mean pairwise Jaccard similarity of the finding sets from 0.38 to 0.59 and
+the number of findings seen by every invocation from 8 to 21. Priorities were
+identical across runs for 20 of 21 such recurring findings.
+
+The one remaining shift is not caused by the merge: the same defect is labelled
+EH01 in some runs and EH02 in others, and the built-in rule `eh-r03` only matches
+some patterns. That is a policy/taxonomy issue, documented with the raw numbers
+in [`docs/stability-experiments.md`](docs/stability-experiments.md). The
+measurement tool is in [`experiments/`](experiments/).
 
 ## Scientific background
 

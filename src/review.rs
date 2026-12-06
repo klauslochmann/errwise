@@ -11,9 +11,18 @@ use crate::baseline::{Baseline, BaselineDiff};
 use crate::git::GitRepo;
 use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
 use crate::policy::Policy;
-use crate::providers::{ProviderError, ProviderErrorKind, ReviewProvider, TOOL_NAME};
+use crate::providers::{
+    ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions, TOOL_NAME,
+};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors, semantic_errors_with_source, DiffScope};
+
+pub mod multi;
+
+pub use multi::{
+    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,
+    RunSummary,
+};
 
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
@@ -30,6 +39,10 @@ pub struct ReviewOptions {
     pub max_units: usize,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
+    /// Output token budget per unit, recorded for reproducibility.
+    pub max_output_tokens: u32,
+    /// Sampling and routing controls; recorded so a run can be repeated exactly.
+    pub sampling: SamplingOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +77,38 @@ pub struct RunReport {
     /// SHA-256 over the canonical raw findings, the effective policy and
     /// scoring-relevant metadata. Identical inputs produce identical values.
     pub input_fingerprint: String,
+    /// Everything below is recorded for reproducibility: it does not influence
+    /// scoring, but a stability experiment needs to prove that two runs saw the
+    /// same input and the same request parameters.
+    #[serde(flatten)]
+    pub environment: RunEnvironment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEnvironment {
+    /// Model as requested on the command line, before any provider routing.
+    pub requested_model: String,
+    pub temperature: Option<f64>,
+    /// OpenRouter upstream the run was pinned to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_slug: Option<String>,
+    pub reasoning_enabled: Option<bool>,
+    pub max_output_tokens: u32,
+    pub max_unit_chars: usize,
+    pub max_file_bytes: usize,
+    pub context_lines: usize,
+    pub max_units: usize,
+    /// `git rev-parse HEAD` of the reviewed repository, and whether its tracked
+    /// content changed during the run. `None` outside a git work tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_tree: Option<String>,
+    pub policy_sha256: String,
+    pub schema_sha256: String,
+    pub system_prompt_sha256: String,
+    pub started_at: String,
+    pub finished_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +162,10 @@ struct UnitAttempt {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<Value>,
+    /// Transport facts for this call: serving upstream, finish reason, whether
+    /// the answer was cut off by the output budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<crate::providers::ResponseMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_file: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +178,16 @@ struct UnitAttempt {
     raw_response: Option<Value>,
     #[serde(skip)]
     payload: Option<Value>,
+}
+
+/// Where a finding came from: which review unit submitted it and through which
+/// attempt (initial call, protocol retry or semantic repair).
+#[derive(Debug, Clone, Serialize)]
+struct FindingOrigin {
+    fingerprint: String,
+    unit: usize,
+    attempt: usize,
+    purpose: String,
 }
 
 #[derive(Debug)]
@@ -200,6 +259,7 @@ impl<'a> Reviewer<'a> {
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
         let started = Instant::now();
+        let started_wall = std::time::SystemTime::now();
         std::fs::create_dir_all(&options.output_dir)
             .with_context(|| format!("create output directory {}", options.output_dir.display()))?;
         for name in [
@@ -208,6 +268,7 @@ impl<'a> Reviewer<'a> {
             "findings.raw.json",
             "findings.raw.partial.json",
             "findings.scored.json",
+            "findings.jsonl",
             "review.md",
             "results.sarif",
             "run.json",
@@ -227,7 +288,7 @@ impl<'a> Reviewer<'a> {
                 .with_context(|| format!("remove stale {}", units_dir.display()))?;
         }
 
-        let result = self.run_inner(options, started).await;
+        let result = self.run_inner(options, started, started_wall).await;
         if let Err(error) = &result {
             let error_path = options.output_dir.join("error.json");
             if !error_path.exists() {
@@ -274,7 +335,12 @@ impl<'a> Reviewer<'a> {
         result
     }
 
-    async fn run_inner(&self, options: &ReviewOptions, started: Instant) -> Result<ReviewOutcome> {
+    async fn run_inner(
+        &self,
+        options: &ReviewOptions,
+        started: Instant,
+        started_wall: std::time::SystemTime,
+    ) -> Result<ReviewOutcome> {
         let policy = Policy::load(options.policy_path.as_deref())?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
@@ -379,6 +445,7 @@ impl<'a> Reviewer<'a> {
             findings: Vec::new(),
         };
         let mut unit_infos = Vec::new();
+        let mut origins: Vec<FindingOrigin> = Vec::new();
         let mut usage = Vec::new();
         let mut observed_models = Vec::new();
         let mut warnings = Vec::new();
@@ -461,6 +528,19 @@ impl<'a> Reviewer<'a> {
                             unit.id,
                             before - input.findings.len()
                         ));
+                    }
+                    let accepted = attempts.last();
+                    let accepted_attempt = accepted.map(|attempt| attempt.attempt).unwrap_or(0);
+                    let accepted_purpose = accepted
+                        .map(|attempt| attempt.purpose.clone())
+                        .unwrap_or_else(|| "unknown".into());
+                    for finding in &input.findings {
+                        origins.push(FindingOrigin {
+                            fingerprint: finding.fingerprint(),
+                            unit: unit.id,
+                            attempt: accepted_attempt,
+                            purpose: accepted_purpose.clone(),
+                        });
                     }
                     let unit_findings = input.findings.len();
                     raw.findings.append(&mut input.findings);
@@ -609,6 +689,35 @@ impl<'a> Reviewer<'a> {
             skipped,
             units: unit_infos.clone(),
         });
+        let repo_head = repo.head().ok();
+        let repo_tree = Some(format!(
+            "sha256:{}",
+            sha256_hex(&workspace_fingerprint(&selected))
+        ));
+        let environment = RunEnvironment {
+            requested_model: self.provider.model().into(),
+            temperature: options.sampling.temperature,
+            provider_slug: options.sampling.provider_slug.clone(),
+            reasoning_enabled: options.sampling.reasoning_enabled,
+            max_output_tokens: options.max_output_tokens,
+            max_unit_chars: options.max_unit_chars,
+            max_file_bytes: options.max_file_bytes,
+            context_lines: options.context_lines,
+            max_units: options.max_units,
+            repo_head,
+            repo_tree,
+            policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
+            schema_sha256: format!(
+                "sha256:{}",
+                sha256_hex(crate::validate::FINDING_SCHEMA.as_bytes())
+            ),
+            system_prompt_sha256: format!(
+                "sha256:{}",
+                sha256_hex(crate::providers::SYSTEM_PROMPT.as_bytes())
+            ),
+            started_at: rfc3339_utc(started_wall),
+            finished_at: rfc3339_utc(std::time::SystemTime::now()),
+        };
         let run = RunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -636,6 +745,7 @@ impl<'a> Reviewer<'a> {
             warnings,
             usage,
             input_fingerprint,
+            environment,
         };
         write_progress(
             options,
@@ -659,6 +769,7 @@ impl<'a> Reviewer<'a> {
             &run,
             baseline_diff.as_ref(),
             coverage.as_ref(),
+            &origins,
         )?;
         Ok(ReviewOutcome {
             report,
@@ -694,12 +805,15 @@ impl<'a> Reviewer<'a> {
                             | ProviderErrorKind::InvalidResponse
                     );
                     let raw_response = error.response.clone();
+                    let error_usage = error.usage.clone();
+                    let error_metadata = error.metadata.clone();
                     attempts.push(UnitAttempt {
                         attempt: attempt_number,
                         purpose: purpose.into(),
                         outcome: "provider_error".into(),
                         model: None,
-                        usage: None,
+                        usage: error_usage.clone().map(|value| *value),
+                        metadata: error_metadata.map(|metadata| *metadata),
                         response_file: None,
                         payload_file: None,
                         provider_error: Some(error.clone()),
@@ -707,6 +821,9 @@ impl<'a> Reviewer<'a> {
                         raw_response,
                         payload: None,
                     });
+                    if let Some(value) = error_usage {
+                        usage.push(*value);
+                    }
                     if retryable && protocol_retries == 0 {
                         protocol_retries += 1;
                         prompt = format!(
@@ -744,6 +861,7 @@ impl<'a> Reviewer<'a> {
                         outcome: outcome.into(),
                         model: Some(completion.model.clone()),
                         usage: completion.usage.clone(),
+                        metadata: Some(completion.metadata.clone()),
                         response_file: None,
                         payload_file: None,
                         provider_error: None,
@@ -870,7 +988,7 @@ fn write_unit_artifacts(
     write_json(&dir.join("status.json"), &status_value)
 }
 
-fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
+pub(crate) fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"errwise-input-v1\0");
     hasher.update(serde_json::to_vec(raw)?);
@@ -879,6 +997,62 @@ fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
     hasher.update(b"\0schema\0");
     hasher.update(crate::validate::FINDING_SCHEMA.as_bytes());
     Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
+/// Content hash over exactly the files that were reviewed, in review order.
+/// Two runs that hash the same saw byte-identical input, regardless of how the
+/// repository reached that state.
+fn workspace_fingerprint(files: &[SelectedFile]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"errwise-workspace-v1\0");
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((file.bytes.len() as u64).to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(&file.bytes);
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_vec()
+}
+
+/// SHA-256 of the policy source text, so a run recorded a hash that changes if
+/// the on-disk policy changes even when the parsed struct happens to match.
+pub fn policy_source_sha256(path: Option<&Path>) -> Result<String> {
+    let text = match path {
+        Some(path) => {
+            std::fs::read(path).with_context(|| format!("read policy {}", path.display()))?
+        }
+        None => crate::policy::BUILTIN_POLICY.as_bytes().to_vec(),
+    };
+    Ok(format!("sha256:{}", sha256_hex(&text)))
+}
+
+/// RFC 3339 / ISO-8601 UTC timestamp without pulling in a date library.
+pub fn rfc3339_utc(time: std::time::SystemTime) -> String {
+    let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(error) => -(error.duration().as_secs() as i64),
+    };
+    let days = seconds.div_euclid(86_400);
+    let secs_of_day = seconds.rem_euclid(86_400);
+    let (hour, minute, second) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn validate_payload(
@@ -1027,10 +1201,12 @@ fn write_artifacts(
     run: &RunReport,
     baseline_diff: Option<&BaselineDiff>,
     coverage: Option<&CoverageReport>,
+    origins: &[FindingOrigin],
 ) -> Result<()> {
     let dir = &options.output_dir;
     write_json(&dir.join("findings.raw.json"), raw)?;
     write_json(&dir.join("findings.scored.json"), report)?;
+    write_findings_jsonl(&dir.join("findings.jsonl"), report, origins)?;
     std::fs::write(
         dir.join("review.md"),
         crate::report::render_markdown(report, baseline_diff),
@@ -1049,7 +1225,69 @@ fn write_artifacts(
     Ok(())
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+/// One line per scored finding, flattened for stability analysis: the anchor
+/// (path, pattern, line range), the assigned priority and rule, the facts that
+/// were actually consulted, and where the finding was produced.
+///
+/// The scored JSON already contains most of this, but it is nested, lacks the
+/// unit/attempt origin, and is rewritten wholesale on every run. A line-oriented
+/// file is what an analysis script wants to diff across runs.
+fn write_findings_jsonl(
+    path: &Path,
+    report: &ScoredReport,
+    origins: &[FindingOrigin],
+) -> Result<()> {
+    let mut out = String::new();
+    for finding in &report.findings {
+        let origin = origins
+            .iter()
+            .find(|origin| origin.fingerprint == finding.fingerprint);
+        let extra = json!({
+            "unit": origin.map(|origin| origin.unit),
+            "attempt": origin.map(|origin| origin.attempt),
+            "attempt_purpose": origin.map(|origin| origin.purpose.clone()),
+        });
+        out.push_str(&serde_json::to_string(&finding_record(finding, extra))?);
+        out.push('\n');
+    }
+    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+}
+
+/// The flat, analysis-friendly line for a single scored finding. `extra` carries
+/// the multi-run union fields (`runs_seen`, `runs_total`, `run_indexes`) so the
+/// single-run and union artifacts share one record shape.
+pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Value {
+    let mut record = json!({
+        "fingerprint": finding.fingerprint,
+        "path": finding.path,
+        "line_start": finding.line_start,
+        "line_end": finding.line_end,
+        "pattern_id": finding.pattern_id,
+        "priority": finding.priority,
+        "matched_rule": finding.matched_rule,
+        "reason": finding.reason,
+        "unverified": finding.unverified,
+        "facts": finding.facts,
+        "facts_used": finding.facts_used,
+        "confidence": finding.confidence,
+        "message": finding.message,
+        "message_sha256": crate::hash::sha256_hex(finding.message.as_bytes()),
+        "suggestion": finding.suggestion,
+        "evidence": finding.evidence,
+    });
+    if let (Some(object), Some(extra)) = (record.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    record
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    crate::hash::sha256_hex(bytes)
+}
+
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))
 }
@@ -1156,6 +1394,7 @@ mod tests {
                 payload: payload.clone(),
                 usage: Some(json!({"total_tokens": 12})),
                 model: "gpt-5.1-2025-11-13".into(),
+                metadata: Default::default(),
                 raw_response: json!({"choices": [{"message": {}}], "payload": payload}),
             })
         }
@@ -1184,6 +1423,8 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
+            max_output_tokens: 16_000,
+            sampling: SamplingOptions::default(),
         }
     }
 
@@ -1241,6 +1482,7 @@ mod tests {
             payload: payload.clone(),
             usage: Some(json!({"total_tokens": 12})),
             model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
             raw_response: json!({
                 "id": "gen-test",
                 "model": "deepseek/deepseek-v4.1-flash",
@@ -1481,6 +1723,59 @@ mod tests {
             .path()
             .join("units/unit-001/attempt-1-response.json")
             .is_file());
+        // The run environment is recorded so two runs can be proven identical.
+        assert_eq!(
+            outcome.run.environment.requested_model,
+            "deepseek/deepseek-v4.1-flash"
+        );
+        assert_eq!(outcome.run.environment.max_output_tokens, 16_000);
+        assert!(outcome.run.environment.policy_sha256.starts_with("sha256:"));
+        assert!(outcome.run.environment.repo_tree.is_some());
+        assert!(outcome.run.environment.repo_head.is_some());
+        assert!(outcome.run.environment.started_at.ends_with('Z'));
+        assert!(outcome.run.environment.finished_at.ends_with('Z'));
+    }
+
+    #[tokio::test]
+    async fn findings_jsonl_records_anchor_priority_and_origin() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![Ok(completion(valid_payload()))]);
+        Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(output.path().join("findings.jsonl")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let record: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record["path"], "payment.py");
+        assert_eq!(record["pattern_id"], "EH02");
+        assert_eq!(record["line_start"], 17);
+        assert_eq!(record["priority"], "P1");
+        // The origin ties the finding back to the unit and the accepted attempt.
+        assert_eq!(record["unit"], 1);
+        assert_eq!(record["attempt"], 1);
+        assert_eq!(record["attempt_purpose"], "initial");
+        assert!(record["message_sha256"].as_str().unwrap().len() == 64);
+    }
+
+    #[tokio::test]
+    async fn findings_jsonl_marks_findings_that_needed_a_protocol_retry() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Err(missing_tool_error("{\"findings\":[]}")),
+            Ok(completion(valid_payload())),
+        ]);
+        Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(output.path().join("findings.jsonl")).unwrap();
+        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(record["attempt"], 2);
+        assert_eq!(record["attempt_purpose"], "tool_retry");
     }
 
     #[tokio::test]
@@ -1521,6 +1816,8 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
+            max_output_tokens: 16_000,
+            sampling: SamplingOptions::default(),
         };
         let outcome = Reviewer::new(&FakeProvider).run(&options).await.unwrap();
         assert_eq!(outcome.run.model, "gpt-5.1-2025-11-13");

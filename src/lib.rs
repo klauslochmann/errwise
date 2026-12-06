@@ -1,5 +1,6 @@
 pub mod baseline;
 pub mod git;
+pub mod hash;
 pub mod model;
 pub mod policy;
 pub mod providers;
@@ -10,7 +11,10 @@ pub mod validate;
 
 pub use model::{PatternId, Priority};
 pub use policy::Policy;
-pub use review::{ReviewOptions, ReviewOutcome, Reviewer};
+pub use review::{
+    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, ReviewOptions,
+    ReviewOutcome, Reviewer,
+};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BLOCKED: i32 = 1;

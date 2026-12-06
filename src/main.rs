@@ -6,7 +6,12 @@ use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{ProviderKind, ReviewInput};
 use errwise::policy::Policy;
-use errwise::review::{default_excludes, parse_fail_on, ReviewMode, ReviewOptions, Reviewer};
+use errwise::providers::SamplingOptions;
+use errwise::review::multi::DedupMode;
+use errwise::review::{
+    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
+    ReviewOptions, Reviewer,
+};
 use errwise::validate::{read_input, schema_errors, semantic_errors};
 use errwise::{EXIT_BLOCKED, EXIT_ERROR, EXIT_OK};
 
@@ -27,7 +32,7 @@ enum Command {
     /// Review a pull-request diff or an entire repository.
     Review {
         #[command(subcommand)]
-        mode: ReviewCommand,
+        mode: Box<ReviewCommand>,
     },
     /// Re-score an existing findings.raw.json without calling an LLM.
     Score(ScoreArgs),
@@ -88,6 +93,16 @@ struct ReviewArgs {
     /// Maximum completion tokens per review unit.
     #[arg(long, default_value_t = 16_000)]
     max_output_tokens: u32,
+    /// Sampling temperature. Omitted means the provider default.
+    #[arg(long)]
+    temperature: Option<f64>,
+    /// OpenRouter provider slug to pin the request to (for example `cohere`).
+    /// Requests are not allowed to fall back to another upstream.
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    /// Disable reasoning tokens (`--no-reasoning`) for models that emit them.
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
     /// Include glob, repeatable.
     #[arg(long = "include", default_values_t = default_include())]
     include: Vec<String>,
@@ -106,6 +121,24 @@ struct ReviewArgs {
     /// Hard cap on LLM calls/units.
     #[arg(long, default_value_t = 100)]
     max_units: usize,
+    /// Number of independent reviews to run and merge. 1 disables the union.
+    #[arg(long, env = "ERRWISE_RUNS", default_value_t = errwise::review::multi::DEFAULT_RUNS)]
+    runs: usize,
+    /// How the union of the runs is deduplicated.
+    #[arg(long, value_enum, default_value_t = DedupMode::Llm)]
+    dedup: DedupMode,
+    /// Model for the dedup adjudication; defaults to the review model.
+    #[arg(long, env = "ERRWISE_DEDUP_MODEL")]
+    dedup_model: Option<String>,
+    /// Line window within which two findings are proposed as one defect.
+    #[arg(long, default_value_t = errwise::review::multi::DEFAULT_DEDUP_WINDOW)]
+    dedup_window: usize,
+    /// Candidate pairs per adjudication call.
+    #[arg(long, default_value_t = errwise::review::multi::DEFAULT_DEDUP_BATCH)]
+    dedup_batch: usize,
+    /// Verdict cache reused across invocations. Defaults to <output>/dedup-cache.jsonl.
+    #[arg(long)]
+    dedup_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -163,6 +196,49 @@ fn default_include() -> Vec<String> {
     vec!["**".into()]
 }
 
+fn print_findings(report: &errwise::model::ScoredReport) {
+    for finding in &report.findings {
+        println!(
+            "{} {} {}:{}-{} {} [{}] {}",
+            finding.priority,
+            finding.pattern_id,
+            finding.path,
+            finding.line_start,
+            finding.line_end,
+            finding.baseline_status.as_str(),
+            finding.matched_rule.as_deref().unwrap_or("default"),
+            finding.message
+        );
+    }
+}
+
+/// One line about what the dedup step cost. Tokens and cost are summed when the
+/// provider reports them; a provider that omits them leaves the line at the
+/// call count rather than inventing a number.
+fn usage_summary(usage: &[serde_json::Value]) -> String {
+    let calls = usage.len();
+    let mut tokens = 0u64;
+    let mut cost = 0f64;
+    let mut has_cost = false;
+    for entry in usage {
+        if let Some(total) = entry
+            .get("total_tokens")
+            .and_then(serde_json::Value::as_u64)
+        {
+            tokens += total;
+        }
+        if let Some(reported) = entry.get("cost").and_then(serde_json::Value::as_f64) {
+            cost += reported;
+            has_cost = true;
+        }
+    }
+    let mut text = format!("{calls} call(s), {tokens} tokens");
+    if has_cost {
+        text.push_str(&format!(", ${cost:.5}"));
+    }
+    text
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -177,7 +253,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Review { mode } => {
-            let (review_mode, args) = match mode {
+            let (review_mode, args) = match *mode {
                 ReviewCommand::Diff(args) => (
                     ReviewMode::Diff {
                         base: args.base.clone(),
@@ -187,10 +263,16 @@ async fn run(cli: Cli) -> Result<i32> {
                 ),
                 ReviewCommand::Repo(args) => (ReviewMode::Repo, args),
             };
+            let sampling = SamplingOptions {
+                temperature: args.temperature,
+                provider_slug: args.provider_slug.clone(),
+                reasoning_enabled: args.no_reasoning.then_some(false),
+            };
             let provider = errwise::providers::make_provider(
                 args.provider,
                 args.model.clone(),
                 args.max_output_tokens,
+                sampling.clone(),
             )?;
             let exclude = if args.exclude.is_empty() {
                 default_excludes()
@@ -211,27 +293,64 @@ async fn run(cli: Cli) -> Result<i32> {
                 max_units: args.max_units,
                 fail_on: parse_fail_on(&args.fail_on)?,
                 baseline_aware: args.baseline_aware,
+                max_output_tokens: args.max_output_tokens,
+                sampling,
             };
-            let outcome = Reviewer::new(&provider).run(&options).await?;
+
+            if args.runs <= 1 {
+                let outcome = Reviewer::new(&provider).run(&options).await?;
+                println!(
+                    "errwise: {} finding(s), exit {} — artifacts in {}",
+                    outcome.report.findings.len(),
+                    outcome.run.exit_code,
+                    args.output.display()
+                );
+                print_findings(&outcome.report);
+                return Ok(outcome.run.exit_code);
+            }
+
+            let dedup_options = DedupOptions {
+                mode: args.dedup,
+                window: args.dedup_window,
+                batch: args.dedup_batch,
+                cache_path: args.dedup_cache,
+            };
+            let multi_options = MultiReviewOptions {
+                review: options,
+                runs: args.runs,
+                dedup: dedup_options,
+            };
+            // The dedup adjudication is a separate model call with its own tool
+            // contract. It may use a different (cheaper) model than the review.
+            let dedup_provider = match (&args.dedup_model, args.dedup) {
+                (Some(model), DedupMode::Llm) => Some(errwise::providers::make_provider(
+                    args.provider,
+                    model.clone(),
+                    args.max_output_tokens,
+                    multi_options.review.sampling.clone(),
+                )?),
+                _ => None,
+            };
+            let mut reviewer = MultiReviewer::new(&provider);
+            if let Some(dedup_provider) = &dedup_provider {
+                reviewer = reviewer.with_dedup_provider(dedup_provider);
+            }
+            let outcome = reviewer.run(&multi_options).await?;
             println!(
-                "errwise: {} finding(s), exit {} — artifacts in {}",
+                "errwise: {} run(s), {} finding(s) in the union ({} before dedup, {} merged), exit {} — artifacts in {}",
+                outcome.run.runs_completed,
                 outcome.report.findings.len(),
+                outcome.run.findings_total_across_runs,
+                outcome.run.dedup.merged_away,
                 outcome.run.exit_code,
                 args.output.display()
             );
-            for finding in &outcome.report.findings {
-                println!(
-                    "{} {} {}:{}-{} {} [{}] {}",
-                    finding.priority,
-                    finding.pattern_id,
-                    finding.path,
-                    finding.line_start,
-                    finding.line_end,
-                    finding.baseline_status.as_str(),
-                    finding.matched_rule.as_deref().unwrap_or("default"),
-                    finding.message
-                );
-            }
+            println!(
+                "errwise: dedup {} — {}",
+                outcome.run.dedup.status,
+                usage_summary(&outcome.run.dedup.usage)
+            );
+            print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
         }
         Command::Score(args) => {
