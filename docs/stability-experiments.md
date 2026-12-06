@@ -11,11 +11,16 @@ Environment: Linux 6.12.118 x86_64, rustc 1.100.0, Python 3.13.5.
 > **Sampling caveat (Ergo runs only).** The temperature above was in effect for
 > these DeepSeek runs: the `cohere` endpoint advertises `temperature`, and the
 > request carried the value. The later `amazon/ergo-1.0` runs were pinned to
-> `amazon-bedrock/global`, whose endpoints do **not** advertise `temperature`;
-> with `require_parameters` off OpenRouter drops the parameter silently, so
-> those runs sampled at the provider default while their `run.json` recorded
-> `0.0`. The runs before `43b2882` recorded an assumed default rather than a
-> measured one; the fix makes `run.json` record `null` in that case. The Ergo
+> `amazon-bedrock/global`, whose endpoints do **not** advertise `temperature`.
+> The parameter therefore cannot have taken effect there, and the request was
+> still accepted: with `require_parameters` off it returned `200`, while the
+> same request with `require_parameters` on returned `404` — the endpoint
+> rejects the parameter when it is asked to honour it. What the endpoint does
+> with an unsupported parameter when it is not asked to honour it is not
+> observable from the response, so the `0.0` those runs recorded was not a
+> measured value; the honest record is that it was not measurable. The runs
+> before `43b2882` recorded an assumed default rather than a measured one; the
+> fix makes `run.json` record `null` in that case. The Ergo
 > numbers below are therefore a comparison of *prompt and policy* behaviour and
 > must not be read as evidence about sampling. The two Ergo attempts were in
 > fact not identical calls: the model reasoned again (30,945 vs 1,601
