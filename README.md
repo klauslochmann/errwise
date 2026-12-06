@@ -8,9 +8,8 @@ extracts findings and evidence; a versioned policy assigns P0–P3 in
 deterministic Rust code. Results are written as Markdown, JSON and SARIF, with
 CI-friendly exit codes. GitHub Copilot and MCP are not required.
 
-> **Early technical preview:** there is no published release yet. Build the CLI
-> from source. The checked-in GitHub Action and example workflow are not usable
-> until the first release and its download wiring are finished.
+> **Early technical preview:** v0.1.0 is the first release. The CLI is the
+> product; the GitHub Action is a thin wrapper around the released binary.
 
 ## What a finding looks like
 
@@ -52,13 +51,29 @@ This example is reproducible offline from
 
 ## Install
 
-Requirements:
+Linux and macOS, no root:
 
-- Rust 1.85 or newer,
-- Git for `review diff` and `review repo`,
-- an OpenAI or OpenRouter API key for reviews,
-- a model that supports tool calling. Errwise forces one `submit_findings` call
-  and rejects free-form answers.
+```sh
+curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/main/install.sh | sh
+```
+
+The installer detects your platform, downloads the release archive, verifies its
+SHA-256 and installs to `~/.local/bin`. Set `ERRWISE_INSTALL_DIR` to change the
+directory or `ERRWISE_VERSION` to pin a tag. A missing or mismatched checksum
+aborts the install; there is no unverified fallback.
+
+The Linux binaries are statically linked against musl, so one file runs on any
+distribution — Alpine, Debian, Fedora, RHEL, openSUSE, Arch — regardless of
+glibc, libssl or the installed package versions. Only a Linux kernel is
+required; Rust is not needed to run them.
+
+Release assets per target: `errwise-<target>.tar.gz` plus `.sha256` and a
+combined `SHA256SUMS`. Targets are `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`,
+`x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`.
+Download and unpack by hand if you prefer.
+
+Building from source needs Rust 1.85 or newer:
 
 ```sh
 git clone https://github.com/klauslochmann/errwise.git
@@ -66,7 +81,12 @@ cd errwise
 cargo install --path .
 ```
 
-There is no published binary release yet.
+In every case the runtime requirements are:
+
+- Git for `review diff` and `review repo`,
+- an OpenAI or OpenRouter API key for reviews,
+- a model that supports tool calling. Errwise forces one `submit_findings` call
+  and rejects free-form answers.
 
 ## Quick start
 
@@ -268,12 +288,24 @@ scored JSON.
 
 ## GitHub Action
 
-The repository contains [`action.yml`](action.yml) and a
-[development workflow example](.github/workflows/review-example.yml), but they
-are not usable yet: no release exists and the release/download wiring is still
-being finalized. Until then, invoke the CLI from your own CI job and upload
-`.errwise/results.sarif` with your preferred SARIF step. SARIF upload to GitHub
-code scanning requires `security-events: write`.
+[`action.yml`](action.yml) installs the released binary (checksum verified),
+runs a review and exposes its exit code. A workflow example is in
+[`.github/workflows/review-example.yml`](.github/workflows/review-example.yml):
+
+```yaml
+      - uses: klauslochmann/errwise@v0.1.0
+        with:
+          mode: diff
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          provider: openai
+          model: gpt-5.1
+          api-key: ${{ secrets.OPENAI_API_KEY }}
+          runs: "1"
+```
+
+`errwise-version` defaults to `latest`; pin a tag for reproducibility. SARIF
+upload to code scanning needs `security-events: write`.
 
 ## Privacy, cost and scope
 

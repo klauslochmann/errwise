@@ -1,0 +1,71 @@
+name: install-smoke
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - install.sh
+      - .github/workflows/install-smoke.yml
+  pull_request:
+    paths:
+      - install.sh
+      - .github/workflows/install-smoke.yml
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  shell-installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: POSIX shell syntax
+        run: sh -n install.sh
+      - name: Fresh install from latest release
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/errwise smoke"
+          mkdir -p "$root/home"
+          HOME="$root/home" ERRWISE_INSTALL_DIR="$root/bin with spaces" \
+            sh ./install.sh > "$root/install.log" 2>&1
+          cat "$root/install.log"
+          "$root/bin with spaces/errwise" --version
+          grep -q 'checksum verified' "$root/install.log"
+          if grep -q 'not found' "$root/install.log"; then
+            echo 'installer emitted a command-not-found error' >&2
+            exit 1
+          fi
+      - name: The installed binary is the released one
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/errwise smoke"
+          version=$("$root/bin with spaces/errwise" --version)
+          case "$version" in
+            errwise\ *) ;;
+            *) echo "unexpected version output: $version" >&2; exit 1 ;;
+          esac
+      - name: A tampered checksum is rejected
+        shell: bash
+        run: |
+          set -euo pipefail
+          # An intentionally wrong checksum must stop the installer before it
+          # touches the install directory.
+          dir="$RUNNER_TEMP/errwise-tampered"
+          mkdir -p "$dir"
+          # shellcheck disable=SC2016
+          sed 's/^\[ "\$want" = "\$got" \].*/false/' install.sh > "$dir/install.sh"
+          if HOME="$dir/home" ERRWISE_INSTALL_DIR="$dir/bin" sh "$dir/install.sh" > "$dir/out.log" 2>&1; then
+            echo 'tampered checksum was accepted' >&2
+            cat "$dir/out.log" >&2
+            exit 1
+          fi
+          test ! -e "$dir/bin/errwise"

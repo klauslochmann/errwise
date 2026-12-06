@@ -17,7 +17,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                 "id": id.as_str(),
                 "name": id.title().replace(' ', ""),
                 "shortDescription": { "text": id.title() },
-                "helpUri": "https://github.com/errwise/errwise",
+                "helpUri": "https://github.com/klauslochmann/errwise",
                 "properties": {
                     "category": "reliability",
                     "tags": ["error-handling", "reliability"]
@@ -67,7 +67,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
             "tool": {
                 "driver": {
                     "name": "Errwise",
-                    "informationUri": "https://github.com/errwise/errwise",
+                    "informationUri": "https://github.com/klauslochmann/errwise",
                     "semanticVersion": env!("CARGO_PKG_VERSION"),
                     "rules": rules
                 }
