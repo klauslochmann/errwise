@@ -1,107 +1,207 @@
 # Errwise
 
-**Findings can vary. Priorities don’t.**
+**LLM observations. Deterministic priorities.**
 
-Errwise is a CI-native review agent for error-handling defects. An LLM extracts
-findings and evidence; deterministic Rust code assigns priorities. It works with
-OpenAI or OpenRouter, reviews pull-request diffs or a full repository, and does
-not require GitHub Copilot or MCP.
+Errwise is a CI-friendly review CLI for error-handling defects. It reviews
+pull-request diffs or whole repositories using OpenAI or OpenRouter. The model
+extracts findings and evidence; a versioned policy assigns P0–P3 in
+deterministic Rust code. Results are written as Markdown, JSON and SARIF, with
+CI-friendly exit codes. GitHub Copilot and MCP are not required.
 
-## What makes it different
+> **Early technical preview:** there is no published release yet. Build the CLI
+> from source. The checked-in GitHub Action and example workflow are not usable
+> until the first release and its download wiring are finished.
 
-The model returns only observations:
+## What a finding looks like
 
-- one of twelve error-handling patterns (EH01–EH12),
-- a source location and verbatim evidence,
-- eight facts such as failure effect, exposure and observability,
-- a confidence value for the observation.
+Given this code from the included test fixture:
 
-It has **no severity, priority, risk or critical field**. A versioned policy
-then applies ordered rules, first match wins. Every priority in the output names
-the rule, policy version and facts that produced it. Missing facts are `unknown`;
-they are never treated as the worst case. A P0/P1 decision with an unknown
-decisive fact is downgraded to P2 and marked `unverified`.
+```python
+def write_ledger(db, entry):
+    db.execute("INSERT INTO ledger VALUES (?)", entry)
+    try:
+        db.commit()
+    except Exception:
+        pass
+    return True
+```
 
-This makes priorities repeatable for identical findings and policy input. It
-does **not** prove that a finding is true. A wrong observation can be stably
-wrong. Evidence validation and human review remain necessary.
+A shortened finding from `review.md`:
+
+```text
+### P1
+
+EH02 · payment.py:17–19 · Swallowed error
+
+A failed ledger commit is swallowed; the caller receives success and a missing
+transaction goes unnoticed.
+
+- Rule: `eh-r03` · The failure acts without being observed
+- Facts: observability=neither
+- Evidence: `payment.py:19` — `pass`
+- Suggestion: Roll back and return a failure, or propagate the commit exception.
+```
+
+The model's job is the pattern, location, verbatim evidence, facts and message —
+not the priority. The built-in policy assigns P1 through rule `eh-r03`, and the
+exit code is `1` because P0/P1 findings block by default.
+
+This example is reproducible offline from
+`tests/fixtures/valid/swallowed-commit.json` with `errwise score`; see
+[Offline scoring and validation](#offline-scoring-and-validation).
 
 ## Install
 
-There is no published release yet. Build from source:
+Requirements:
+
+- Rust 1.85 or newer,
+- Git for `review diff` and `review repo`,
+- an OpenAI or OpenRouter API key for reviews,
+- a model that supports tool calling. Errwise forces one `submit_findings` call
+  and rejects free-form answers.
 
 ```sh
+git clone https://github.com/klauslochmann/errwise.git
+cd errwise
 cargo install --path .
 ```
 
-The `action.yml` composite action downloads a prebuilt binary for Linux
-(x86_64/aarch64), macOS or Windows from the GitHub releases page; that release
-does not exist yet either, so the action is not usable on a real workflow until
-one is pushed. Errwise needs `git` only for `review diff` and `review repo`.
+There is no published binary release yet.
 
 ## Quick start
 
+Start with one review to keep the first run inexpensive:
+
 ```sh
-export OPENAI_API_KEY=...       # or OPENROUTER_API_KEY
+export OPENAI_API_KEY=...
+
 errwise review diff \
-  --repo . \
+  --repo /path/to/your/repository \
   --base origin/main \
   --head HEAD \
   --provider openai \
-  --model gpt-5.1
+  --model gpt-5.1 \
+  --runs 1
 ```
 
-Use `--provider openrouter` with a provider-prefixed model ID. The CLI exits
-with:
+Use a base ref that exists in your repository, such as `origin/main` or
+`origin/master`. The diff starts at `merge-base(base, head)`.
+
+For OpenRouter, set `OPENROUTER_API_KEY` and use a provider-prefixed model ID:
+
+```sh
+export OPENROUTER_API_KEY=...
+
+errwise review diff \
+  --repo /path/to/your/repository \
+  --base origin/main \
+  --head HEAD \
+  --provider openrouter \
+  --model anthropic/claude-sonnet-4 \
+  --runs 1
+```
+
+Exit codes:
 
 - `0`: completed, no blocking finding,
 - `1`: at least one blocking finding,
-- `2`: technical or validation failure.
+- `2`: technical or validation failure. A failed review is never reported as a
+  clean pass.
 
 Artifacts are written to `.errwise/` by default:
 
-- `findings.raw.json`: validated model observations, no priority,
-- `findings.scored.json`: deterministic priorities and rule explanations,
 - `review.md`: human-readable review,
+- `findings.raw.json`: validated observations without priorities,
+- `findings.scored.json`: priorities, matched rules and explanations,
+- `findings.jsonl`: one flat scored finding per line,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
-- `run.json`: status, model, duration and usage metadata,
-- `coverage.json`: repository-mode coverage and skipped files,
+- `run.json`: status, model, sampling and reproducibility metadata,
+- `coverage.json`: reviewed and skipped files in repository mode,
 - `baseline-diff.json`: baseline comparison, when configured.
 
-By default a review runs `--runs 3` independent times and merges the results.
-Each inner review is preserved in `run-1/`, `run-2/`, … and the merge adds:
+## What Errwise detects
+
+The model must classify each observation as one of twelve error-handling
+patterns:
+
+| ID | Pattern | ID | Pattern |
+|---|---|---|---|
+| EH01 | Ignored error result | EH07 | Panic on recoverable path |
+| EH02 | Swallowed error | EH08 | Partial write |
+| EH03 | Silent wrong default | EH09 | Retry misuse |
+| EH04 | Destructive wrapping | EH10 | Log-and-continue |
+| EH05 | Generic catch or overbroad type | EH11 | Missing cleanup |
+| EH06 | Missing expected handler | EH12 | Error erasure or lost context |
+
+Errwise is language-independent: it reviews UTF-8 source text and does not need
+to compile the project. Diff mode limits findings to the changed scope; repo
+mode uses `git ls-files`. Include/exclude globs and file/unit size limits bound
+the work. `--max-units` fails instead of silently truncating an oversized scan.
+
+## Deterministic priorities, not deterministic detection
+
+The model returns only:
+
+- one of EH01–EH12,
+- a source location and verbatim evidence,
+- eight facts: failure point and effect, data class, blast radius, exposure,
+  test coverage, observability and recoverability,
+- a confidence value for the observation.
+
+The schema has **no severity, priority, risk or critical field**. A versioned
+policy then applies ordered rules, first match wins. Rule-based priorities name
+the rule, policy version and facts that produced them.
+
+Missing facts are `unknown`; they are never treated as the worst case. A P0/P1
+match with an unknown decisive fact is downgraded to P2 and marked `unverified`.
+
+This makes priorities repeatable for identical findings and policy input. It
+does **not** make detection repeatable, and it does not prove that a finding is
+true. A wrong observation can be stably wrong.
+
+Every submission is validated before scoring:
+
+- unknown fields and severity leaks are rejected,
+- paths, line ranges and verbatim source quotes must match the repository,
+- findings outside the diff scope are rejected in diff mode,
+- an invalid submission is sent back with the validation errors and exact source
+  lines, up to `--max-repairs` times (default 2),
+- a submission that remains invalid fails the review instead of producing an
+  empty successful result.
+
+## Repeated runs and deduplication
+
+By default, a review runs `--runs 3` independent times and merges the findings.
+This improves detection in our experiments, but costs roughly three review
+passes plus deduplication. Use `--runs 1` for the cheapest run.
+
+Each inner review is preserved in `run-1/`, `run-2/`, and so on. The merged
+output adds:
 
 - `runs.json`: status, duration and findings per inner review,
 - `findings.union.json`: deduplicated union before scoring,
-- `findings.jsonl`: scored findings with `runs_seen`/`runs_total`,
 - `dedup-report.json` and `dedup.jsonl`: adjudication status, verdicts and
-  costs; the verdict cache is `dedup-cache.jsonl`,
-- `run.json`: the environment record (model, sampling parameters — `temperature`
-  is `null` unless `--temperature` was passed — provider slug,
-  policy/schema/prompt hashes, repo head/tree) for reproducibility.
+  costs; the verdict cache is `dedup-cache.jsonl`.
 
-`--runs 1` disables the union. `--dedup llm` (default) adjudicates candidate
-pairs with the model; `--dedup exact` merges only identical fingerprints;
-`--dedup off` keeps every run's findings. Adjudication that cannot be completed
-falls back to `exact`. Use `--provider-slug` to pin the OpenRouter upstream and
-`--temperature` to control sampling; temperature is omitted unless you set it,
-so the provider default applies.
+`findings.jsonl` also gains `runs_seen` and `runs_total`. In multi-run mode,
+`findings.raw.json` contains the same merged pre-scoring union as
+`findings.union.json`; the individual observations remain in
+`run-N/findings.raw.json`.
 
-A submission that fails validation is sent back to the model with the errors
-and the character-exact source lines, up to `--max-repairs` times (default 2).
-The repair prompt prints the real line next to the rejected quote, because a
-model that only sees its own rejected quote tends to reproduce it verbatim
-instead of re-reading the file; sampling does not change that (the failure
-reproduces with no temperature pinned at all, so the provider default was in
-effect, and it is the prompt that ends it). A
-quote that differs only by a trailing `,`/`;`, whitespace or a `\u{...}` escape
-of a character the file contains literally counts as matching: the model read
-the line, and presentation is not evidence quality.
+Deduplication modes:
 
-A validation failure is a technical failure, not an empty successful review.
-There is no silent pass.
+- `--dedup llm` (default): the model adjudicates candidate pairs,
+- `--dedup exact`: merge only identical fingerprints,
+- `--dedup off`: keep every run's findings.
 
-## Full repository scans
+If LLM adjudication cannot be completed, Errwise falls back to `exact`.
+
+Use `--provider-slug` to pin an OpenRouter upstream. `--temperature` is omitted
+unless you set it, so the provider default applies. `run.json` records the
+model, sampling parameters, provider slug, policy/schema/prompt hashes and
+repository head/tree.
+
+## Full repository scans and baselines
 
 ```sh
 errwise review repo \
@@ -109,12 +209,11 @@ errwise review repo \
   --provider openrouter \
   --model anthropic/claude-sonnet-4 \
   --baseline .errwise-baseline.json \
-  --baseline-aware
+  --baseline-aware \
+  --runs 1
 ```
 
-`repo` mode uses `git ls-files`, stable sorting, include/exclude globs and
-size-bounded units. Findings must point to existing files, lines and verbatim
-source quotes. Create a baseline from a reviewed run with:
+Create a baseline from a reviewed run:
 
 ```sh
 errwise baseline create \
@@ -122,14 +221,36 @@ errwise baseline create \
   --output .errwise-baseline.json
 ```
 
-Baseline states are `new`, `known`, `changed`, `accepted` and
-`false_positive`. With `--baseline-aware`, only `new` and `changed` findings can
-block. Accepted and false-positive entries stay visible in the report. Removing
-a finding from a later scan produces a `fixed` entry in
-`baseline-diff.json`.
+Baseline states are `new`, `known`, `changed`, `accepted` and `false_positive`.
+With `--baseline-aware`, only `new` and `changed` findings can block. Accepted
+and false-positive entries stay visible. A finding that disappears from a later
+scan produces a `fixed` entry in `baseline-diff.json`.
 
 Fingerprints currently use `path:pattern:line_start-line_end`; moved code can
 therefore look new. Treat baselines as a review aid, not as proof of a fix.
+
+## Policy
+
+Show and customize the built-in policy:
+
+```sh
+errwise policy show-builtin > policy.yaml
+errwise policy check policy.yaml
+```
+
+Pass it to a review with `--policy policy.yaml`. Rules are ordered and use
+`all`, `any`, `pattern_id`, fact comparisons and `any_other`; unknown fields are
+rejected. An example is in
+[`examples/policy.yaml`](examples/policy.yaml).
+
+Priorities by intent:
+
+- P0: externally reachable data/integrity damage, or material partial writes,
+- P1: silent failures or recoverable failures escalating to a larger outage,
+- P2: default, unverified, or tested-and-observed paths,
+- P3: logged or propagated diagnostic findings.
+
+A policy change is a review-policy change: version it and test it.
 
 ## Offline scoring and validation
 
@@ -141,111 +262,59 @@ errwise score --input findings.json --output .errwise
 errwise policy check policy.yaml
 ```
 
-`validate` checks the strict schema, forbidden severity fields, paths, line
-ranges and source quotes. `score` repeats the same policy decision for the same
-JSON and policy and writes byte-identical scored JSON.
-
-## Policy
-
-Show the built-in policy:
-
-```sh
-errwise policy show-builtin > policy.yaml
-```
-
-The built-in policy is plain YAML with stable rule IDs; the `because` texts are
-English. An example custom policy is in [`examples/policy.yaml`](examples/policy.yaml).
-Rules are ordered and use `all`, `any`, `pattern_id`, fact comparisons and
-`any_other`. Unknown fields are rejected.
-
-Priorities by intent:
-
-- P0: externally reachable data/integrity damage, or material partial writes,
-- P1: silent failures or recoverable failures escalating to a larger outage,
-- P2: default / unverified / tested-and-observed paths,
-- P3: logged or propagated diagnostic findings.
-
-A policy change is a review-policy change and should be versioned and tested.
+`validate` checks the strict schema and source evidence. `score` repeats the
+same policy decision for the same JSON and policy and writes byte-identical
+scored JSON.
 
 ## GitHub Action
 
-The composite action is in [`action.yml`](action.yml). A workflow example is in
-[`.github/workflows/review-example.yml`](.github/workflows/review-example.yml).
-The SARIF upload job needs `security-events: write`.
+The repository contains [`action.yml`](action.yml) and a
+[development workflow example](.github/workflows/review-example.yml), but they
+are not usable yet: no release exists and the release/download wiring is still
+being finalized. Until then, invoke the CLI from your own CI job and upload
+`.errwise/results.sarif` with your preferred SARIF step. SARIF upload to GitHub
+code scanning requires `security-events: write`.
 
-## Development
+## Privacy, cost and scope
 
-```sh
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-```
-
-Tests include golden policy cases, schema rejection of a severity leak,
-evidence verification against real source lines, deterministic score bytes,
-baseline transitions, CLI exit codes and provider request shape. Provider calls
-are deliberately forced through a single `submit_findings` tool; free-form
-answers are rejected.
-
-## Scope and non-goals
-
-Errwise reviews error handling. It is not a general AI reviewer and not a proof
-that generated findings are correct. Executable witness tests and automated
-fix verification are not part of the current scope. Findings should be reviewed
-like any other automated review comment.
+- Selected source code and prompts are sent to the configured model provider.
+  Check that provider's data policy before reviewing private code.
+- Cost depends on repository size, model and `--runs`. Review usage is recorded
+  in `run-N/run.json` (or `run.json` with `--runs 1`), and dedup usage in
+  `dedup-report.json`, when the provider reports it. Start with `--runs 1` and
+  a narrow diff.
+- Errwise reviews error handling. It is not a general AI reviewer.
+- Findings are not proof of a defect. Review them like any other automated
+  review comment.
+- Executable witness tests and automated fix verification are not currently in
+  scope.
 
 ## Stability
 
-Five independent full-repository reviews of the same frozen codebase produce
-different findings. In our measurements, three runs merged with LLM dedup raise
-the mean pairwise Jaccard similarity of the finding sets from 0.38 to 0.59 and
-the number of findings seen by every invocation from 8 to 21. Priorities were
-identical across runs for 20 of 21 such recurring findings.
+We measure stability instead of claiming it. On one frozen repository, with
+five single-run reviews and five separate three-run invocations:
 
-The one remaining shift is not caused by the merge: the same defect is labelled
-EH01 in some runs and EH02 in others, and the built-in rule `eh-r03` only matches
-some patterns. That is a policy/taxonomy issue, documented with the raw numbers
-in [`docs/stability-experiments.md`](docs/stability-experiments.md). The
-measurement tool is in [`experiments/`](experiments/).
+| Setup | Mean pairwise Jaccard | Anchors seen in all five invocations |
+|---|---:|---:|
+| Single run | 0.379 | 8 / 51 |
+| Union of three runs, LLM dedup | 0.591 | 21 / 63 |
 
-## Experiments
+The single-run campaign cost about $0.34; the five three-run invocations cost
+about $1.25 and took about 99 minutes. Priorities were identical for 20 of 21
+recurring findings in the union campaign. The remaining shift came from
+EH01/EH02 classification drift combined with a pattern-gated policy rule, not
+from the merge.
 
-We measure stability instead of asserting it. Every campaign reviews one frozen
-commit of the same repository with identical policy, schema and prompt hashes;
-`experiments/analyze_stability.py` then separates the three things that can
-move: detection (pairwise Jaccard over anchors), classification (Fleiss' kappa
-over EH ids) and the facts behind each priority. Method and raw numbers are in
-[`docs/stability-experiments.md`](docs/stability-experiments.md).
-
-- **Single run** — 5 independent reviews, `deepseek/deepseek-v4.1-flash` pinned
-  to `cohere`, temperature 0.0: 51 anchors, 8 seen by all five, mean pairwise
-  Jaccard 0.379, kappa 1.000, no priority shift; 1.9M tokens, $0.34.
-- **Union of three** — 5 invocations of `--runs 3 --dedup llm` (15 reviews),
-  same setup: 63 anchors, 21 seen by all five, Jaccard 0.591, kappa 0.918, one
-  priority shift among the 21 recurring findings; $1.25, about 99 minutes.
-- **`amazon/ergo-1.0`** — 3 invocations of `--runs 3`, pinned to
-  `amazon-bedrock/global`, no temperature pinned: all 9 reviews completed with
-  no validation failure, 85 anchors, 7 seen by all nine, Jaccard 0.365,
-  kappa 0.909; 5.4M tokens, $6.58, 6.7–9.9 minutes per review.
-
-Three readings. Re-running does not improve detection — the union does, and it
-lifts Jaccard by about half again over a single run (0.591 against 0.379) while
-tripling how many findings every invocation agrees on. Classification is stable
-in every campaign (kappa 0.91–1.00), so a defect that is recognised is usually
-categorised the same way; the residual instability is a detection gap plus the
-EH01↔EH02 drift described above, not a scoring one. And extra runs cost real
-money per call, which is why the union is bounded by `--runs` and dedup is
-adjudicated once instead of repeating reviews.
-
-The Ergo campaign samples at the provider default: the Bedrock endpoint does not
-accept `temperature`, so its numbers compare prompt and policy behaviour, not
-sampling.
+These are measurements on one codebase and setup, not a guarantee. Method, raw
+numbers, the separate `amazon/ergo-1.0` campaign and its sampling caveat are in
+[`docs/stability-experiments.md`](docs/stability-experiments.md). The measurement
+tools are in [`experiments/`](experiments/).
 
 ## Scientific background
 
-The empirical starting point for Errwise's error-handling categories is a
-large-scale study of 942 confirmed exception-handling bugs from 550 Python
-projects. It identifies 12 root causes and 25 fix patterns:
+Errwise's categories are informed by a study of 942 confirmed
+exception-handling bugs from 550 Python projects. The study identifies 12 root
+causes and 25 fix patterns:
 
 > Jairo Souza, Eric Coelho, João Correia, Rodrigo Lima, Leopoldo Teixeira and
 > Baldoíno Fonseca (2026). “Exception handling bugs in Python: An empirical
@@ -253,9 +322,11 @@ projects. It identifies 12 root causes and 25 fix patterns:
 > *Information and Software Technology*, 199, 108264.
 > [https://doi.org/10.1016/j.infsof.2026.108264](https://doi.org/10.1016/j.infsof.2026.108264)
 
-Errwise's EH01–EH12 categories are informed by this work but are not a
-one-to-one reproduction of its root-cause taxonomy. They are adapted for
-language-independent review and deterministic policy evaluation.
+EH01–EH12 are adapted for language-independent review and deterministic policy
+evaluation; they are not a one-to-one reproduction of that taxonomy.
+
+<details>
+<summary>BibTeX</summary>
 
 ```bibtex
 @article{Souza2026ExceptionHandling,
@@ -271,6 +342,20 @@ language-independent review and deterministic policy evaluation.
   url     = {https://doi.org/10.1016/j.infsof.2026.108264}
 }
 ```
+
+</details>
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+Tests cover golden policy cases, severity-leak rejection, evidence verification,
+deterministic score bytes, baseline transitions, CLI exit codes, provider
+request shape and multi-run merging.
 
 ## License
 
