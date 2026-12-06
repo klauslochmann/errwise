@@ -28,14 +28,16 @@ wrong. Evidence validation and human review remain necessary.
 
 ## Install
 
-Download a release binary for Linux (x86_64/aarch64), macOS or Windows from the
-GitHub releases page, or build from source:
+There is no published release yet. Build from source:
 
 ```sh
 cargo install --path .
 ```
 
-Errwise needs `git` only for `review diff` and `review repo`.
+The `action.yml` composite action downloads a prebuilt binary for Linux
+(x86_64/aarch64), macOS or Windows from the GitHub releases page; that release
+does not exist yet either, so the action is not usable on a real workflow until
+one is pushed. Errwise needs `git` only for `review diff` and `review repo`.
 
 ## Quick start
 
@@ -89,9 +91,9 @@ A submission that fails validation is sent back to the model with the errors
 and the character-exact source lines, up to `--max-repairs` times (default 2).
 The repair prompt prints the real line next to the rejected quote, because a
 model that only sees its own rejected quote tends to reproduce it verbatim
-instead of re-reading the file; sampling does not change that (the model
-reasoned again and emitted the same character-identical wrong payload, at
-`temperature 0` and with the provider default alike). A
+instead of re-reading the file; sampling does not change that (the failure
+reproduces with no temperature pinned at all, so the provider default was in
+effect, and it is the prompt that ends it). A
 quote that differs only by a trailing `,`/`;`, whitespace or a `\u{...}` escape
 of a character the file contains literally counts as matching: the model read
 the line, and presentation is not evidence quality.
@@ -136,7 +138,7 @@ The deterministic parts run without an API key:
 ```sh
 errwise validate --input findings.json --repo .
 errwise score --input findings.json --output .errwise
-errwise policy check --policy policy.yaml
+errwise policy check policy.yaml
 ```
 
 `validate` checks the strict schema, forbidden severity fields, paths, line
@@ -151,8 +153,8 @@ Show the built-in policy:
 errwise policy show-builtin > policy.yaml
 ```
 
-The built-in policy is German-labeled for historical reasons; rule IDs are
-stable. An example custom policy is in [`examples/policy.yaml`](examples/policy.yaml).
+The built-in policy is plain YAML with stable rule IDs; the `because` texts are
+English. An example custom policy is in [`examples/policy.yaml`](examples/policy.yaml).
 Rules are ordered and use `all`, `any`, `pattern_id`, fact comparisons and
 `any_other`. Unknown fields are rejected.
 
@@ -205,6 +207,39 @@ EH01 in some runs and EH02 in others, and the built-in rule `eh-r03` only matche
 some patterns. That is a policy/taxonomy issue, documented with the raw numbers
 in [`docs/stability-experiments.md`](docs/stability-experiments.md). The
 measurement tool is in [`experiments/`](experiments/).
+
+## Experiments
+
+We measure stability instead of asserting it. Every campaign reviews one frozen
+commit of the same repository with identical policy, schema and prompt hashes;
+`experiments/analyze_stability.py` then separates the three things that can
+move: detection (pairwise Jaccard over anchors), classification (Fleiss' kappa
+over EH ids) and the facts behind each priority. Method and raw numbers are in
+[`docs/stability-experiments.md`](docs/stability-experiments.md).
+
+- **Single run** — 5 independent reviews, `deepseek/deepseek-v4.1-flash` pinned
+  to `cohere`, temperature 0.0: 51 anchors, 8 seen by all five, mean pairwise
+  Jaccard 0.379, kappa 1.000, no priority shift; 1.9M tokens, $0.34.
+- **Union of three** — 5 invocations of `--runs 3 --dedup llm` (15 reviews),
+  same setup: 63 anchors, 21 seen by all five, Jaccard 0.591, kappa 0.918, one
+  priority shift among the 21 recurring findings; $1.25, about 99 minutes.
+- **`amazon/ergo-1.0`** — 3 invocations of `--runs 3`, pinned to
+  `amazon-bedrock/global`, no temperature pinned: all 9 reviews completed with
+  no validation failure, 85 anchors, 7 seen by all nine, Jaccard 0.365,
+  kappa 0.909; 5.4M tokens, $6.58, 6.7–9.9 minutes per review.
+
+Three readings. Re-running does not improve detection — the union does, and it
+lifts Jaccard by about half again over a single run (0.591 against 0.379) while
+tripling how many findings every invocation agrees on. Classification is stable
+in every campaign (kappa 0.91–1.00), so a defect that is recognised is usually
+categorised the same way; the residual instability is a detection gap plus the
+EH01↔EH02 drift described above, not a scoring one. And extra runs cost real
+money per call, which is why the union is bounded by `--runs` and dedup is
+adjudicated once instead of repeating reviews.
+
+The Ergo campaign samples at the provider default: the Bedrock endpoint does not
+accept `temperature`, so its numbers compare prompt and policy behaviour, not
+sampling.
 
 ## Scientific background
 
