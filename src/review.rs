@@ -11,7 +11,7 @@ use crate::baseline::{Baseline, BaselineDiff};
 use crate::git::GitRepo;
 use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
 use crate::policy::Policy;
-use crate::providers::{ReviewProvider, TOOL_NAME};
+use crate::providers::{ProviderError, ProviderErrorKind, ReviewProvider, TOOL_NAME};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors, semantic_errors_with_source, DiffScope};
 
@@ -58,6 +58,7 @@ pub struct RunReport {
     pub reviewed_files: usize,
     pub skipped_files: usize,
     pub repair_attempts: usize,
+    pub protocol_retries: usize,
     pub warnings: Vec<String>,
     pub usage: Vec<Value>,
     /// SHA-256 over the canonical raw findings, the effective policy and
@@ -86,6 +87,86 @@ pub struct ReviewUnitInfo {
     pub chars: usize,
     pub findings: usize,
     pub repaired: bool,
+    pub attempts: usize,
+    pub protocol_retries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressReport {
+    pub status: String,
+    pub mode: String,
+    pub provider: String,
+    pub configured_model: String,
+    pub units_total: usize,
+    pub units_completed: usize,
+    pub findings: usize,
+    pub current_unit: Option<usize>,
+    pub repair_attempts: usize,
+    pub protocol_retries: usize,
+    pub duration_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UnitAttempt {
+    attempt: usize,
+    purpose: String,
+    outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_error: Option<ProviderError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    validation_errors: Vec<String>,
+    #[serde(skip)]
+    raw_response: Option<Value>,
+    #[serde(skip)]
+    payload: Option<Value>,
+}
+
+#[derive(Debug)]
+struct UnitSuccess {
+    payload: Value,
+    repaired: bool,
+    protocol_retries: usize,
+    attempts: Vec<UnitAttempt>,
+    usage: Vec<Value>,
+    models: Vec<String>,
+}
+
+#[derive(Debug)]
+struct UnitFailure {
+    message: String,
+    attempts: Vec<UnitAttempt>,
+    usage: Vec<Value>,
+    models: Vec<String>,
+    provider_error: Option<ProviderError>,
+    validation_errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorReport {
+    status: String,
+    stage: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_error: Option<ProviderError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    validation_errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attempts: Vec<UnitAttempt>,
+    units_completed: usize,
+    findings: usize,
+    duration_ms: u128,
 }
 
 pub struct ReviewOutcome {
@@ -119,9 +200,82 @@ impl<'a> Reviewer<'a> {
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
         let started = Instant::now();
-        let policy = Policy::load(options.policy_path.as_deref())?;
         std::fs::create_dir_all(&options.output_dir)
             .with_context(|| format!("create output directory {}", options.output_dir.display()))?;
+        for name in [
+            "error.json",
+            "progress.json",
+            "findings.raw.json",
+            "findings.raw.partial.json",
+            "findings.scored.json",
+            "review.md",
+            "results.sarif",
+            "run.json",
+            "coverage.json",
+            "coverage.partial.json",
+            "baseline-diff.json",
+        ] {
+            let path = options.output_dir.join(name);
+            if path.is_file() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("remove stale {}", path.display()))?;
+            }
+        }
+        let units_dir = options.output_dir.join("units");
+        if units_dir.is_dir() {
+            std::fs::remove_dir_all(&units_dir)
+                .with_context(|| format!("remove stale {}", units_dir.display()))?;
+        }
+
+        let result = self.run_inner(options, started).await;
+        if let Err(error) = &result {
+            let error_path = options.output_dir.join("error.json");
+            if !error_path.exists() {
+                let report = ErrorReport {
+                    status: "error".into(),
+                    stage: "review".into(),
+                    message: format!("{error:#}"),
+                    unit: None,
+                    provider_error: None,
+                    validation_errors: Vec::new(),
+                    attempts: Vec::new(),
+                    units_completed: 0,
+                    findings: 0,
+                    duration_ms: started.elapsed().as_millis(),
+                };
+                let _ = write_json(&error_path, &report);
+            }
+            let progress_path = options.output_dir.join("progress.json");
+            let mut progress = std::fs::read_to_string(&progress_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<ProgressReport>(&text).ok())
+                .unwrap_or_else(|| ProgressReport {
+                    status: "error".into(),
+                    mode: match options.mode {
+                        ReviewMode::Diff { .. } => "diff".into(),
+                        ReviewMode::Repo => "repo".into(),
+                    },
+                    provider: self.provider.name().into(),
+                    configured_model: self.provider.model().into(),
+                    units_total: 0,
+                    units_completed: 0,
+                    findings: 0,
+                    current_unit: None,
+                    repair_attempts: 0,
+                    protocol_retries: 0,
+                    duration_ms: 0,
+                    error: None,
+                });
+            progress.status = "error".into();
+            progress.error = Some(format!("{error:#}"));
+            progress.duration_ms = started.elapsed().as_millis();
+            let _ = write_json(&progress_path, &progress);
+        }
+        result
+    }
+
+    async fn run_inner(&self, options: &ReviewOptions, started: Instant) -> Result<ReviewOutcome> {
+        let policy = Policy::load(options.policy_path.as_deref())?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
         let exclude = build_globs(&options.exclude)?;
@@ -217,6 +371,10 @@ impl<'a> Reviewer<'a> {
             );
         }
 
+        let mode_name = mode;
+        let units_dir = options.output_dir.join("units");
+        std::fs::create_dir_all(&units_dir)
+            .with_context(|| format!("create unit artifact directory {}", units_dir.display()))?;
         let mut raw = ReviewInput {
             findings: Vec::new(),
         };
@@ -225,40 +383,191 @@ impl<'a> Reviewer<'a> {
         let mut observed_models = Vec::new();
         let mut warnings = Vec::new();
         let mut repair_attempts = 0;
+        let mut protocol_retries = 0;
+        write_progress(
+            options,
+            mode_name,
+            self.provider.name(),
+            self.provider.model(),
+            units.len(),
+            0,
+            raw.findings.len(),
+            None,
+            repair_attempts,
+            protocol_retries,
+            started,
+            "running",
+            None,
+        )?;
         for unit in &units {
-            let (payload, repaired, unit_usage, observed_model) = self
-                .submit_with_repair(unit, source.as_ref(), diff_scope.as_ref())
-                .await
-                .with_context(|| format!("review unit {}", unit.id))?;
-            if repaired {
-                repair_attempts += 1;
+            write_progress(
+                options,
+                mode_name,
+                self.provider.name(),
+                self.provider.model(),
+                units.len(),
+                unit_infos.len(),
+                raw.findings.len(),
+                Some(unit.id),
+                repair_attempts,
+                protocol_retries,
+                started,
+                "running",
+                None,
+            )?;
+            eprintln!(
+                "errwise: unit {}/{} started ({} file(s), {} chars)",
+                unit.id,
+                units.len(),
+                unit.files.len(),
+                unit.prompt.len()
+            );
+            let result = self
+                .submit_unit(unit, source.as_ref(), diff_scope.as_ref())
+                .await;
+            let (mut attempts, unit_usage, unit_models) = match &result {
+                Ok(success) => (
+                    success.attempts.clone(),
+                    success.usage.clone(),
+                    success.models.clone(),
+                ),
+                Err(failure) => (
+                    failure.attempts.clone(),
+                    failure.usage.clone(),
+                    failure.models.clone(),
+                ),
+            };
+            for model in unit_models {
+                if !model.is_empty() && !observed_models.contains(&model) {
+                    observed_models.push(model);
+                }
             }
-            if !observed_model.is_empty() && !observed_models.contains(&observed_model) {
-                observed_models.push(observed_model);
+            usage.extend(unit_usage);
+            let unit_dir = units_dir.join(format!("unit-{:03}", unit.id));
+            match result {
+                Ok(success) => {
+                    if success.repaired {
+                        repair_attempts += 1;
+                    }
+                    protocol_retries += success.protocol_retries;
+                    write_unit_artifacts(&unit_dir, unit, "ok", &mut attempts, None, &[])?;
+                    let mut input: ReviewInput = serde_json::from_value(success.payload)
+                        .context("deserialize validated findings")?;
+                    let before = input.findings.len();
+                    dedupe_findings(&mut input.findings);
+                    if input.findings.len() != before {
+                        warnings.push(format!(
+                            "unit {}: removed {} duplicate finding(s)",
+                            unit.id,
+                            before - input.findings.len()
+                        ));
+                    }
+                    let unit_findings = input.findings.len();
+                    raw.findings.append(&mut input.findings);
+                    unit_infos.push(ReviewUnitInfo {
+                        id: unit.id,
+                        files: unit.files.clone(),
+                        chars: unit.prompt.len(),
+                        findings: unit_findings,
+                        repaired: success.repaired,
+                        attempts: success.attempts.len(),
+                        protocol_retries: success.protocol_retries,
+                    });
+                    write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
+                    let partial_coverage = CoverageReport {
+                        complete: false,
+                        reviewed_files: unit_infos
+                            .iter()
+                            .flat_map(|info| info.files.clone())
+                            .collect(),
+                        skipped: skipped.clone(),
+                        units: unit_infos.clone(),
+                    };
+                    write_json(
+                        &options.output_dir.join("coverage.partial.json"),
+                        &partial_coverage,
+                    )?;
+                    eprintln!(
+                        "errwise: unit {}/{} complete: {} finding(s), {} total, {} protocol retries",
+                        unit.id,
+                        units.len(),
+                        unit_findings,
+                        raw.findings.len(),
+                        success.protocol_retries
+                    );
+                    write_progress(
+                        options,
+                        mode_name,
+                        self.provider.name(),
+                        self.provider.model(),
+                        units.len(),
+                        unit_infos.len(),
+                        raw.findings.len(),
+                        None,
+                        repair_attempts,
+                        protocol_retries,
+                        started,
+                        "running",
+                        None,
+                    )?;
+                }
+                Err(failure) => {
+                    protocol_retries += failure
+                        .attempts
+                        .iter()
+                        .filter(|attempt| attempt.purpose == "tool_retry")
+                        .count();
+                    write_unit_artifacts(
+                        &unit_dir,
+                        unit,
+                        "error",
+                        &mut attempts,
+                        failure.provider_error.as_ref(),
+                        &failure.validation_errors,
+                    )?;
+                    write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
+                    let error_report = ErrorReport {
+                        status: "error".into(),
+                        stage: "review_unit".into(),
+                        message: failure.message.clone(),
+                        unit: Some(unit.id),
+                        provider_error: failure.provider_error,
+                        validation_errors: failure.validation_errors,
+                        attempts,
+                        units_completed: unit_infos.len(),
+                        findings: raw.findings.len(),
+                        duration_ms: started.elapsed().as_millis(),
+                    };
+                    write_json(&options.output_dir.join("error.json"), &error_report)?;
+                    write_progress(
+                        options,
+                        mode_name,
+                        self.provider.name(),
+                        self.provider.model(),
+                        units.len(),
+                        unit_infos.len(),
+                        raw.findings.len(),
+                        Some(unit.id),
+                        repair_attempts,
+                        protocol_retries,
+                        started,
+                        "error",
+                        Some(failure.message.clone()),
+                    )?;
+                    eprintln!(
+                        "errwise: unit {}/{} failed after {} attempt(s): {}",
+                        unit.id,
+                        units.len(),
+                        failure.attempts.len(),
+                        failure.message
+                    );
+                    return Err(anyhow::anyhow!(
+                        "review unit {}: {}",
+                        unit.id,
+                        failure.message
+                    ));
+                }
             }
-            if let Some(value) = unit_usage {
-                usage.push(value);
-            }
-            let mut input: ReviewInput =
-                serde_json::from_value(payload).context("deserialize validated findings")?;
-            let before = input.findings.len();
-            dedupe_findings(&mut input.findings);
-            if input.findings.len() != before {
-                warnings.push(format!(
-                    "unit {}: removed {} duplicate finding(s)",
-                    unit.id,
-                    before - input.findings.len()
-                ));
-            }
-            let unit_findings = input.findings.len();
-            raw.findings.append(&mut input.findings);
-            unit_infos.push(ReviewUnitInfo {
-                id: unit.id,
-                files: unit.files.clone(),
-                chars: unit.prompt.len(),
-                findings: unit_findings,
-                repaired,
-            });
         }
         raw.findings.sort_by(|a, b| {
             (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
@@ -298,7 +607,7 @@ impl<'a> Reviewer<'a> {
             complete: true,
             reviewed_files: reviewed_paths,
             skipped,
-            units: unit_infos,
+            units: unit_infos.clone(),
         });
         let run = RunReport {
             tool: "errwise".into(),
@@ -323,10 +632,26 @@ impl<'a> Reviewer<'a> {
             reviewed_files,
             skipped_files,
             repair_attempts,
+            protocol_retries,
             warnings,
             usage,
             input_fingerprint,
         };
+        write_progress(
+            options,
+            mode_name,
+            self.provider.name(),
+            self.provider.model(),
+            units.len(),
+            unit_infos.len(),
+            raw.findings.len(),
+            None,
+            repair_attempts,
+            protocol_retries,
+            started,
+            "ok",
+            None,
+        )?;
         write_artifacts(
             options,
             &raw,
@@ -344,49 +669,205 @@ impl<'a> Reviewer<'a> {
         })
     }
 
-    async fn submit_with_repair(
+    async fn submit_unit(
         &self,
         unit: &Unit,
         source: &dyn Source,
         diff_scope: Option<&DiffScope>,
-    ) -> Result<(Value, bool, Option<Value>, String)> {
-        let first = self.provider.submit(&unit.prompt).await?;
-        let observed_model = first.model.clone();
+    ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
+        let mut attempts = Vec::new();
         let mut usage = Vec::new();
-        if let Some(value) = first.usage.clone() {
-            usage.push(value);
+        let mut models = Vec::new();
+        let mut prompt = unit.prompt.clone();
+        let mut purpose = "initial";
+        let mut protocol_retries = 0;
+        let mut repaired = false;
+
+        loop {
+            let attempt_number = attempts.len() + 1;
+            match self.provider.submit(&prompt).await {
+                Err(error) => {
+                    let retryable = matches!(
+                        error.kind,
+                        ProviderErrorKind::MissingToolCall
+                            | ProviderErrorKind::InvalidToolArguments
+                            | ProviderErrorKind::InvalidResponse
+                    );
+                    let raw_response = error.response.clone();
+                    attempts.push(UnitAttempt {
+                        attempt: attempt_number,
+                        purpose: purpose.into(),
+                        outcome: "provider_error".into(),
+                        model: None,
+                        usage: None,
+                        response_file: None,
+                        payload_file: None,
+                        provider_error: Some(error.clone()),
+                        validation_errors: Vec::new(),
+                        raw_response,
+                        payload: None,
+                    });
+                    if retryable && protocol_retries == 0 {
+                        protocol_retries += 1;
+                        prompt = format!(
+                            "{}\n\nThe previous response could not be accepted: {}\nYou must call {TOOL_NAME} exactly once with arguments matching the required schema. Do not return prose or a JSON code block.\n",
+                            unit.prompt, error.message
+                        );
+                        purpose = "tool_retry";
+                        continue;
+                    }
+                    return Err(Box::new(UnitFailure {
+                        message: error.message.clone(),
+                        attempts,
+                        usage,
+                        models,
+                        provider_error: Some(error),
+                        validation_errors: Vec::new(),
+                    }));
+                }
+                Ok(completion) => {
+                    if !completion.model.is_empty() && !models.contains(&completion.model) {
+                        models.push(completion.model.clone());
+                    }
+                    if let Some(value) = completion.usage.clone() {
+                        usage.push(value);
+                    }
+                    let errors = validate_payload(&completion.payload, source, diff_scope);
+                    let outcome = if errors.is_empty() {
+                        "valid"
+                    } else {
+                        "invalid_submission"
+                    };
+                    attempts.push(UnitAttempt {
+                        attempt: attempt_number,
+                        purpose: purpose.into(),
+                        outcome: outcome.into(),
+                        model: Some(completion.model.clone()),
+                        usage: completion.usage.clone(),
+                        response_file: None,
+                        payload_file: None,
+                        provider_error: None,
+                        validation_errors: errors.clone(),
+                        raw_response: Some(completion.raw_response.clone()),
+                        payload: Some(completion.payload.clone()),
+                    });
+                    if errors.is_empty() {
+                        return Ok(UnitSuccess {
+                            payload: completion.payload,
+                            repaired,
+                            protocol_retries,
+                            attempts,
+                            usage,
+                            models,
+                        });
+                    }
+                    if !repaired {
+                        repaired = true;
+                        prompt = format!(
+                            "{}\n\nThe previous submission was invalid. Fix only the reported problems and call {TOOL_NAME} again.\n\nValidation errors:\n{}\n\nPrevious submission:\n{}\n",
+                            unit.prompt,
+                            errors
+                                .iter()
+                                .map(|error| format!("- {error}"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            serde_json::to_string_pretty(&completion.payload)
+                                .unwrap_or_else(|_| completion.payload.to_string())
+                        );
+                        purpose = "repair";
+                        continue;
+                    }
+                    return Err(Box::new(UnitFailure {
+                        message: format!(
+                            "submission still invalid after one repair attempt:\n  {}",
+                            errors.join("\n  ")
+                        ),
+                        attempts,
+                        usage,
+                        models,
+                        provider_error: None,
+                        validation_errors: errors,
+                    }));
+                }
+            }
         }
-        let first_errors = validate_payload(&first.payload, source, diff_scope);
-        if first_errors.is_empty() {
-            return Ok((first.payload, false, combine_usage(usage), observed_model));
-        }
-        let repair_prompt = format!(
-            "{}\n\nThe previous submission was invalid. Fix only the reported problems and call {TOOL_NAME} again.\n\nValidation errors:\n{}\n\nPrevious submission:\n{}\n",
-            unit.prompt,
-            first_errors
-                .iter()
-                .map(|error| format!("- {error}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            serde_json::to_string_pretty(&first.payload)?
-        );
-        let second = self
-            .provider
-            .submit(&repair_prompt)
-            .await
-            .context("repair submission")?;
-        if let Some(value) = second.usage.clone() {
-            usage.push(value);
-        }
-        let second_errors = validate_payload(&second.payload, source, diff_scope);
-        if !second_errors.is_empty() {
-            anyhow::bail!(
-                "submission still invalid after one repair attempt:\n  {}",
-                second_errors.join("\n  ")
-            );
-        }
-        Ok((second.payload, true, combine_usage(usage), observed_model))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_progress(
+    options: &ReviewOptions,
+    mode: &str,
+    provider: &str,
+    configured_model: &str,
+    units_total: usize,
+    units_completed: usize,
+    findings: usize,
+    current_unit: Option<usize>,
+    repair_attempts: usize,
+    protocol_retries: usize,
+    started: Instant,
+    status: &str,
+    error: Option<String>,
+) -> Result<()> {
+    write_json(
+        &options.output_dir.join("progress.json"),
+        &ProgressReport {
+            status: status.into(),
+            mode: mode.into(),
+            provider: provider.into(),
+            configured_model: configured_model.into(),
+            units_total,
+            units_completed,
+            findings,
+            current_unit,
+            repair_attempts,
+            protocol_retries,
+            duration_ms: started.elapsed().as_millis(),
+            error,
+        },
+    )
+}
+
+fn write_unit_artifacts(
+    dir: &Path,
+    unit: &Unit,
+    status: &str,
+    attempts: &mut [UnitAttempt],
+    provider_error: Option<&ProviderError>,
+    validation_errors: &[String],
+) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create unit artifact directory {}", dir.display()))?;
+    for attempt in attempts.iter_mut() {
+        if let Some(response) = &attempt.raw_response {
+            let name = format!("attempt-{}-response.json", attempt.attempt);
+            write_json(&dir.join(&name), response)?;
+            attempt.response_file = Some(name);
+        }
+        if let Some(payload) = &attempt.payload {
+            let name = format!("attempt-{}-payload.json", attempt.attempt);
+            write_json(&dir.join(&name), payload)?;
+            attempt.payload_file = Some(name);
+        }
+        if let Some(error) = &attempt.provider_error {
+            if let Some(text) = &error.response_text {
+                let name = format!("attempt-{}-response.txt", attempt.attempt);
+                std::fs::write(dir.join(&name), text)
+                    .with_context(|| format!("write {name} in {}", dir.display()))?;
+            }
+        }
+    }
+    let status_value = json!({
+        "status": status,
+        "unit": unit.id,
+        "files": unit.files,
+        "chars": unit.prompt.len(),
+        "attempts": attempts,
+        "provider_error": provider_error,
+        "validation_errors": validation_errors,
+    });
+    write_json(&dir.join("status.json"), &status_value)
 }
 
 fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
@@ -398,14 +879,6 @@ fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
     hasher.update(b"\0schema\0");
     hasher.update(crate::validate::FINDING_SCHEMA.as_bytes());
     Ok(format!("sha256:{:x}", hasher.finalize()))
-}
-
-fn combine_usage(usage: Vec<Value>) -> Option<Value> {
-    match usage.len() {
-        0 => None,
-        1 => usage.into_iter().next(),
-        _ => Some(Value::Array(usage)),
-    }
 }
 
 fn validate_payload(
@@ -653,7 +1126,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for FakeProvider {
-        async fn submit(&self, _user_prompt: &str) -> Result<crate::providers::Completion> {
+        async fn submit(
+            &self,
+            _user_prompt: &str,
+        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
             let payload = json!({
                 "findings": [{
                     "pattern_id": "EH02",
@@ -677,9 +1153,10 @@ mod tests {
                 }]
             });
             Ok(crate::providers::Completion {
-                payload,
+                payload: payload.clone(),
                 usage: Some(json!({"total_tokens": 12})),
                 model: "gpt-5.1-2025-11-13".into(),
+                raw_response: json!({"choices": [{"message": {}}], "payload": payload}),
             })
         }
 
@@ -690,6 +1167,320 @@ mod tests {
         fn model(&self) -> &str {
             "gpt-5.1"
         }
+    }
+
+    fn test_options(repo: &Path, output: &Path) -> ReviewOptions {
+        ReviewOptions {
+            repo: repo.to_path_buf(),
+            mode: ReviewMode::Repo,
+            policy_path: None,
+            output_dir: output.to_path_buf(),
+            baseline_path: None,
+            include: vec!["**".into()],
+            exclude: default_excludes(),
+            max_file_bytes: 200_000,
+            max_unit_chars: 60_000,
+            context_lines: 30,
+            max_units: 10,
+            fail_on: vec![Priority::P0, Priority::P1],
+            baseline_aware: false,
+        }
+    }
+
+    fn test_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "errwise@example.invalid"]);
+        run_git(&["config", "user.name", "Errwise Test"]);
+        std::fs::write(
+            repo.path().join("payment.py"),
+            include_str!("../tests/fixtures/source/payment.py"),
+        )
+        .unwrap();
+        run_git(&["add", "payment.py"]);
+        run_git(&["commit", "-q", "-m", "fixture"]);
+        repo
+    }
+
+    fn valid_payload() -> Value {
+        json!({
+            "findings": [{
+                "pattern_id": "EH02",
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
+                "facts": {
+                    "failure_point": "persistence",
+                    "failure_effect": "silent_wrong_persisted",
+                    "data_class": "money",
+                    "blast_radius": "request",
+                    "exposure": "unknown",
+                    "test_covers_path": "unknown",
+                    "observability": "neither",
+                    "recoverability": "unknown"
+                },
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "confidence": 0.9
+            }]
+        })
+    }
+
+    fn completion(payload: Value) -> crate::providers::Completion {
+        crate::providers::Completion {
+            payload: payload.clone(),
+            usage: Some(json!({"total_tokens": 12})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            raw_response: json!({
+                "id": "gen-test",
+                "model": "deepseek/deepseek-v4.1-flash",
+                "choices": [{"message": {"tool_calls": [{
+                    "function": {"name": "submit_findings", "arguments": payload.to_string()}
+                }]}}]
+            }),
+        }
+    }
+
+    struct ScriptedProvider {
+        responses: std::sync::Mutex<
+            std::collections::VecDeque<
+                std::result::Result<crate::providers::Completion, ProviderError>,
+            >,
+        >,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(
+            responses: Vec<std::result::Result<crate::providers::Completion, ProviderError>>,
+        ) -> Self {
+            Self {
+                responses: std::sync::Mutex::new(responses.into()),
+                prompts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewProvider for ScriptedProvider {
+        async fn submit(
+            &self,
+            user_prompt: &str,
+        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
+            self.prompts.lock().unwrap().push(user_prompt.into());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted provider has no response left")
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    fn missing_tool_error(content: &str) -> ProviderError {
+        ProviderError::missing_tool_call(&json!({
+            "id": "gen-free-text",
+            "model": "deepseek/deepseek-v4.1-flash",
+            "choices": [{"message": {"content": content}}]
+        }))
+    }
+
+    #[tokio::test]
+    async fn retries_a_missing_tool_call_and_preserves_diagnostics() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Err(missing_tool_error("I cannot review this.")),
+            Ok(completion(valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.protocol_retries, 1);
+        assert_eq!(outcome.run.repair_attempts, 0);
+        assert_eq!(outcome.coverage.as_ref().unwrap().units[0].attempts, 2);
+        assert_eq!(
+            outcome.coverage.as_ref().unwrap().units[0].protocol_retries,
+            1
+        );
+
+        let prompts = provider.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("did not call submit_findings"));
+        assert!(prompts[1].contains("Do not return prose"));
+
+        let unit_dir = output.path().join("units/unit-001");
+        let first_response: Value = serde_json::from_str(
+            &std::fs::read_to_string(unit_dir.join("attempt-1-response.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            first_response["choices"][0]["message"]["content"],
+            "I cannot review this."
+        );
+        assert!(unit_dir.join("attempt-2-response.json").is_file());
+        assert!(unit_dir.join("attempt-2-payload.json").is_file());
+        let status: Value =
+            serde_json::from_str(&std::fs::read_to_string(unit_dir.join("status.json")).unwrap())
+                .unwrap();
+        assert_eq!(status["status"], "ok");
+        assert_eq!(status["attempts"][0]["outcome"], "provider_error");
+        assert_eq!(
+            status["attempts"][0]["provider_error"]["kind"],
+            "missing_tool_call"
+        );
+        assert_eq!(status["attempts"][0]["purpose"], "initial");
+        assert_eq!(status["attempts"][1]["purpose"], "tool_retry");
+        assert!(!output.path().join("error.json").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_unit_writes_error_and_partial_artifacts() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Err(missing_tool_error("first refusal")),
+            Err(missing_tool_error("second refusal")),
+        ]);
+        let result = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected review to fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("review unit 1"));
+
+        let error_report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error_report["status"], "error");
+        assert_eq!(error_report["stage"], "review_unit");
+        assert_eq!(error_report["unit"], 1);
+        assert_eq!(error_report["units_completed"], 0);
+        assert_eq!(error_report["provider_error"]["kind"], "missing_tool_call");
+        assert_eq!(
+            error_report["provider_error"]["response"]["choices"][0]["message"]["content"],
+            "second refusal"
+        );
+        assert_eq!(error_report["attempts"].as_array().unwrap().len(), 2);
+
+        let progress: ProgressReport = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.status, "error");
+        assert_eq!(progress.current_unit, Some(1));
+        assert_eq!(progress.protocol_retries, 1);
+        assert!(progress.error.unwrap().contains("did not call"));
+        assert!(output.path().join("findings.raw.partial.json").is_file());
+        assert!(!output.path().join("findings.scored.json").exists());
+        assert!(output
+            .path()
+            .join("units/unit-001/attempt-2-response.json")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn invalid_submission_uses_the_repair_path_not_the_tool_retry() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut bad = valid_payload();
+        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
+        let provider =
+            ScriptedProvider::new(vec![Ok(completion(bad)), Ok(completion(valid_payload()))]);
+        let outcome = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.protocol_retries, 0);
+        assert_eq!(outcome.run.repair_attempts, 1);
+        assert_eq!(outcome.coverage.as_ref().unwrap().units[0].attempts, 2);
+        assert!(outcome.coverage.as_ref().unwrap().units[0].repaired);
+        let prompts = provider.prompts.lock().unwrap();
+        assert!(prompts[1].contains("The previous submission was invalid"));
+        assert!(prompts[1].contains("quote does not match"));
+    }
+
+    #[tokio::test]
+    async fn http_errors_are_not_retried_and_keep_the_response_body() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![Err(ProviderError::http(
+            429,
+            "rate limited by upstream".into(),
+        ))]);
+        let result = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected review to fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("HTTP 429"));
+        assert_eq!(provider.prompts.lock().unwrap().len(), 1);
+        let error_report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error_report["provider_error"]["kind"], "http_status");
+        assert_eq!(error_report["provider_error"]["http_status"], 429);
+        assert_eq!(
+            error_report["provider_error"]["response_text"],
+            "rate limited by upstream"
+        );
+        assert_eq!(
+            std::fs::read_to_string(output.path().join("units/unit-001/attempt-1-response.txt"))
+                .unwrap(),
+            "rate limited by upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_run_writes_progress_and_unit_artifacts() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![Ok(completion(valid_payload()))]);
+        let outcome = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        assert_eq!(outcome.run.protocol_retries, 0);
+        let progress: ProgressReport = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.status, "ok");
+        assert_eq!(progress.units_total, 1);
+        assert_eq!(progress.units_completed, 1);
+        assert_eq!(progress.findings, 1);
+        assert_eq!(progress.current_unit, None);
+        assert!(progress.error.is_none());
+        assert!(output.path().join("findings.scored.json").is_file());
+        assert!(output
+            .path()
+            .join("units/unit-001/attempt-1-response.json")
+            .is_file());
     }
 
     #[tokio::test]
@@ -733,6 +1524,7 @@ mod tests {
         };
         let outcome = Reviewer::new(&FakeProvider).run(&options).await.unwrap();
         assert_eq!(outcome.run.model, "gpt-5.1-2025-11-13");
+        assert_eq!(outcome.run.protocol_retries, 0);
         let on_disk: RunReport =
             serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
                 .unwrap();

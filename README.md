@@ -162,6 +162,37 @@ that generated findings are correct. Executable witness tests and automated
 fix verification are not part of the current scope. Findings should be reviewed
 like any other automated review comment.
 
+## Scientific background
+
+The empirical starting point for Errwise's error-handling categories is a
+large-scale study of 942 confirmed exception-handling bugs from 550 Python
+projects. It identifies 12 root causes and 25 fix patterns:
+
+> Jairo Souza, Eric Coelho, João Correia, Rodrigo Lima, Leopoldo Teixeira and
+> Baldoíno Fonseca (2026). “Exception handling bugs in Python: An empirical
+> study of root causes, fix patterns, and anti-patterns.”
+> *Information and Software Technology*, 199, 108264.
+> [https://doi.org/10.1016/j.infsof.2026.108264](https://doi.org/10.1016/j.infsof.2026.108264)
+
+Errwise's EH01–EH12 categories are informed by this work but are not a
+one-to-one reproduction of its root-cause taxonomy. They are adapted for
+language-independent review and deterministic policy evaluation.
+
+```bibtex
+@article{Souza2026ExceptionHandling,
+  author  = {Souza, Jairo and Coelho, Eric and Correia, João and Lima, Rodrigo
+             and Teixeira, Leopoldo and Fonseca, Baldoíno},
+  title   = {Exception handling bugs in Python: An empirical study of root
+             causes, fix patterns, and anti-patterns},
+  journal = {Information and Software Technology},
+  volume  = {199},
+  pages   = {108264},
+  year    = {2026},
+  doi     = {10.1016/j.infsof.2026.108264},
+  url     = {https://doi.org/10.1016/j.infsof.2026.108264}
+}
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
