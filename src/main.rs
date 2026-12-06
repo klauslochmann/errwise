@@ -106,6 +106,10 @@ struct ReviewArgs {
     /// Include glob, repeatable.
     #[arg(long = "include", default_values_t = default_include())]
     include: Vec<String>,
+    /// How many times an invalid submission is sent back with the validation
+    /// errors before the unit fails. 0 fails on the first invalid submission.
+    #[arg(long, default_value_t = 2)]
+    max_repairs: usize,
     /// Exclude glob, repeatable. Replaces the default exclude list when set.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
@@ -294,6 +298,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 fail_on: parse_fail_on(&args.fail_on)?,
                 baseline_aware: args.baseline_aware,
                 max_output_tokens: args.max_output_tokens,
+                max_repairs: args.max_repairs,
                 sampling,
             };
 

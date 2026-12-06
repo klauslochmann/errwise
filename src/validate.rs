@@ -98,10 +98,10 @@ pub fn semantic_errors_with_source(
                 ));
                 continue;
             };
-            if actual.trim() != evidence.quote.trim() {
+            if !quote_matches(actual, &evidence.quote) {
                 errors.push(format!(
-                    "{evidence_prefix}: quote does not match {}:{} (expected {:?}, got {:?})",
-                    evidence.path, evidence.line, evidence.quote, actual
+                    "{evidence_prefix}: quote does not match {}:{}; the source line is {:?}, the submitted quote is {:?}",
+                    evidence.path, evidence.line, actual, evidence.quote
                 ));
             }
         }
@@ -139,6 +139,84 @@ fn read_lines(source: &dyn Source, path: &str) -> Option<Vec<String>> {
     let bytes = source.read(path).ok().flatten()?;
     let text = String::from_utf8(bytes).ok()?;
     Some(text.lines().map(ToOwned::to_owned).collect())
+}
+
+/// Does a submitted quote point at the real source line?
+///
+/// The check stays strict about content: the quote must be the line, not a
+/// paraphrase of it. It is tolerant about three presentation differences that
+/// models reliably produce without lying about the code, each of which was
+/// observed to kill a whole review run:
+///
+/// * Rust/JSON unicode escapes: a model writes `\u{2014}` where the file holds
+///   the character itself, or `\u2014` where the file holds the escape.
+/// * one trailing `,` or `;` appended to an otherwise exact line.
+/// * surrounding whitespace, which both sides were already trimmed of.
+fn quote_matches(actual: &str, submitted: &str) -> bool {
+    let actual = normalise_quote(actual);
+    let submitted = normalise_quote(submitted);
+    if actual == submitted {
+        return true;
+    }
+    // A trailing `,`/`;` is the model's or the file's line terminator, and a
+    // separator written as the other one is a transcription slip. Dropping at
+    // most one separator from each side keeps the comparison about content:
+    // a different line still differs in more than its last character.
+    let strip = |text: &str| {
+        let trimmed = text.trim_end();
+        if trimmed.ends_with([';', ',']) {
+            trimmed[..trimmed.len() - 1].trim_end().to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    strip(&actual) == strip(&submitted)
+}
+
+/// Trim whitespace and resolve `\u{...}` / `\uXXXX` escapes on both sides, so
+/// an escape is compared against the character it denotes.
+fn normalise_quote(text: &str) -> String {
+    unescape_rust_unicode(text.trim())
+}
+
+fn unescape_rust_unicode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("\\u") {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 2..];
+        // How many characters the escape occupies, counting the `\u` prefix.
+        let parsed = if let Some(inner) = after.strip_prefix('{') {
+            inner.find('}').and_then(|end| {
+                u32::from_str_radix(&inner[..end], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|character| (character, index + 2 + end + 2))
+            })
+        } else {
+            after
+                .get(..4)
+                .filter(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()))
+                .and_then(|digits| {
+                    u32::from_str_radix(digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|character| (character, index + 2 + 4))
+                })
+        };
+        match parsed {
+            Some((character, next)) => {
+                out.push(character);
+                rest = &rest[next..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -264,5 +342,73 @@ mod tests {
     fn deleted_hunks_have_no_new_scope() {
         let diff = "+++ b/src/a.rs\n@@ -1,4 +0,0 @@\n";
         assert!(DiffScope::from_unified_diff(diff).is_empty());
+    }
+
+    #[test]
+    fn quote_matching_tolerates_escapes_and_a_trailing_separator() {
+        // Exact match, with and without surrounding whitespace.
+        assert!(quote_matches("    let x = 1;", "let x = 1;"));
+        assert!(quote_matches("    let x = 1;", "    let x = 1;    "));
+        // One appended separator is a transcription slip, not another line.
+        assert!(quote_matches(
+            "        .expect(\"build http client\")",
+            "        .expect(\"build http client\");"
+        ));
+        // A Rust escape stands for the character in the file, and vice versa.
+        assert!(quote_matches(
+            "            \"exit \\u{2014} crash\",",
+            "            \"exit — crash\","
+        ));
+        assert!(quote_matches(
+            "            \"exit \\u{2014} crash\",",
+            "            \"exit \\u{2014} crash\","
+        ));
+        assert!(quote_matches("\"a\\u2014b\"", "\"a—b\""));
+    }
+
+    #[test]
+    fn quote_matching_still_rejects_a_different_line() {
+        assert!(!quote_matches(
+            "            let state = if busy {",
+            "                \"busy (a call is in progress)\""
+        ));
+        // Rewording, extra text and a changed separator are all rejected.
+        assert!(!quote_matches("let x = 1;", "let x = 2;"));
+        assert!(!quote_matches("let x = 1;", "let x = 1;;"));
+        assert!(!quote_matches("let x = 1;", "x = 1;"));
+    }
+
+    #[test]
+    fn unicode_escapes_resolve_to_the_character_they_denote() {
+        assert_eq!(unescape_rust_unicode("a\\u{2014}b"), "a—b");
+        assert_eq!(unescape_rust_unicode("a\\u2014b"), "a—b");
+        // An incomplete escape is left untouched rather than dropped.
+        assert_eq!(unescape_rust_unicode("a\\u12"), "a\\u12");
+    }
+
+    /// The four submission errors that killed review units in a real Ergo
+    /// experiment. All four are presentation slips and must now validate.
+    #[test]
+    fn the_observed_real_world_slips_validate() {
+        // src/telegram.rs:131 — a `;` written as `,`.
+        assert!(quote_matches(
+            "        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;",
+            "        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?,"
+        ));
+        // src/telegram.rs:1971 — `\u{2014}` written as the character itself.
+        assert!(quote_matches(
+            "            \"\\nPrevious run: unexpected exit (no shutdown marker) \\u{2014} crash or kill.\",",
+            "            \"\\nPrevious run: unexpected exit (no shutdown marker) — crash or kill.\","
+        ));
+        // src/tools/web.rs:66 — a `;` appended that the file does not have.
+        assert!(quote_matches(
+            "        .expect(\"build http client\")",
+            "        .expect(\"build http client\");"
+        ));
+        // src/tools/mcp.rs:1870 — wrong line: still rejected, it is not a slip.
+        assert!(!quote_matches(
+            "            let state = if busy {",
+            "                \"busy (a call is in progress)\""
+        ));
     }
 }

@@ -8,6 +8,20 @@ All runs reviewed `/home/lochmann/thegan` at a frozen `repo_head`, model
 `max_output_tokens 65536`, `max_unit_chars 200000`, `context_lines 30`.
 Environment: Linux 6.12.118 x86_64, rustc 1.100.0, Python 3.13.5.
 
+> **Sampling caveat (Ergo runs only).** The temperature above was in effect for
+> these DeepSeek runs: the `cohere` endpoint advertises `temperature`, and the
+> request carried the value. The later `amazon/ergo-1.0` runs were pinned to
+> `amazon-bedrock/global`, whose endpoints do **not** advertise `temperature`;
+> with `require_parameters` off OpenRouter drops the parameter silently, so
+> those runs sampled at the provider default while their `run.json` recorded
+> `0.0`. The runs before `43b2882` recorded an assumed default rather than a
+> measured one; the fix makes `run.json` record `null` in that case. The Ergo
+> numbers below are therefore a comparison of *prompt and policy* behaviour and
+> must not be read as evidence about sampling. The two Ergo attempts were in
+> fact not identical calls: the model reasoned again (30,945 vs 1,601
+> completion tokens) and still arrived at a character-identical wrong payload
+> without re-reading the line — a prompt defect, not a sampling one.
+
 The analyzer and the driver script are committed under `experiments/`; the
 working copies used for the runs live in `/home/lochmann/errwise-experiments/`.
 Raw run directories are not committed here.

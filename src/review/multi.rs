@@ -1937,6 +1937,7 @@ mod tests {
                 fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
                 baseline_aware: false,
                 max_output_tokens: 16_000,
+                max_repairs: 2,
                 sampling: SamplingOptions::default(),
             },
             runs,

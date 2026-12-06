@@ -41,6 +41,9 @@ pub struct ReviewOptions {
     pub baseline_aware: bool,
     /// Output token budget per unit, recorded for reproducibility.
     pub max_output_tokens: u32,
+    /// How many times an invalid submission is sent back to the model with the
+    /// validation errors and the real source lines before the unit fails.
+    pub max_repairs: usize,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
 }
@@ -88,6 +91,8 @@ pub struct RunReport {
 pub struct RunEnvironment {
     /// Model as requested on the command line, before any provider routing.
     pub requested_model: String,
+    /// `None` means the request carried no temperature at all and the provider
+    /// default applied — which is what the recorded run actually sampled at.
     pub temperature: Option<f64>,
     /// OpenRouter upstream the run was pinned to, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +109,8 @@ pub struct RunEnvironment {
     pub repo_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_tree: Option<String>,
+    /// Repair rounds offered per unit. Recorded so a run can be repeated.
+    pub max_repairs: usize,
     pub policy_sha256: String,
     pub schema_sha256: String,
     pub system_prompt_sha256: String,
@@ -490,7 +497,12 @@ impl<'a> Reviewer<'a> {
                 unit.prompt.len()
             );
             let result = self
-                .submit_unit(unit, source.as_ref(), diff_scope.as_ref())
+                .submit_unit(
+                    unit,
+                    source.as_ref(),
+                    diff_scope.as_ref(),
+                    options.max_repairs,
+                )
                 .await;
             let (mut attempts, unit_usage, unit_models) = match &result {
                 Ok(success) => (
@@ -706,6 +718,7 @@ impl<'a> Reviewer<'a> {
             max_units: options.max_units,
             repo_head,
             repo_tree,
+            max_repairs: options.max_repairs,
             policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
             schema_sha256: format!(
                 "sha256:{}",
@@ -785,6 +798,7 @@ impl<'a> Reviewer<'a> {
         unit: &Unit,
         source: &dyn Source,
         diff_scope: Option<&DiffScope>,
+        max_repairs: usize,
     ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
         let mut attempts = Vec::new();
         let mut usage = Vec::new();
@@ -792,7 +806,7 @@ impl<'a> Reviewer<'a> {
         let mut prompt = unit.prompt.clone();
         let mut purpose = "initial";
         let mut protocol_retries = 0;
-        let mut repaired = false;
+        let mut repairs = 0;
 
         loop {
             let attempt_number = attempts.len() + 1;
@@ -872,23 +886,24 @@ impl<'a> Reviewer<'a> {
                     if errors.is_empty() {
                         return Ok(UnitSuccess {
                             payload: completion.payload,
-                            repaired,
+                            repaired: repairs > 0,
                             protocol_retries,
                             attempts,
                             usage,
                             models,
                         });
                     }
-                    if !repaired {
-                        repaired = true;
+                    if repairs < max_repairs {
+                        repairs += 1;
                         prompt = format!(
-                            "{}\n\nThe previous submission was invalid. Fix only the reported problems and call {TOOL_NAME} again.\n\nValidation errors:\n{}\n\nPrevious submission:\n{}\n",
+                            "{}\n\nThe previous submission was invalid. Fix only the reported problems and call {TOOL_NAME} again. Quotes must be character-identical to the source; copy the line exactly.\n\nValidation errors:\n{}\n\nReal source lines for the rejected evidence:\n{}\n\nPrevious submission:\n{}\n",
                             unit.prompt,
                             errors
                                 .iter()
                                 .map(|error| format!("- {error}"))
                                 .collect::<Vec<_>>()
                                 .join("\n"),
+                            evidence_hints(&completion.payload, source),
                             serde_json::to_string_pretty(&completion.payload)
                                 .unwrap_or_else(|_| completion.payload.to_string())
                         );
@@ -897,7 +912,8 @@ impl<'a> Reviewer<'a> {
                     }
                     return Err(Box::new(UnitFailure {
                         message: format!(
-                            "submission still invalid after one repair attempt:\n  {}",
+                            "submission still invalid after {} repair attempt(s):\n  {}",
+                            repairs,
                             errors.join("\n  ")
                         ),
                         attempts,
@@ -1074,6 +1090,50 @@ fn validate_payload(
     errors.extend(semantic_errors_with_source(&input, source, diff_scope));
     errors.extend(crate::validate::duplicate_errors(&input));
     errors
+}
+
+/// The real source text behind every evidence item in a rejected submission.
+///
+/// A repair prompt that only repeats the model's own quote gives it nothing new
+/// to compare against: we observed a reasoning model reproduce its rejected
+/// payload character-identically after a second, much shorter answer, and the
+/// recorded answers were not identical — the model reasoned again and arrived
+/// at the same wrong quote without re-reading the line. Printing the actual
+/// line gives it the ground truth it must copy.
+fn evidence_hints(payload: &Value, source: &dyn Source) -> String {
+    let mut hints: Vec<String> = Vec::new();
+    let Some(findings) = payload.get("findings").and_then(Value::as_array) else {
+        return "(no evidence to check)".into();
+    };
+    for finding in findings {
+        let Some(evidence) = finding.get("evidence").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in evidence {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
+            if path.is_empty() || line == 0 {
+                continue;
+            }
+            let Some(text) = source_line(source, path, line as usize) else {
+                continue;
+            };
+            let hint = format!("{path}:{line} is exactly {text:?}");
+            if !hints.contains(&hint) {
+                hints.push(hint);
+            }
+        }
+    }
+    if hints.is_empty() {
+        return "(no evidence to check)".into();
+    }
+    hints.join("\n")
+}
+
+fn source_line(source: &dyn Source, path: &str, line: usize) -> Option<String> {
+    let bytes = source.read(path).ok().flatten()?;
+    let text = String::from_utf8(bytes).ok()?;
+    text.lines().nth(line - 1).map(ToOwned::to_owned)
 }
 
 fn build_globs(patterns: &[String]) -> Result<GlobSet> {
@@ -1424,6 +1484,7 @@ mod tests {
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             max_output_tokens: 16_000,
+            max_repairs: 2,
             sampling: SamplingOptions::default(),
         }
     }
@@ -1661,6 +1722,123 @@ mod tests {
         let prompts = provider.prompts.lock().unwrap();
         assert!(prompts[1].contains("The previous submission was invalid"));
         assert!(prompts[1].contains("quote does not match"));
+        // The repair prompt carries the real line, not only the model's quote.
+        assert!(prompts[1].contains("Real source lines for the rejected evidence"));
+        assert!(prompts[1].contains("payment.py:19 is exactly \"        pass\""));
+    }
+
+    #[tokio::test]
+    async fn a_second_repair_round_is_offered_by_default() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut bad = valid_payload();
+        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
+        let provider = ScriptedProvider::new(vec![
+            Ok(completion(bad.clone())),
+            Ok(completion(bad)),
+            Ok(completion(valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.repair_attempts, 1);
+        let coverage = outcome.coverage.unwrap();
+        assert_eq!(coverage.units[0].attempts, 3);
+        assert!(coverage.units[0].repaired);
+        let prompts = provider.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].contains("The previous submission was invalid"));
+    }
+
+    #[tokio::test]
+    async fn zero_max_repairs_fails_the_first_invalid_submission() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut bad = valid_payload();
+        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
+        let provider = ScriptedProvider::new(vec![Ok(completion(bad))]);
+        let mut options = test_options(repo.path(), output.path());
+        options.max_repairs = 0;
+        let result = Reviewer::new(&provider).run(&options).await;
+        let error = match result {
+            Ok(_) => panic!("expected review to fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("after 0 repair attempt(s)"));
+        assert_eq!(provider.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn exhausting_the_repair_budget_names_how_many_were_spent() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut bad = valid_payload();
+        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
+        let provider = ScriptedProvider::new(vec![
+            Ok(completion(bad.clone())),
+            Ok(completion(bad.clone())),
+            Ok(completion(bad)),
+        ]);
+        let result = Reviewer::new(&provider)
+            .run(&test_options(repo.path(), output.path()))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected review to fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("after 2 repair attempt(s)"));
+
+        let error_report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error_report["attempts"].as_array().unwrap().len(), 3);
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["status"], "error");
+        assert_eq!(status["validation_errors"].as_array().unwrap().len(), 1);
+        assert_eq!(provider.prompts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_escape_only_difference_is_no_longer_a_failed_unit() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The file holds `—` escaped as `\u{2014}`; the model wrote the dash.
+        std::fs::write(
+            repo.path().join("payment.py"),
+            "def load():\n    return \"exit \\u{2014} crash\"\n",
+        )
+        .unwrap();
+        let provider = ScriptedProvider::new(vec![Ok(completion(json!({
+            "findings": [{
+                "pattern_id": "EH12",
+                "path": "payment.py",
+                "line_start": 2,
+                "line_end": 2,
+                "facts": {
+                    "failure_point": "unknown",
+                    "failure_effect": "unknown",
+                    "data_class": "unknown",
+                    "blast_radius": "unknown",
+                    "exposure": "unknown",
+                    "test_covers_path": "unknown",
+                    "observability": "neither",
+                    "recoverability": "unknown"
+                },
+                "evidence": [{"path": "payment.py", "line": 2, "quote": "    return \"exit — crash\""}],
+                "message": "context is erased",
+                "suggestion": null,
+                "confidence": 0.4
+            }]
+        })))]);
+        let options = test_options(repo.path(), output.path());
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.repair_attempts, 0);
+        assert_eq!(outcome.report.findings.len(), 1);
     }
 
     #[tokio::test]
@@ -1817,6 +1995,7 @@ mod tests {
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             max_output_tokens: 16_000,
+            max_repairs: 2,
             sampling: SamplingOptions::default(),
         };
         let outcome = Reviewer::new(&FakeProvider).run(&options).await.unwrap();

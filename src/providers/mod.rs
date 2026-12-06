@@ -403,7 +403,11 @@ pub fn build_request_for(
         }
         ProviderKind::Openrouter => {
             request["max_tokens"] = json!(max_output_tokens);
-            request["temperature"] = json!(sampling.and_then(|s| s.temperature).unwrap_or(0.0));
+            // `require_parameters` deliberates between a 404 and a silently
+            // dropped parameter. It is set here only as the pool-wide default:
+            // apply_sampling turns it off when the caller pins a single
+            // upstream, because then routing is already decided and the filter
+            // could only reject the one endpoint that was asked for.
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -459,7 +463,6 @@ pub fn build_request_with(
             // OpenRouter accepts max_tokens across its provider pool and routes
             // to providers that declare support for the parameters we send.
             request["max_tokens"] = json!(max_output_tokens);
-            request["temperature"] = json!(sampling.and_then(|s| s.temperature).unwrap_or(0.0));
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -470,6 +473,11 @@ pub fn build_request_with(
 }
 
 fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: bool) {
+    // An omitted temperature means "whatever the provider defaults to". It is
+    // never assumed to be 0: reasoning models reject a non-default value or
+    // collapse their several reasoning paths into one greedy one, and several
+    // upstreams do not list the parameter at all, so a silent 0 would record a
+    // sampling value the recorded run never actually used.
     if let Some(temperature) = sampling.temperature {
         request["temperature"] = json!(temperature);
     }
@@ -486,6 +494,12 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
                 .unwrap_or_else(|| json!({}));
             provider["only"] = json!([slug]);
             provider["allow_fallbacks"] = json!(false);
+            // `only` plus disabled fallbacks already fix a single upstream, so
+            // `require_parameters` can no longer protect anything: it only
+            // rejects endpoints that do not advertise every parameter in the
+            // request. Models whose endpoint omits a harmless one (Ergo on
+            // Bedrock does not list `temperature`) would 404 with it set.
+            provider["require_parameters"] = json!(false);
             request["provider"] = provider;
         }
     }
@@ -550,6 +564,27 @@ mod tests {
         assert_eq!(request["provider"]["require_parameters"], true);
         assert_eq!(request["max_tokens"], 100);
         assert!(request.get("max_completion_tokens").is_none());
+        // No temperature is sent by default: the provider default applies, and
+        // the run record must not claim a sampling value the request never
+        // carried.
+        assert!(request.get("temperature").is_none());
+    }
+
+    #[test]
+    fn an_explicit_temperature_survives_to_the_request() {
+        let sampling = SamplingOptions {
+            temperature: Some(0.0),
+            ..SamplingOptions::default()
+        };
+        let request = build_request_with(
+            ProviderKind::Openrouter,
+            "openai/test",
+            "s",
+            "u",
+            100,
+            Some(&sampling),
+        )
+        .unwrap();
         assert_eq!(request["temperature"], 0.0);
     }
 
@@ -571,7 +606,10 @@ mod tests {
         .unwrap();
         assert_eq!(request["provider"]["only"], serde_json::json!(["cohere"]));
         assert_eq!(request["provider"]["allow_fallbacks"], false);
-        assert_eq!(request["provider"]["require_parameters"], true);
+        // Pinning the upstream already decides routing, so parameter filtering
+        // is turned off: it would only reject an endpoint that omits a
+        // parameter we do not need.
+        assert_eq!(request["provider"]["require_parameters"], false);
         assert_eq!(request["reasoning"]["enabled"], false);
     }
 
