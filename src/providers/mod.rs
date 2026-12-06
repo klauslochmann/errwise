@@ -486,6 +486,12 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
                 .unwrap_or_else(|| json!({}));
             provider["only"] = json!([slug]);
             provider["allow_fallbacks"] = json!(false);
+            // `only` plus disabled fallbacks already fix a single upstream, so
+            // `require_parameters` can no longer protect anything: it only
+            // rejects endpoints that do not advertise every parameter in the
+            // request. Models whose endpoint omits a harmless one (Ergo on
+            // Bedrock does not list `temperature`) would 404 with it set.
+            provider["require_parameters"] = json!(false);
             request["provider"] = provider;
         }
     }
@@ -571,7 +577,10 @@ mod tests {
         .unwrap();
         assert_eq!(request["provider"]["only"], serde_json::json!(["cohere"]));
         assert_eq!(request["provider"]["allow_fallbacks"], false);
-        assert_eq!(request["provider"]["require_parameters"], true);
+        // Pinning the upstream already decides routing, so parameter filtering
+        // is turned off: it would only reject an endpoint that omits a
+        // parameter we do not need.
+        assert_eq!(request["provider"]["require_parameters"], false);
         assert_eq!(request["reasoning"]["enabled"], false);
     }
 
