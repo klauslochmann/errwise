@@ -8,8 +8,9 @@ All runs reviewed `/home/lochmann/thegan` at a frozen `repo_head`, model
 `max_output_tokens 65536`, `max_unit_chars 200000`, `context_lines 30`.
 Environment: Linux 6.12.118 x86_64, rustc 1.100.0, Python 3.13.5.
 
-Raw run directories live outside the repository in
-`/home/lochmann/errwise-experiments/` and are not committed here.
+The analyzer and the driver script are committed under `experiments/`; the
+working copies used for the runs live in `/home/lochmann/errwise-experiments/`.
+Raw run directories are not committed here.
 
 ## Evaluation method
 
