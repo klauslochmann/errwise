@@ -181,7 +181,12 @@ mod tests {
         run(&["add", "a.txt"]);
         run(&["commit", "-q", "-m", "initial"]);
         let repo = GitRepo::discover(dir.path()).unwrap();
-        assert_eq!(repo.root(), dir.path());
+        // git reports the resolved path (e.g. /private/var on macOS, an
+        // extended-length path on Windows), so compare canonical forms.
+        assert_eq!(
+            repo.root().canonicalize().unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
         assert_eq!(repo.head().unwrap().len(), 40);
         assert_eq!(repo.tracked_files().unwrap(), vec!["a.txt"]);
     }
