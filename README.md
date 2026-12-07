@@ -10,6 +10,11 @@ CI-friendly exit codes. GitHub Copilot and MCP are not required.
 
 > **Early technical preview:** v0.1.0 is the first release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
+>
+> **Version note:** no release ships the scope profiles, the gym or the
+> tool-using review loop documented here; `v0.1.0` predates them and its CLI and
+> action do not accept `--scope`. Build from source from a checkout of this
+> revision until the next release.
 
 ## What a finding looks like
 
@@ -54,7 +59,7 @@ This example is reproducible offline from
 Linux and macOS, no root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/install.sh | sh
 ```
 
 The installer detects your platform, downloads the release archive, verifies its
@@ -105,7 +110,8 @@ errwise review diff \
 ```
 
 Use a base ref that exists in your repository, such as `origin/main` or
-`origin/master`. The diff starts at `merge-base(base, head)`.
+`origin/master`. The CLI default is `origin/main`, and the GitHub Action
+defaults to `origin/master`. The diff starts at `merge-base(base, head)`.
 
 For OpenRouter, set `OPENROUTER_API_KEY` and use a provider-prefixed model ID:
 
@@ -135,7 +141,8 @@ Artifacts are written to `.errwise/` by default:
 - `findings.scored.json`: priorities, matched rules and explanations,
 - `findings.jsonl`: one flat scored finding per line,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
-- `run.json`: status, model, sampling and reproducibility metadata,
+- `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
+  hashes and reproducibility metadata,
 - `coverage.json`: reviewed and skipped files in repository mode,
 - `baseline-diff.json`: baseline comparison, when configured,
 - `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
@@ -159,9 +166,13 @@ errwise gym score --input .errwise-gym/review/findings.scored.json
 ```
 
 `gym run` grades only the cases of the selected scope, so the benchmark can be
-run per vocabulary. Scoring is offline and deterministic. See
-[docs/gym.md](docs/gym.md) for the corpus, matching rules and how to read the
-result.
+run per vocabulary. `gym prepare` and `gym run` default to `error-handling`;
+`gym score` defaults to `all` because a scored report may contain either
+vocabulary. Raw findings are validated against the selected scope's schema, so
+a mixed raw report cannot be re-graded through a narrower scope — feed it
+`findings.scored.json`, or use `--scope all`. Scoring is offline and
+deterministic. See [docs/gym.md](docs/gym.md) for the corpus, matching rules
+and how to read the result.
 
 ## What Errwise detects
 
@@ -189,8 +200,10 @@ filter: it picks the system prompt, the submission schema and the built-in
 policy together, so a run cannot ask for reliability findings and then validate
 or score them with the error-handling contract.
 
-- `error-handling` (default): EH01–EH12 with the historical prompt and policy
-  v0.1.0. Existing behaviour and fingerprints are unchanged.
+- `error-handling` (default): EH01–EH12 with the pre-scope prompt and policy
+  v0.1.0. Pattern IDs, policy rules and finding fingerprints stay
+  `path:pattern:line_start-line_end`; the run-level input fingerprint is scoped
+  and is not comparable across scope profiles.
 - `reliability`: RE13–RE16 only, with its own prompt and policy v0.1.0. The
   EH-specific rules are not part of this profile.
 - `all`: both vocabularies in one prompt, with the combined policy v0.2.0. Its
@@ -204,9 +217,14 @@ were actually used. `--scope` is available on `review diff`, `review repo`,
 defaults to `all` because an existing report may contain either vocabulary.
 
 Errwise is language-independent: it reviews UTF-8 source text and does not need
-to compile the project. Diff mode limits findings to the changed scope; repo
+to compile the project. Diff mode limits findings to the changed lines; repo
 mode uses `git ls-files`. Include/exclude globs and file/unit size limits bound
 the work. `--max-units` fails instead of silently truncating an oversized scan.
+
+Scopes change more than the output filter. `--scope reliability` asks only
+about RE13–RE16, and findings from the other vocabulary cannot be validated or
+scored through it. A diff with no relevant mechanism can legitimately return an
+empty result; that is a scoped answer, not a failed review.
 
 ## Deterministic priorities, not deterministic detection
 
@@ -233,7 +251,7 @@ Every submission is validated before scoring:
 
 - unknown fields and severity leaks are rejected,
 - paths, line ranges and verbatim source quotes must match the repository,
-- findings outside the diff scope are rejected in diff mode,
+- findings outside the diff's changed lines are rejected in diff mode,
 - an invalid submission is sent back with the validation errors and exact source
   lines, up to `--max-repairs` times (default 2),
 - a submission that remains invalid fails the review instead of producing an
@@ -283,12 +301,15 @@ errwise review repo \
   --runs 1
 ```
 
-Create a baseline from a reviewed run:
+Create a baseline from a reviewed run, selecting the scope that matches the
+input (a baseline built from EH-only findings does not cover the RE findings of
+a later `--scope all` run):
 
 ```sh
 errwise baseline create \
   --input .errwise/findings.raw.json \
-  --output .errwise-baseline.json
+  --output .errwise-baseline.json \
+  --scope error-handling
 ```
 
 Baseline states are `new`, `known`, `changed`, `accepted` and `false_positive`.
@@ -338,7 +359,10 @@ errwise policy check policy.yaml
 
 `validate` checks the strict schema and source evidence. `score` repeats the
 same policy decision for the same JSON and policy and writes byte-identical
-scored JSON.
+scored JSON. Both default to `--scope error-handling`; pass `--scope` so the
+input is checked against the vocabulary that produced it. A raw `all` report
+cannot be validated or scored with `error-handling` or `reliability` — use
+`--scope all`. `gym score` is the exception: it also accepts a scored report.
 
 ## GitHub Action
 
@@ -358,8 +382,14 @@ runs a review and exposes its exit code. A workflow example is in
           runs: "1"
 ```
 
-`errwise-version` defaults to `latest`; pin a tag for reproducibility. SARIF
-upload to code scanning needs `security-events: write`.
+The action also accepts `scope` (`error-handling`, `reliability`, `all`) and
+`policy`; `scope` defaults to `error-handling` and selects the prompt, schema
+and built-in policy. `errwise-version` defaults to `latest`; pin a tag for
+reproducibility. SARIF upload to code scanning needs `security-events: write`.
+
+The snippet above is the v0.1.0-compatible core. It does not include `scope`,
+which the v0.1.0 action does not know; use it with a release that includes the
+scope input, or pass `--scope` when running the CLI directly.
 
 ## Privacy, cost and scope
 
@@ -378,8 +408,10 @@ upload to code scanning needs `security-events: write`.
 
 ## Stability
 
-We measure stability instead of claiming it. On one frozen repository, with
-five single-run reviews and five separate three-run invocations:
+We measure stability instead of claiming it. The following numbers come from
+the error-handling profile on one frozen repository; they were not measured for
+`reliability` or `all`. Five single-run reviews and five separate three-run
+invocations:
 
 | Setup | Mean pairwise Jaccard | Anchors seen in all five invocations |
 |---|---:|---:|
@@ -418,13 +450,14 @@ errwise review repo --max-steps 50
 A round must call a tool (`tool_choice: required`); `submit_findings` is one of
 them, so the model is never forced to submit, but it cannot finish by talking
 either. Should a provider answer in prose anyway, it is never parsed: it is
-nudged once toward `submit_findings` rather than failing outright. A submission
-that cites a file the model never read is refused, so the review cannot degrade
-into answering from memory. The finding schema, the validation, the repair path,
-the priorities and the exit codes are unchanged; scoring still comes from the
-policy. Reach and cost are bounded: reads are limited to the unit's own files,
-the round budget defaults to 50 and is the primary cost control, and every round
-is recorded per unit. A model that varies its searches without reading anything
+nudged toward `submit_findings` rather than failing outright, and repeated
+prose fails the unit. A submission that cites a file the model never read is
+refused, so the review cannot degrade into answering from memory. The scope
+selected for the run supplies the system prompt, the submission schema and the
+built-in policy; validation, repair, priorities and exit codes work the same
+way in every scope. Reach and cost are bounded: reads are limited to the
+unit's own files, the round budget defaults to 50 and is the primary cost
+control, and every round is recorded per unit. A model that varies its searches without reading anything
 new is nudged after three dry rounds and stopped after six. Errwise sends no
 completion cap; a round cut off by the provider's default is still a typed error
 that triggers a compaction, not a doomed replay.
