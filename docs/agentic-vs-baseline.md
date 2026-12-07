@@ -679,3 +679,84 @@ recall arm. The machinery is in place — `sample_adjudication.py` draws a
 reproducible sample, and the labels live next to the claims in
 `adjudication-sample-20261207.json` — so the missing ingredient is reading time,
 not tooling.
+
+### The blocking set: what `--runs 3` actually stabilises
+
+Every analysis above is over the whole finding set. A CI gate does not use the
+whole finding set. `errwise review` exits non-zero when a finding carries a
+priority in `--fail-on` (default `P0,P1`) and is not downgraded to
+`P2-unverified`, so the only set that decides a merge is
+
+```
+blocking = priority in fail-on and not unverified
+```
+
+`experiments/analyze_blocking_stability.py` measures that set on the archived
+campaign, with no model call and no cost. Anchors are grouped as everywhere else
+(same path, ≤5 lines, components over the five runs), findings are first
+collapsed inside each run the way the tool collapses them, and the gate is
+simulated for every `C(5,3)` permutation, which is exactly what `--runs 3` does
+over five observed runs.
+
+| | .rs files only | all files |
+|---|---|---|
+| blocking findings per run | 3, 2, 2, 1, 3 | 4, 3, 3, 1, 3 |
+| distinct blocking anchors | 10 | 11 |
+| frequency 1/2/3/4/5 | 9 / 1 / 0 / 0 / 0 | 9 / 1 / 1 / 0 / 0 |
+| in ≥3 of 5 runs | 0 | 1 (`install.ps1:29`) |
+| 3-run union | min 5, median 6, max 8 | min 6, median 7, max 9 |
+| positive gate | 10 of 10 permutations | 10 of 10 permutations |
+| anchors seen by ≥2 runs whose blocking status flips | 0 of 1 | 0 of 2 |
+| P0-only gate, positive gate | 6 of 10 permutations | — |
+
+Three observations that the anchor analysis could not make.
+
+**The gate fires reliably; the reason does not repeat.** `--runs 3` blocks in
+every one of the ten permutations, in both corpora. But nine of the ten blocking
+anchors appear in exactly one of the five runs, so which sites produce the block
+is largely a draw: 12 sites across the permutations, each present in 6 of 10
+(`install.ps1:29` is the single exception, 3/5 runs and 10/10 permutations).
+Stability of the *decision* is not stability of the *evidence*.
+
+**The single-shot arm is in the same place, so this is not the loop.** Its
+blocking anchors are 10 singletons and 4 doubles out of 14, nothing in ≥3/5 —
+but it is the archived, confounded arm and is quoted here only because the
+number is indistinguishable at this sample size. Whatever makes the blocking set
+unstable, the agentic mode is not what fixes it, and the priority layer is a
+plausible place to look: the same anchor can come out blocking in one run and
+non-blocking in the next, and a P0/P1 rule whose decisive fact is `unknown` in
+one run leaves the set entirely as `P2-unverified` (3 findings across the five
+agentic runs).
+
+**`--fail-on P0` is not the answer either.** Restricting the gate to P0 leaves
+one blocking anchor in five runs (a single run), and the gate then fires in only
+6 of 10 permutations: a narrower gate does not trade recall of defects for
+stability, it trades a hop of the bucket.
+
+What this does not say: that the blocking findings are wrong. Nine singletons
+out of ten anchors is a statement about repetition, not about truth. A site can
+be reported once and be real; the campaign's first model adjudication pass
+already found the shared stratum to be 89–95 % real while the `pi`-only stratum
+was 44–60 %. What the table says is narrower and sufficient for the gate
+question: **a `--runs 3` gate gives a stable yes/no and an unstable list, so a
+required check that blocks on `P0,P1` will sometimes block a PR for a finding no
+other run of the same code produced.**
+
+Reproduce (no cost, ~1 s). The script is in this repository, the run
+directories are not — the campaign lives outside it, as the other experiments in
+`experiments/` already assume (`EXPERIMENT_DIR`, default
+`/home/lochmann/errwise-experiments`):
+
+```sh
+python3 experiments/analyze_blocking_stability.py \
+  /home/lochmann/errwise-experiments/agentic-baseline-20261207/agentic-run-* \
+  --json /home/lochmann/errwise-experiments/blocking-stability-20261207.json
+```
+
+The report file records the full anchor list with run membership and the number
+of permutations each anchor appears in. Open question this does not close: the
+numbers are five runs of one corpus at one revision, and a frequency of 1/5
+cannot be distinguished from 1/3 at this sample size. A cheap follow-up is to
+expose the per-anchor frequency in the merged report (`--runs N`), because then
+the customer can gate on "seen in ≥k runs" instead of on a list that changes
+between runs.
