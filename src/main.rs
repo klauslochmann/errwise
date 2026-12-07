@@ -48,6 +48,84 @@ enum Command {
         #[command(subcommand)]
         command: BaselineCommand,
     },
+    /// Measure review quality against the synthetic known-answer corpus.
+    Gym {
+        #[command(subcommand)]
+        command: GymCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GymCommand {
+    /// Write the embedded fixture repository and answer key to a directory.
+    Prepare {
+        /// Directory of the git repository to create.
+        #[arg(long, default_value = ".errwise-gym/repo")]
+        repo_dir: PathBuf,
+    },
+    /// Review the gym and score it against the known answers.
+    Run(GymRunArgs),
+    /// Score an existing findings JSON without calling a model.
+    Score(GymScoreArgs),
+}
+
+#[derive(Debug, Args)]
+struct GymRunArgs {
+    /// Directory of the prepared gym repository.
+    #[arg(long, default_value = ".errwise-gym/repo")]
+    repo_dir: PathBuf,
+    /// Output directory for review and benchmark artifacts.
+    #[arg(long, default_value = ".errwise-gym/review")]
+    output: PathBuf,
+    /// Known-answer cases; defaults to the bundled corpus.
+    #[arg(long)]
+    cases: Option<PathBuf>,
+    /// Provider.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
+    provider: ProviderKind,
+    /// Provider model ID; may also be set with ERRWISE_MODEL.
+    #[arg(long, env = "ERRWISE_MODEL")]
+    model: String,
+    /// Sampling temperature. Omitted means the provider default.
+    #[arg(long)]
+    temperature: Option<f64>,
+    /// OpenRouter provider slug to pin the request to.
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    /// Disable reasoning tokens (`--no-reasoning`).
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
+    /// Model rounds per unit.
+    #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
+    max_steps: usize,
+    /// Independent reviews to union. Default 1; more cost more money.
+    #[arg(long, default_value_t = 1)]
+    runs: usize,
+    /// Largest review unit in characters of source.
+    #[arg(long, default_value_t = 60_000)]
+    max_unit_chars: usize,
+    /// Largest source file to review.
+    #[arg(long, default_value_t = 200_000)]
+    max_file_bytes: usize,
+    /// Hard cap on units.
+    #[arg(long, default_value_t = 100)]
+    max_units: usize,
+}
+
+#[derive(Debug, Args)]
+struct GymScoreArgs {
+    /// findings.raw.json or findings.scored.json.
+    #[arg(long)]
+    input: PathBuf,
+    /// Known-answer cases; defaults to the bundled corpus.
+    #[arg(long)]
+    cases: Option<PathBuf>,
+    /// Policy used when the input is a raw findings file.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Where gym.json and gym.md are written.
+    #[arg(long, default_value = ".errwise-gym")]
+    output: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -433,6 +511,72 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             PolicyCommand::ShowBuiltin => {
                 print!("{}", errwise::policy::BUILTIN_POLICY);
+                Ok(EXIT_OK)
+            }
+        },
+        Command::Gym { command } => match command {
+            GymCommand::Prepare { repo_dir } => {
+                errwise::gym::prepare_repo(&repo_dir)?;
+                let cases = errwise::gym::Cases::load(None)?;
+                let (defects, benign) = cases.counts();
+                println!(
+                    "errwise: gym prepared in {} ({defects} seeded defects, {benign} benign cases)",
+                    repo_dir.display()
+                );
+                Ok(EXIT_OK)
+            }
+            GymCommand::Run(args) => {
+                let report = errwise::gym::run(errwise::gym::GymRunOptions {
+                    repo_dir: args.repo_dir,
+                    output_dir: args.output.clone(),
+                    cases_path: args.cases,
+                    provider: args.provider,
+                    model: args.model,
+                    temperature: args.temperature,
+                    provider_slug: args.provider_slug,
+                    no_reasoning: args.no_reasoning,
+                    max_steps: args.max_steps,
+                    runs: args.runs,
+                    max_unit_chars: args.max_unit_chars,
+                    max_file_bytes: args.max_file_bytes,
+                    max_units: args.max_units,
+                })
+                .await?;
+                std::fs::create_dir_all(&args.output)?;
+                write_json(&args.output.join("gym.json"), &report)?;
+                std::fs::write(
+                    args.output.join("gym.md"),
+                    errwise::gym::render_summary(&report),
+                )?;
+                print!("{}", errwise::gym::render_summary(&report));
+                println!("artifacts: {}", args.output.display());
+                Ok(EXIT_OK)
+            }
+            GymCommand::Score(args) => {
+                let cases = errwise::gym::Cases::load(args.cases.as_deref())?;
+                let value = errwise::policy::load_json_value(&args.input)?;
+                // A scored report has the policy next to the findings; a raw
+                // findings file has only the `findings` array. Looking at the
+                // first finding does not work for an empty report.
+                let is_scored = value.get("policy").and_then(|policy| policy.as_str()).is_some()
+                    && value
+                        .get("policy_version")
+                        .and_then(|version| version.as_str())
+                        .is_some();
+                let scored = if is_scored {
+                    serde_json::from_value(value).context("deserialize scored findings")?
+                } else {
+                    let input = read_input(&args.input)?;
+                    Policy::load(args.policy.as_deref())?.score(&input)
+                };
+                let report = errwise::gym::score_report(&cases, &scored);
+                std::fs::create_dir_all(&args.output)?;
+                write_json(&args.output.join("gym.json"), &report)?;
+                std::fs::write(
+                    args.output.join("gym.md"),
+                    errwise::gym::render_summary(&report),
+                )?;
+                print!("{}", errwise::gym::render_summary(&report));
                 Ok(EXIT_OK)
             }
         },

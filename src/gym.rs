@@ -1,0 +1,731 @@
+//! Errwise gym: a synthetic review target with known error-handling labels.
+//!
+//! This is deliberately a benchmark, not a lint test. The fixture files under
+//! `tests/fixtures/gym/src/` contain both seeded defects and benign error
+//! handling, and `cases.json` says which is which. The bench reproduces the
+//! only question the historical campaigns could not answer: how many findings
+//! are real, and how many real defects are missed?
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::model::ScoredReport;
+use crate::review::{
+    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer,
+    ReviewMode, ReviewOptions, Reviewer,
+};
+
+pub const DEFAULT_CASES: &str = include_str!("../tests/fixtures/gym/cases.json");
+pub const DEFAULT_POLICY: &str = include_str!("../policies/default.yaml");
+const FIXTURE_FILES: &[(&str, &str)] = &[
+    ("src/api.rs", include_str!("../tests/fixtures/gym/src/api.rs")),
+    (
+        "src/config_loader.rs",
+        include_str!("../tests/fixtures/gym/src/config_loader.rs"),
+    ),
+    (
+        "src/http_gateway.rs",
+        include_str!("../tests/fixtures/gym/src/http_gateway.rs"),
+    ),
+    (
+        "src/parse_utils.rs",
+        include_str!("../tests/fixtures/gym/src/parse_utils.rs"),
+    ),
+    ("src/store.rs", include_str!("../tests/fixtures/gym/src/store.rs")),
+    (
+        "src/worker.rs",
+        include_str!("../tests/fixtures/gym/src/worker.rs"),
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseKind {
+    Defect,
+    Benign,
+}
+
+impl CaseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Defect => "defect",
+            Self::Benign => "benign",
+        }
+    }
+}
+
+/// One known-answer case: a line range in a fixture and the truth about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Case {
+    pub id: String,
+    pub path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub kind: CaseKind,
+    #[serde(default)]
+    pub pattern_id: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cases {
+    pub version: u32,
+    #[serde(default)]
+    pub description: String,
+    pub cases: Vec<Case>,
+}
+
+impl Cases {
+    pub fn parse(text: &str) -> Result<Self> {
+        let cases: Self = serde_json::from_str(text).context("parse gym cases")?;
+        cases.validate()?;
+        Ok(cases)
+    }
+
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        match path {
+            Some(path) => Self::parse(
+                &std::fs::read_to_string(path)
+                    .with_context(|| format!("read cases {}", path.display()))?,
+            ),
+            None => Self::parse(DEFAULT_CASES),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.cases.is_empty() {
+            bail!("the gym needs at least one case");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for case in &self.cases {
+            if case.id.trim().is_empty() || !seen.insert(case.id.as_str()) {
+                bail!("duplicate or empty case id {:?}", case.id);
+            }
+            if case.line_start == 0 || case.line_end < case.line_start {
+                bail!("invalid line range in case {}", case.id);
+            }
+            if case.kind == CaseKind::Defect && case.pattern_id.is_none() {
+                bail!("defect case {} has no expected pattern_id", case.id);
+            }
+            if case.kind == CaseKind::Benign && case.pattern_id.is_some() {
+                bail!("benign case {} must not have an expected pattern_id", case.id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let defects = self
+            .cases
+            .iter()
+            .filter(|case| case.kind == CaseKind::Defect)
+            .count();
+        (defects, self.cases.len() - defects)
+    }
+}
+
+/// Write the embedded fixture tree as an initialised, committed git repo.
+///
+/// A review requires a git repo and honours `.gitignore`/tracked files, so the
+/// gym prepares its own instead of pointing at the Errwise work tree (which
+/// would review the fixture *and* the whole project).
+pub fn prepare_repo(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create gym repo {}", dir.display()))?;
+    let git = |args: &[&str]| -> Result<()> {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .with_context(|| format!("run git {args:?}"))?;
+        if !status.success() {
+            bail!("git {args:?} failed");
+        }
+        Ok(())
+    };
+    let fresh = !dir.join(".git").is_dir();
+    if fresh {
+        git(&["init", "-q"])?;
+        git(&["config", "user.email", "gym@errwise.invalid"])?;
+        git(&["config", "user.name", "Errwise Gym"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+    }
+    for (relative, text) in FIXTURE_FILES {
+        let path = dir.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, text)
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+    std::fs::write(dir.join("cases.json"), DEFAULT_CASES)?;
+    std::fs::write(dir.join("policy.yaml"), DEFAULT_POLICY)?;
+    if fresh {
+        git(&["add", "."])?;
+        git(&["commit", "-q", "-m", "gym fixture: seeded error handling"])?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FindingHit {
+    pub id: String,
+    pub pattern_id: String,
+    pub path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub priority: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hit {
+    pub case_id: String,
+    pub finding_id: String,
+    pub pattern_id: String,
+    pub priority: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseOutcome {
+    pub id: String,
+    pub kind: CaseKind,
+    pub path: String,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub detected: bool,
+    pub pattern_match: bool,
+    pub expected_pattern: Option<String>,
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GymMetrics {
+    /// Defect cases with at least one overlapping finding.
+    pub true_positive_cases: usize,
+    pub false_negative_cases: usize,
+    pub false_positive_cases: usize,
+    pub true_negative_cases: usize,
+    /// Findings that overlapped at least one case of the right kind.
+    pub valid_findings: usize,
+    /// Findings that did not overlap any case.
+    pub unscored_findings: usize,
+    /// Findings that overlapped at least one seeded defect (case-level TP).
+    pub defect_findings: usize,
+    /// Findings that overlapped at least one benign case.
+    pub benign_findings: usize,
+    pub pattern_hits: usize,
+    pub precision: f64,
+    pub recall: f64,
+    pub f1: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GymReport {
+    pub policy: String,
+    pub policy_version: String,
+    pub cases_total: usize,
+    pub defects_total: usize,
+    pub benign_total: usize,
+    pub findings_total: usize,
+    pub metrics: GymMetrics,
+    pub false_positives: Vec<CaseOutcome>,
+    pub false_negatives: Vec<CaseOutcome>,
+    pub unscored: Vec<FindingHit>,
+    pub cases: Vec<CaseOutcome>,
+}
+
+fn overlaps(path_a: &str, start_a: usize, end_a: usize, path_b: &str, start_b: usize, end_b: usize) -> bool {
+    path_a == path_b && start_a <= end_b && start_b <= end_a
+}
+
+fn ratio(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+/// Grade a scored report against the known labels.
+///
+/// Matching is interval overlap, not an exact line number: a review should get
+/// credit for a defect whose expression spans several lines, and a finding may
+/// be reported at a different line of the same expression. The patterns are
+/// scored separately, as a stricter diagnostic.
+pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
+    let mut outcomes = Vec::with_capacity(cases.cases.len());
+    let mut false_positives = Vec::new();
+    let mut false_negatives = Vec::new();
+    let mut matched_finding = vec![false; report.findings.len()];
+    let mut pattern_hits = 0;
+
+    for case in &cases.cases {
+        let hits: Vec<Hit> = report
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(index, finding)| {
+                let overlaps = overlaps(
+                    &case.path,
+                    case.line_start,
+                    case.line_end,
+                    &finding.path,
+                    finding.line_start,
+                    finding.line_end,
+                );
+                if overlaps {
+                    matched_finding[*index] = true;
+                }
+                overlaps
+            })
+            .map(|(_, finding)| Hit {
+                case_id: case.id.clone(),
+                finding_id: finding.fingerprint.clone(),
+                pattern_id: finding.pattern_id.as_str().into(),
+                priority: finding.priority.as_str().into(),
+            })
+            .collect();
+        let detected = !hits.is_empty();
+        let pattern_match = match (&case.pattern_id, case.kind) {
+            (Some(expected), CaseKind::Defect) => {
+                let matched = hits
+                    .iter()
+                    .any(|hit| hit.pattern_id == expected.as_str());
+                if matched {
+                    pattern_hits += 1;
+                }
+                matched
+            }
+            _ => false,
+        };
+        let outcome = CaseOutcome {
+            id: case.id.clone(),
+            kind: case.kind,
+            path: case.path.clone(),
+            line_start: case.line_start,
+            line_end: case.line_end,
+            detected,
+            pattern_match,
+            expected_pattern: case.pattern_id.clone(),
+            hits,
+        };
+        match case.kind {
+            CaseKind::Defect if !detected => false_negatives.push(outcome.clone()),
+            CaseKind::Benign if detected => false_positives.push(outcome.clone()),
+            _ => {}
+        }
+        outcomes.push(outcome);
+    }
+
+    let true_positive_cases = cases
+        .cases
+        .iter()
+        .zip(&outcomes)
+        .filter(|(case, outcome)| case.kind == CaseKind::Defect && outcome.detected)
+        .count();
+    let false_positive_cases = false_positives.len();
+    let false_negative_cases = false_negatives.len();
+    let true_negative_cases = outcomes
+        .iter()
+        .filter(|outcome| outcome.kind == CaseKind::Benign && !outcome.detected)
+        .count();
+    let valid_findings = matched_finding.iter().filter(|matched| **matched).count();
+    let unscored_findings = report.findings.len() - valid_findings;
+    let mut defect_findings = 0;
+    let mut benign_findings = 0;
+    for finding in &report.findings {
+        let mut hit_defect = false;
+        let mut hit_benign = false;
+        for case in &cases.cases {
+            if overlaps(
+                &case.path,
+                case.line_start,
+                case.line_end,
+                &finding.path,
+                finding.line_start,
+                finding.line_end,
+            ) {
+                match case.kind {
+                    CaseKind::Defect => hit_defect = true,
+                    CaseKind::Benign => hit_benign = true,
+                }
+            }
+        }
+        if hit_defect {
+            defect_findings += 1;
+        }
+        if hit_benign {
+            benign_findings += 1;
+        }
+    }
+    let precision = ratio(defect_findings, defect_findings + benign_findings);
+    let recall = ratio(true_positive_cases, true_positive_cases + false_negative_cases);
+    let f1 = if precision + recall == 0.0 {
+        0.0
+    } else {
+        2.0 * precision * recall / (precision + recall)
+    };
+
+    GymReport {
+        policy: report.policy.clone(),
+        policy_version: report.policy_version.clone(),
+        cases_total: cases.cases.len(),
+        defects_total: true_positive_cases + false_negative_cases,
+        benign_total: true_negative_cases + false_positive_cases,
+        findings_total: report.findings.len(),
+        metrics: GymMetrics {
+            true_positive_cases,
+            false_negative_cases,
+            false_positive_cases,
+            true_negative_cases,
+            valid_findings,
+            unscored_findings,
+            defect_findings,
+            benign_findings,
+            pattern_hits,
+            precision,
+            recall,
+            f1,
+        },
+        false_positives,
+        false_negatives,
+        unscored: report
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !matched_finding[*index])
+            .map(|(_, finding)| FindingHit {
+                id: finding.fingerprint.clone(),
+                pattern_id: finding.pattern_id.as_str().into(),
+                path: finding.path.clone(),
+                line_start: finding.line_start,
+                line_end: finding.line_end,
+                priority: finding.priority.as_str().into(),
+            })
+            .collect(),
+        cases: outcomes,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GymRunOptions {
+    pub repo_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub cases_path: Option<PathBuf>,
+    pub provider: crate::model::ProviderKind,
+    pub model: String,
+    pub temperature: Option<f64>,
+    pub provider_slug: Option<String>,
+    pub no_reasoning: bool,
+    pub max_steps: usize,
+    pub runs: usize,
+    pub max_unit_chars: usize,
+    pub max_file_bytes: usize,
+    pub max_units: usize,
+}
+
+pub async fn run(options: GymRunOptions) -> Result<GymReport> {
+    prepare_repo(&options.repo_dir)?;
+    let cases = Cases::load(options.cases_path.as_deref())?;
+    let sampling = crate::providers::SamplingOptions {
+        temperature: options.temperature,
+        provider_slug: options.provider_slug,
+        reasoning_enabled: options.no_reasoning.then_some(false),
+    };
+    let provider =
+        crate::providers::make_provider(options.provider, options.model, sampling.clone())?;
+    let review_options = ReviewOptions {
+        repo: options.repo_dir,
+        mode: ReviewMode::Repo,
+        policy_path: None,
+        output_dir: options.output_dir,
+        baseline_path: None,
+        // Review the seeded source only. The cases file is the answer key and
+        // must never be part of the review input.
+        include: vec!["src/**".into()],
+        exclude: default_excludes(),
+        max_file_bytes: options.max_file_bytes,
+        max_unit_chars: options.max_unit_chars,
+        context_lines: 30,
+        max_units: options.max_units,
+        fail_on: parse_fail_on("P0,P1")?,
+        baseline_aware: false,
+        max_repairs: 2,
+        sampling,
+        max_steps: options.max_steps,
+    };
+    let scored = if options.runs <= 1 {
+        Reviewer::new(&provider).run(&review_options).await?.report
+    } else {
+        let reviewer = MultiReviewer::new(&provider);
+        reviewer
+            .run(&MultiReviewOptions {
+                review: review_options,
+                runs: options.runs,
+                dedup: DedupOptions {
+                    mode: crate::review::DedupMode::Exact,
+                    ..DedupOptions::default()
+                },
+            })
+            .await?
+            .report
+    };
+    Ok(score_report(&cases, &scored))
+}
+
+/// Human-readable summary of one gym run.
+pub fn render_summary(report: &GymReport) -> String {
+    let metrics = &report.metrics;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Errwise gym · policy {} v{} · {} seeded defects, {} benign cases\n",
+        report.policy, report.policy_version, report.defects_total, report.benign_total
+    ));
+    out.push_str(&format!(
+        "findings: {} ({} on seeded defects, {} on benign, {} outside known cases)\n",
+        report.findings_total,
+        metrics.defect_findings,
+        metrics.benign_findings,
+        metrics.unscored_findings
+    ));
+    out.push_str(&format!(
+        "defect cases: {} found, {} missed · benign cases: {} wrongly flagged, {} clean\n",
+        metrics.true_positive_cases,
+        metrics.false_negative_cases,
+        metrics.false_positive_cases,
+        metrics.true_negative_cases
+    ));
+    out.push_str(&format!(
+        "precision {:.3} · recall {:.3} · F1 {:.3} · pattern agreement {}/{}\n",
+        metrics.precision, metrics.recall, metrics.f1, metrics.pattern_hits, report.defects_total
+    ));
+    if !report.false_positives.is_empty() {
+        out.push_str("\nFalse positives (a benign case the review flagged):\n");
+        for case in &report.false_positives {
+            out.push_str(&format!(
+                "  {} {}:{}-{} — {}\n",
+                case.id, case.path, case.line_start, case.line_end, case.expected_pattern.as_deref().unwrap_or("")
+            ));
+            for hit in &case.hits {
+                out.push_str(&format!(
+                    "    {}: {} {} at {}:{}-{}\n",
+                    hit.pattern_id, hit.priority, hit.finding_id, case.path, case.line_start, case.line_end
+                ));
+            }
+        }
+    }
+    if !report.false_negatives.is_empty() {
+        out.push_str("\nFalse negatives (a seeded defect the review missed):\n");
+        for case in &report.false_negatives {
+            out.push_str(&format!(
+                "  {} {}:{}-{}\n",
+                case.id, case.path, case.line_start, case.line_end
+            ));
+        }
+    }
+    if !report.unscored.is_empty() {
+        out.push_str("\nFindings outside known cases (not scored for or against):\n");
+        for finding in &report.unscored {
+            out.push_str(&format!(
+                "  {} {}:{}-{} {}\n",
+                finding.pattern_id, finding.path, finding.line_start, finding.line_end, finding.id
+            ));
+        }
+    }
+    out
+}
+
+/// Stable machine-readable view of the per-case verdicts.
+pub fn outcomes_by_id(report: &GymReport) -> BTreeMap<String, bool> {
+    report
+        .cases
+        .iter()
+        .map(|case| (case.id.clone(), case.detected))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Evidence, Priority, ScoredFinding, ScoredReport};
+
+    fn scored(findings: Vec<ScoredFinding>) -> ScoredReport {
+        ScoredReport {
+            policy: "error-handling".into(),
+            policy_version: "0.1.0".into(),
+            findings,
+        }
+    }
+
+    fn finding(path: &str, start: usize, end: usize, pattern: crate::PatternId) -> ScoredFinding {
+        ScoredFinding {
+            fingerprint: format!("{path}:{pattern}:{start}-{end}"),
+            pattern_id: pattern,
+            path: path.into(),
+            line_start: start,
+            line_end: end,
+            priority: Priority::P2,
+            baseline_status: crate::model::BaselineStatus::New,
+            matched_rule: Some("eh-r99".into()),
+            reason: "test".into(),
+            unverified: false,
+            facts: serde_json::from_value(serde_json::json!({
+                "failure_point": "unknown",
+                "failure_effect": "unknown",
+                "data_class": "unknown",
+                "blast_radius": "unknown",
+                "exposure": "unknown",
+                "test_covers_path": "unknown",
+                "observability": "unknown",
+                "recoverability": "unknown"
+            }))
+            .unwrap(),
+            facts_used: Vec::new(),
+            message: "test".into(),
+            suggestion: None,
+            evidence: Vec::<Evidence>::new(),
+            confidence: 0.5,
+        }
+    }
+
+    #[test]
+    fn bundled_cases_are_valid_and_balanced() {
+        let cases = Cases::parse(DEFAULT_CASES).unwrap();
+        let (defects, benign) = cases.counts();
+        assert_eq!(defects, 46);
+        assert_eq!(benign, 19);
+        assert_eq!(defects + benign, 65);
+    }
+
+    #[test]
+    fn every_case_points_at_its_fixture_and_matches_kind() {
+        let cases = Cases::parse(DEFAULT_CASES).unwrap();
+        for case in &cases.cases {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/gym")
+                .join(&case.path);
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(
+                case.line_end <= lines.len(),
+                "{}: {}-{} outside {} lines",
+                case.id,
+                case.line_start,
+                case.line_end,
+                lines.len()
+            );
+            let selected = lines[case.line_start - 1..case.line_end].join("\n");
+            let suspicious = [
+                "unwrap",
+                "unwrap_or",
+                "let _",
+                ".send(",
+                "?",
+                ".ok()",
+                "Err(_)",
+                "filter_map(Result::ok)",
+                "if let Err",
+                "is_ok()",
+                "from_utf8_lossy",
+                "saturating_add",
+                "log::",
+                "Err(error)",
+                "Err(_) =>",
+            ]
+            .iter()
+            .any(|needle| selected.contains(needle));
+            assert!(suspicious, "{} has no error-handling shape", case.id);
+            if let Some(expected) = &case.pattern_id {
+                assert!(expected.starts_with("EH"), "{}: {expected}", case.id);
+            }
+        }
+    }
+
+    #[test]
+    fn scoring_counts_seeded_hits_benign_hits_and_misses() {
+        let cases = Cases::parse(
+            r#"{
+              "version": 1,
+              "cases": [
+                {"id":"d1","path":"src/a.rs","line_start":2,"line_end":2,"kind":"defect","pattern_id":"EH02"},
+                {"id":"d2","path":"src/a.rs","line_start":4,"line_end":5,"kind":"defect","pattern_id":"EH03"},
+                {"id":"b1","path":"src/a.rs","line_start":7,"line_end":7,"kind":"benign"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let report = scored(vec![
+            finding("src/a.rs", 2, 2, crate::PatternId::EH02),
+            // Falls on the seeded defect but classifies it differently.
+            finding("src/a.rs", 5, 5, crate::PatternId::EH07),
+            // A false positive on a deliberately benign construct.
+            finding("src/a.rs", 7, 7, crate::PatternId::EH01),
+            // Outside the known cases: reported, not scored.
+            finding("src/other.rs", 1, 1, crate::PatternId::EH12),
+        ]);
+        let scored = score_report(&cases, &report);
+        assert_eq!(scored.metrics.true_positive_cases, 2);
+        assert_eq!(scored.metrics.false_negative_cases, 0);
+        assert_eq!(scored.metrics.false_positive_cases, 1);
+        assert_eq!(scored.metrics.true_negative_cases, 0);
+        assert_eq!(scored.metrics.defect_findings, 2);
+        assert_eq!(scored.metrics.benign_findings, 1);
+        assert_eq!(scored.metrics.unscored_findings, 1);
+        assert_eq!(scored.metrics.pattern_hits, 1);
+        assert!((scored.metrics.precision - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(scored.metrics.recall, 1.0);
+        assert_eq!(scored.false_positives[0].id, "b1");
+    }
+
+    #[test]
+    fn preparing_the_repo_writes_a_clean_git_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_repo(dir.path()).unwrap();
+        assert!(dir.path().join(".git").is_dir());
+        assert!(dir.path().join("src/api.rs").is_file());
+        assert!(dir.path().join("cases.json").is_file());
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+        // Re-running is idempotent: it refreshes files without a new commit.
+        let head = |path: &Path| {
+            String::from_utf8(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(path)
+                    .args(["rev-parse", "HEAD"])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+        };
+        let first = head(dir.path());
+        prepare_repo(dir.path()).unwrap();
+        assert_eq!(head(dir.path()), first);
+    }
+
+    #[test]
+    fn scoring_with_no_findings_is_all_misses() {
+        let cases = Cases::parse(DEFAULT_CASES).unwrap();
+        let report = score_report(&cases, &scored(Vec::new()));
+        let (defects, benign) = cases.counts();
+        assert_eq!(report.metrics.true_positive_cases, 0);
+        assert_eq!(report.metrics.false_negative_cases, defects);
+        assert_eq!(report.metrics.false_positive_cases, 0);
+        assert_eq!(report.metrics.true_negative_cases, benign);
+        assert_eq!(report.metrics.precision, 0.0);
+        assert_eq!(report.metrics.recall, 0.0);
+        assert!(report.unscored.is_empty());
+    }
+}

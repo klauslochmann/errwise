@@ -142,6 +142,24 @@ Artifacts are written to `.errwise/` by default:
 - `units/unit-NNN/rounds.jsonl`: one JSON object per round, appended live while
   the unit runs.
 
+## Errwise gym
+
+`errwise gym` is a synthetic benchmark with a known answer key: 46 seeded
+error-handling defects and 19 deliberate benign twins. It measures what the
+model campaigns could not — whether findings are real (precision) and whether
+real defects are missed (recall) — without touching the reviewed project or
+exposing the answer key to the reviewer.
+
+```sh
+errwise gym prepare --repo-dir .errwise-gym/repo
+errwise gym run --repo-dir .errwise-gym/repo --output .errwise-gym/review \
+  --provider openrouter --model deepseek/deepseek-v4.1-flash --runs 1
+errwise gym score --input .errwise-gym/review/findings.scored.json
+```
+
+Scoring is offline and deterministic. See [docs/gym.md](docs/gym.md) for the
+corpus, matching rules and how to read the result.
+
 ## What Errwise detects
 
 The model must classify each observation as one of twelve error-handling

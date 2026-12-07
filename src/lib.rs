@@ -19,3 +19,5 @@ pub use review::{
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BLOCKED: i32 = 1;
 pub const EXIT_ERROR: i32 = 2;
+
+pub mod gym;
