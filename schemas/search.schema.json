@@ -3,20 +3,20 @@
   "title": "Errwise search call",
   "type": "object",
   "additionalProperties": false,
-  "required": ["pattern"],
+  "required": ["pattern", "path_glob", "limit"],
   "properties": {
     "pattern": {
       "type": "string",
       "description": "Plain substring to look for, matched literally against every line of the files that belong to the current review unit. Not a regular expression."
     },
     "path_glob": {
-      "type": "string",
-      "description": "Optional glob that restricts the search to the unit files whose path matches it, for example **/*.rs. Omit to search every file of the unit."
+      "type": ["string", "null"],
+      "description": "Glob that restricts the search to the unit files whose path matches it, for example **/*.rs. Use null to search every file of the unit; that is the same as omitting it."
     },
     "limit": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "minimum": 1,
-      "description": "Maximum number of matching lines to return."
+      "description": "Maximum number of matching lines to return. Use null for the default cap; that is the same as omitting it."
     }
   }
 }

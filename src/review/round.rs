@@ -1307,6 +1307,10 @@ fn search(
     if pattern.trim().is_empty() {
         return Err("search requires a non-empty pattern".to_string());
     }
+    // `limit` and `path_glob` are required *keys* under a strict tool schema,
+    // and an optional argument is spelled as an explicit null there. Both null
+    // and an absent key mean "use the default", so a model that omits one out
+    // of habit is served the same answer.
     let limit = arguments
         .get("limit")
         .and_then(Value::as_u64)
@@ -1597,6 +1601,29 @@ mod tests {
         // helper is still exported.
         let line = crate::review::source_line(&source(), "payment.py", 19).unwrap();
         assert_eq!(line, "        pass");
+    }
+
+    /// A strict schema spells an optional argument as an explicit `null`, so the
+    /// loop has to read that the same way it reads an absent key: as "default".
+    #[test]
+    fn search_treats_an_explicit_null_as_the_default() {
+        let mut omitted = 0;
+        let mut nulled = 0;
+        let with_null = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "db.commit", "path_glob": null, "limit": null}),
+            &mut nulled,
+        )
+        .unwrap();
+        let without = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "db.commit"}),
+            &mut omitted,
+        )
+        .unwrap();
+        assert_eq!(with_null, without, "null must mean the same as omitted");
     }
 
     #[test]
