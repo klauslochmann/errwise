@@ -598,9 +598,9 @@ mod tests {
     fn bundled_cases_are_valid_and_balanced() {
         let cases = Cases::parse(DEFAULT_CASES).unwrap();
         let (defects, benign) = cases.counts();
-        assert_eq!(defects, 46);
+        assert_eq!(defects, 47);
         assert_eq!(benign, 19);
-        assert_eq!(defects + benign, 65);
+        assert_eq!(defects + benign, 66);
     }
 
     #[test]

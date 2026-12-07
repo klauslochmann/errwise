@@ -144,7 +144,7 @@ Artifacts are written to `.errwise/` by default:
 
 ## Errwise gym
 
-`errwise gym` is a synthetic benchmark with a known answer key: 46 seeded
+`errwise gym` is a synthetic benchmark with a known answer key: 47 seeded
 error-handling defects and 19 deliberate benign twins. It measures what the
 model campaigns could not — whether findings are real (precision) and whether
 real defects are missed (recall) — without touching the reviewed project or

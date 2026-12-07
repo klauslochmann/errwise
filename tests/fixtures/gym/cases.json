@@ -246,6 +246,15 @@
       "note": "A database failure is indistinguishable from a missing user."
     },
     {
+      "id": "db-optional-erases",
+      "path": "src/store.rs",
+      "line_start": 97,
+      "line_end": 98,
+      "kind": "defect",
+      "pattern_id": "EH12",
+      "note": "The OptionalRow helper erases any database error by turning Err into Ok(None)."
+    },
+    {
       "id": "db-commit-ignored",
       "path": "src/store.rs",
       "line_start": 103,
