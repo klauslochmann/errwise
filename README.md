@@ -587,6 +587,29 @@ materially more, and it is not less repeatable — but it inherits a one-level
 severity bias and occasional empty runs. See
 [`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
 
+Is any of this reproducible on a corpus that is not this repository? A campaign
+over 184 JavaScript files from 41 small services follows the runbook end to end:
+five runs, 38 units each, nothing skipped. The gate fired in 5 of 5 runs and
+10 of 10 three-run permutations, and the blocking decision never flipped on an
+anchor two runs shared — while the reported *set* varied by roughly a quarter,
+with 14 of 42 anchors in all five runs and 6 in only one.
+
+Running a second model, `gpt-6-luna`, over the same frozen revision is where the
+numbers stop speaking for themselves. Its anchor union shares 13% with the first
+model's, 18% of the blocking ones, while the file-level overlap is 0.95: the two
+look at the same files and disagree about the lines. Its blocking set is 10
+singletons out of 11 anchors, none of them in three runs, so one of its five runs
+found nothing blocking at all and exited 0.
+
+That does not say which model is better. `gpt-6-sol` reports more, reproducibly,
+but 145 of its 147 blocking observations are one pattern, so much of the lead is
+one detector firing often; `gpt-6-luna`'s smaller set is spread over four.
+Turning either into quality needs a human label or a seeded defect, which the
+report names as the next step rather than doing. What the artifacts support is
+narrower: `gpt-6-sol`'s blocking set is usable as a gate at one run,
+`gpt-6-luna`'s is not. See
+[`docs/campaign-javascript-service-corpus.md`](docs/campaign-javascript-service-corpus.md).
+
 ## How the review works
 
 Each review unit is a short conversation, not a single prompt. The model starts
