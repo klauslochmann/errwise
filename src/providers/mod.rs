@@ -163,6 +163,11 @@ pub struct ProviderError {
     pub usage: Option<Box<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Box<ResponseMetadata>>,
+    /// The request body that produced this error, present only when
+    /// `ERRWISE_DEBUG_DIR` asked for a dump. Never sent to a provider, and
+    /// never written to `run.json` (the dump on disk already has it).
+    #[serde(skip)]
+    pub request_body: Option<Box<Value>>,
 }
 
 impl ProviderError {
@@ -175,6 +180,7 @@ impl ProviderError {
             response_text: None,
             usage: None,
             metadata: None,
+            request_body: None,
         }
     }
 
@@ -187,6 +193,7 @@ impl ProviderError {
             response_text: None,
             usage: None,
             metadata: None,
+            request_body: None,
         }
     }
 
@@ -199,6 +206,7 @@ impl ProviderError {
             response_text: None,
             usage: None,
             metadata: None,
+            request_body: None,
         }
     }
 
@@ -211,6 +219,7 @@ impl ProviderError {
             response_text: Some(cap_text(body)),
             usage: None,
             metadata: None,
+            request_body: None,
         }
     }
 
@@ -223,7 +232,19 @@ impl ProviderError {
             response_text: Some(cap_text(body)),
             usage: None,
             metadata: None,
+            request_body: None,
         }
+    }
+
+    /// The same error with the request that caused it attached.
+    ///
+    /// Only the debug dump fills this in, so a run that does not ask for one
+    /// records exactly what it recorded before. A provider rejection (HTTP 400
+    /// on a malformed schema, for instance) is only actionable next to the
+    /// request that was sent.
+    pub fn with_body(mut self, body: &Value) -> Self {
+        self.request_body = Some(Box::new(body.clone()));
+        self
     }
 
     pub fn invalid_response(response: &Value, message: impl Into<String>) -> Self {
@@ -235,6 +256,7 @@ impl ProviderError {
             response_text: None,
             usage: response.get("usage").cloned().map(Box::new),
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+            request_body: None,
         }
     }
 
@@ -253,6 +275,7 @@ impl ProviderError {
             response_text: None,
             usage: response.get("usage").cloned().map(Box::new),
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+            request_body: None,
         }
     }
 
@@ -265,6 +288,7 @@ impl ProviderError {
             response_text: None,
             usage: response.get("usage").cloned().map(Box::new),
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+            request_body: None,
         }
     }
 
@@ -279,6 +303,7 @@ impl ProviderError {
             response_text: None,
             usage: response.get("usage").cloned().map(Box::new),
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+            request_body: None,
         }
     }
 }
@@ -777,6 +802,34 @@ fn env_value(name: &str) -> Result<Option<String>> {
             bail!("{name} is set but is not valid UTF-8")
         }
     }
+}
+
+/// Directory every request and its response are dumped into.
+///
+/// A provider that rejects a request says why in the response body — a strict
+/// schema rejection names the offending keyword — and that body only helps if
+/// it is on disk. The variable is unset by default, and unset means nothing is
+/// written.
+pub const DEBUG_DIR_ENV: &str = "ERRWISE_DEBUG_DIR";
+
+/// Where to dump requests and responses, or `None` when the variable is unset.
+/// An empty value counts as unset.
+///
+/// Nothing is validated here: any path is accepted, and a path that cannot be
+/// created is reported as a warning by the client rather than failing the run.
+/// A debugging aid that aborts a review is worse than no debugging aid.
+pub fn debug_dir() -> Result<Option<std::path::PathBuf>> {
+    Ok(parse_debug_dir(env_value(DEBUG_DIR_ENV)?.as_deref()))
+}
+
+/// The parsing half of [`debug_dir`]: no environment, so "unset", "empty" and a
+/// real path are pinned by a unit test.
+fn parse_debug_dir(value: Option<&str>) -> Option<std::path::PathBuf> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(value))
 }
 
 /// The endpoint a run actually talks to, plus the *names* of the extra headers
@@ -1449,6 +1502,7 @@ mod reliability_schema_tests {
         // deliberate change, not an accident.
         assert_eq!(ENDPOINT_ENV, "ERRWISE_ENDPOINT");
         assert_eq!(HEADERS_ENV, "ERRWISE_HEADERS");
+        assert_eq!(DEBUG_DIR_ENV, "ERRWISE_DEBUG_DIR");
         assert_eq!(
             ProviderKind::Openai.endpoint_env(),
             "ERRWISE_ENDPOINT_OPENAI"
@@ -1461,6 +1515,42 @@ mod reliability_schema_tests {
         assert_eq!(
             ProviderKind::Openrouter.headers_env(),
             "ERRWISE_HEADERS_OPENROUTER"
+        );
+    }
+
+    #[test]
+    fn an_error_can_carry_the_request_without_recording_it() {
+        // The debug dump attaches the request to the error so both are on disk
+        // together. A run artifact must not grow by a whole payload because of
+        // it: the field is skipped when the error is serialized, and a normal
+        // run never fills it in at all.
+        let body = json!({"model": "gpt-test", "tools": [{"function": {"strict": true}}]});
+        let error = ProviderError::http(400, "{\"error\": {}}".to_string());
+        assert!(error.request_body.is_none());
+        let error = error.with_body(&body);
+        assert!(error.request_body.is_some());
+        let json = serde_json::to_string(&error).unwrap();
+        assert!(!json.contains("tool"), "{json}");
+        assert!(json.contains("response_text"), "{json}");
+    }
+
+    #[test]
+    fn the_debug_dump_is_off_unless_a_path_is_given() {
+        // Unset and empty both mean "write nothing". An empty value is what a
+        // shell leaves behind for `VAR=` in a script, and it must not be read
+        // as "dump into the current directory".
+        assert_eq!(parse_debug_dir(None), None);
+        assert_eq!(parse_debug_dir(Some("")), None);
+        assert_eq!(parse_debug_dir(Some("   ")), None);
+        assert_eq!(
+            parse_debug_dir(Some("/tmp/errwise-dump")),
+            Some(std::path::PathBuf::from("/tmp/errwise-dump"))
+        );
+        // Surrounding whitespace is trimmed, but the path is otherwise taken
+        // as given: no validation, no defaulting to a directory of our choice.
+        assert_eq!(
+            parse_debug_dir(Some(" /tmp/dump ")),
+            Some(std::path::PathBuf::from("/tmp/dump"))
         );
     }
 }

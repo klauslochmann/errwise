@@ -607,3 +607,202 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
         "run.json carries a header value:\n{text}"
     );
 }
+
+/// The debug dump exists so a rejected request can be read afterwards. It must
+/// hold the full body and it must never hold the key.
+#[test]
+fn the_debug_dump_records_the_request_and_never_the_key() {
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dump_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--runs",
+            "1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_DEBUG_DIR", dump_dir.path())
+        .env("ERRWISE_HEADERS_OPENAI", "X-Trace-Id: local-test")
+        .env("OPENAI_API_KEY", "sk-secret-key-must-not-be-dumped")
+        .output()
+        .unwrap();
+    // Exit code 1 is "blocked", which is what a submitted P1 finding produces:
+    // the review itself succeeded.
+    assert!(
+        matches!(output.status.code(), Some(0) | Some(1)),
+        "review failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Two rounds: the model read, then it submitted.
+    let _ = requests.recv_timeout(std::time::Duration::from_secs(10));
+
+    let request = std::fs::read_to_string(dump_dir.path().join("0001-request.json")).unwrap();
+    let response = std::fs::read_to_string(dump_dir.path().join("0001-response.json")).unwrap();
+    assert!(
+        dump_dir.path().join("0002-request.json").is_file(),
+        "the second round was not dumped"
+    );
+    // The whole payload: model, the tool definitions the provider rejects and
+    // the messages the loop built.
+    assert!(request.contains("\"model\": \"gpt-5.1\""), "{request}");
+    assert!(request.contains("submit_findings"), "{request}");
+    assert!(request.contains("\"strict\": true"), "{request}");
+    // The tool schema itself, which is what a strict provider rejects.
+    assert!(request.contains("\"parameters\""), "{request}");
+    assert!(request.contains("\"required\""), "{request}");
+    // The key itself never appears: only the header names and a note.
+    assert!(
+        !request.contains("sk-secret-key-must-not-be-dumped"),
+        "the dump leaked the API key:\n{request}"
+    );
+    assert!(request.contains("<redacted: bearer token>"), "{request}");
+    assert!(request.contains("x-trace-id"), "{request}");
+    // The answer is readable too, so a rejection can be quoted.
+    assert!(response.contains("\"status\": 200"), "{response}");
+    assert!(response.contains("tool_calls"), "{response}");
+}
+
+/// Without the variable nothing is written anywhere: the normal run is
+/// unchanged, including its stderr.
+#[test]
+fn the_debug_dump_is_silent_when_the_variable_is_unset() {
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dump_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--runs",
+            "1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env_remove("ERRWISE_DEBUG_DIR")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert!(matches!(output.status.code(), Some(0) | Some(1)));
+    assert_eq!(
+        std::fs::read_dir(dump_dir.path()).unwrap().count(),
+        0,
+        "nothing may be dumped without the variable"
+    );
+}
+
+/// A rejection is where the dump earns its place: an HTTP 400 body names the
+/// offending schema keyword, and the request that caused it has to be next to
+/// it.
+#[test]
+fn a_rejected_request_is_dumped_with_its_error_body() {
+    let (url, _handle) = rejecting_server(
+        "400 Bad Request",
+        r#"{"error":{"message":"Invalid schema for function 'search': 'path_glob' is not in 'required'.","type":"invalid_request_error","code":"invalid_json_schema"}}"#,
+    );
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let dump_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--runs",
+            "1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_DEBUG_DIR", dump_dir.path())
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let response = std::fs::read_to_string(dump_dir.path().join("0001-response.json")).unwrap();
+    assert!(response.contains("\"status\": 400"), "{response}");
+    assert!(response.contains("invalid_json_schema"), "{response}");
+    assert!(
+        response.contains("'path_glob' is not in 'required'"),
+        "{response}"
+    );
+    let request = std::fs::read_to_string(dump_dir.path().join("0001-request.json")).unwrap();
+    // The error record keeps the provider's answer but not the request: a run
+    // artifact must not grow by a whole payload just because a dump was asked
+    // for.
+    // The dump of the *request* is what makes the error actionable: the tool
+    // definition it names is right there.
+    assert!(request.contains("\"required\": ["), "{request}");
+}
+
+/// A local server that answers every request with one error status. The shared
+/// `mock_server` always answers 200; a rejection is what the debug dump is for.
+fn rejecting_server(
+    status: &'static str,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer);
+                    request.extend_from_slice(&buffer);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    let _ = request;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > std::time::Duration::from_secs(30) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{address}/v1/chat/completions"), handle)
+}
