@@ -1,21 +1,24 @@
-# Errwise reliability campaign: JavaScript service corpus
+# Errwise reliability campaigns: two models on one JavaScript corpus
 
-Five independent reviews of one frozen revision, following the reliability runbook.
-All names (repositories, files, companies, hosts) are removed from this report.
+Two campaigns of five independent reviews each, on one frozen revision, following the
+reliability runbook. Model A and Model B are the only difference. All repository, file,
+company and host names are removed.
 
 ## 1. Summary
 
-| Question | Answer |
-|---|---|
-| Did all five runs complete? | Yes: 5/5 `status=ok`, 38/38 units each, 0 skipped files |
-| Does the merge gate fire reliably? | Yes: it blocked in 5/5 runs and in 10/10 three-run permutations |
-| Do two runs report the same blocking list? | Largely, but not exactly: 14 of 42 blocking anchors appear in all five runs, 6 in only one |
-| Is the blocking *decision* stable once an anchor is found? | Yes: 0 of 36 shared anchors changed blocking status, 1 of 36 changed priority |
-| Does a stable list mean the defects are real? | No. This report measures reproducibility, not correctness |
+| Question | Model A | Model B |
+|---|---|---|
+| Did all five runs complete? | 5/5 ok, 38/38 units | 5/5 ok, 38/38 units |
+| Does the gate fire? | 5/5 runs, 10/10 three-run permutations | 4/5 runs, 10/10 permutations (one run exited 0) |
+| Blocking findings per run | 26 to 34 | 0 to 5 |
+| Distinct blocking anchors | 42 | 11 |
+| Blocking anchors in 3+ of 5 runs | 31 (74%) | 0 |
+| Within-model run-to-run Jaccard (blocking) | 0.63 | 0.01 |
 
-**Bottom line:** the gate is dependable (it always fires and decisions on shared anchors
-are deterministic), but the *set* of reported anchors varies by roughly a quarter from
-run to run. A three-run union sees 37 to 41 anchors, and the full five-run union is 42.
+**Between the models:** Jaccard of the anchor unions is 0.13 (all) and 0.18 (blocking).
+The models differ a lot. Model A reports far more and its list is mostly reproducible;
+Model B reports little and its list is mostly one-run noise. Reproducibility is not
+correctness: no finding was validated by a human.
 
 ## 2. Corpus
 
@@ -23,175 +26,173 @@ run to run. A three-run union sees 37 to 41 anchors, and the full five-run union
 |---|---|
 | Source repositories | 41 |
 | JavaScript files (tracked, no `node_modules`) | 184 |
-| Total lines | 35,466 |
-| Total size | about 1.76 MB |
-| Median file length | 146 lines (maximum 1,597) |
-| Application files | 93 files, 23,363 lines, 1.25 MB |
-| Test files | 91 files, 12,103 lines, 0.50 MB |
-| Files with identical content to another file | 21 (163 distinct contents) |
+| Total lines / size | 35,466 / about 1.76 MB |
+| Median file length | 146 lines (max 1,597) |
+| Application files | 93 files, 23,363 lines |
+| Test files | 91 files, 12,103 lines |
+| Files byte-identical to another file | 21 (163 distinct contents) |
 
-Error-handling constructs in the corpus (regex count, indicative only):
+Error-handling constructs (regex count, indicative): `try {` 268, `catch` 319, `finally` 60,
+`throw` 310, `.catch(` 38, `async` 665, `await` 884.
 
-| Construct | Count | Construct | Count |
-|---|---|---|---|
-| `try {` | 268 | `throw` | 310 |
-| `catch` | 319 | `async` | 665 |
-| `finally` | 60 | `await` | 884 |
-| `.catch(` | 38 | | |
+The corpus is one frozen git commit; both campaigns used the same commit.
 
-The corpus is a frozen git commit built from the tracked `*.js` files of the 41
-repositories. Per-repository source commits are recorded in `source-repos.tsv` in the
-campaign directory.
+## 3. Configuration (identical except the model)
 
-## 3. Configuration (identical in all five runs)
-
-| Setting | Value |
-|---|---|
-| Scope | `error-handling` |
-| Include | `**/*.js` |
-| Runs per invocation | 1 (five separate invocations) |
-| Max steps per unit | 50 |
-| Fail-on | `P0,P1` |
-| Temperature, baseline | not set |
-| Reasoning effort | `high`, sent as `reasoning_effort` (`ERRWISE_REASONING_EFFORT`) |
-| Review units | 38 per run |
-
-The review prompt, schema and policy SHA-256 values are in `provenance.json` and match
-the values inside each `run.json`.
+Scope `error-handling`, include `**/*.js`, 5 separate invocations with `--runs 1`,
+`--max-steps 50`, `--fail-on P0,P1`, no temperature, no baseline, reasoning effort `high`
+requested as `reasoning_effort` (`ERRWISE_REASONING_EFFORT`). 38 review units per run.
+Prompt, schema and policy hashes are in each campaign's `provenance.json`.
 
 ## 4. Completeness
 
-| Run | Status | Units ok | Files reviewed | Duration |
-|---|---|---|---|---|
-| 1 | ok | 38/38 | 184 | 604 s |
-| 2 | ok | 38/38 | 184 | 628 s |
-| 3 | ok | 38/38 | 184 | 647 s |
-| 4 | ok | 38/38 | 184 | 610 s |
-| 5 | ok | 38/38 | 184 | 643 s |
+Both campaigns: 5/5 `status=ok`, 38/38 units ok, 184 files reviewed, 0 skipped.
 
-Notes on the campaign history:
-
-- Run 1 came from the first attempt. Runs 2 to 5 of that attempt failed in unit 4 with an
-  authentication error (access token expired mid-campaign). They are kept as
-  `failed-token-expired-run-N` and are not used.
-- Runs 2 to 5 were then repeated with a refreshed token. The token differed from run 1;
-  model, endpoint, corpus and configuration were the same.
-- **The `input_fingerprint` differs in all five `run.json` files, and that is expected.**
-  It hashes the reported findings together with the policy and the schema, so a campaign
-  measuring how the reported set varies will always see five different values — the
-  difference is the measurement, not a configuration mistake. The check that belongs here
-  is `repo_tree`, a SHA-256 over exactly the reviewed bytes in review order: it is
-  identical in all five runs, so the five runs did review the same content. The corpus
-  commit, file count (184) and unit count (38) agree. The runbook prescribed
+- `input_fingerprint` differs between all runs in both campaigns, and that is expected: it
+  hashes the reported findings together with the policy and the schema, so two campaigns
+  measuring how the reported set varies will always see different values. The check that
+  belongs here is `repo_tree`, a SHA-256 over exactly the reviewed bytes in review order:
+  identical in all five runs of each campaign, so both campaigns reviewed the same content.
+  Corpus commit, file count (184) and unit count (38) agree. The runbook prescribed
   `input_fingerprint` for this check and has been corrected.
-- `reasoning_tokens` is 0 in every run because the production endpoint does not report
-  reasoning tokens. Whether the model reasoned cannot be shown from these artifacts.
+- Reasoning tokens are 0 for both models. The production endpoint does not report them,
+  so whether either model reasoned cannot be shown from the artifacts.
+- Model A: run 1 came from a first attempt; runs 2-5 of that attempt failed on an expired
+  access token and are kept aside, unused. Runs 2-5 were repeated with a new token. Model B:
+  all five runs in parallel with one token.
 
-## 5. Cost and time
+## 5. Model A results
 
-| Metric | Per run | Five runs |
+| Run | Total | P0 | P1 | P2 | Blocking | Duration |
+|---|---|---|---|---|---|---|
+| 1 | 142 | 1 | 28 | 113 | 29 | 604 s |
+| 2 | 136 | 1 | 29 | 106 | 30 | 628 s |
+| 3 | 134 | 0 | 28 | 106 | 28 | 647 s |
+| 4 | 135 | 1 | 33 | 101 | 34 | 610 s |
+| 5 | 133 | 0 | 26 | 107 | 26 | 643 s |
+
+Cost per run: 2.00 to 2.30 M prompt tokens, 61 to 64 k completion tokens.
+
+Blocking stability: 42 distinct anchors; seen in 1/2/3/4/5 runs: 6/5/7/10/14; 31 anchors
+(74%) in 3 or more runs. A three-run gate sees 37 to 41 anchors (median 39.5) and blocks in
+10/10 permutations. On the 36 anchors seen by two or more runs, priority differed once and
+blocking status never.
+
+Pattern mix (avg per run): swallowed error 37.0, silent wrong default 27.4, error erasure
+22.8, missing handler 12.2, overbroad catch 11.0, log-and-continue 9.2, others 16.4. Of 147
+blocking observations, 145 are swallowed-error. In application code there were 622
+findings over five runs and in test code 58; 34 of 147 blocking observations (23%) are in
+tests.
+
+## 6. Model B results
+
+| Run | Total | P0 | P1 | P2 | Blocking | Exit | Duration |
+|---|---|---|---|---|---|---|---|
+| 1 | 23 | 1 | 0 | 22 | 1 | 1 | 406 s |
+| 2 | 15 | 0 | 0 | 15 | 0 | **0** | 356 s |
+| 3 | 24 | 3 | 2 | 19 | 5 | 1 | 403 s |
+| 4 | 28 | 1 | 4 | 23 | 5 | 1 | 386 s |
+| 5 | 18 | 0 | 1 | 17 | 1 | 1 | 347 s |
+
+Cost per run: 1.70 to 2.03 M prompt tokens, 21 to 27 k completion tokens.
+
+Blocking stability: 11 distinct anchors; seen in 1/2/3/4/5 runs: 10/1/0/0/0; none in 3 or
+more runs. A three-run gate sees 2 to 10 anchors (median 6.5) and still blocks in 10/10
+permutations, but one single run found nothing blocking.
+
+Pattern mix (avg per run): panic on recoverable path 6.0, swallowed error 4.2, silent wrong
+default 4.0, error erasure 3.2, others 4.2. The 12 blocking observations are spread over
+four patterns (8 swallowed error, 2 partial write, 1 log-and-continue, 1 error erasure).
+
+## 7. Comparison
+
+### 7.1 Overlap of anchor unions (Jaccard)
+
+Anchors come from `analyze_stability.py::anchors()` (same file, overlapping line ranges),
+unioned over the five runs of each model. Across models, anchors are matched with that
+script's `union_keys()` (same file, start line within 5). Exact-line matching is shown for
+reference.
+
+| Anchor union | A | B | Shared | Union | Jaccard (tolerance) | Jaccard (exact lines) |
+|---|---|---|---|---|---|---|
+| All priorities | 233 | 63 | 34 | 262 | **0.130** | 0.061 |
+| Blocking (P0/P1) | 42 | 11 | 8 | 45 | **0.178** | 0.074 |
+
+Within one model, mean pairwise Jaccard between its five runs: A 0.55 (all) / 0.63
+(blocking); B 0.20 / 0.01.
+
+### 7.2 Complementary measures
+
+Jaccard punishes a size difference: 63 against 233 anchors cannot exceed 0.27. These
+measures separate "different findings" from "fewer findings".
+
+| Measure | All anchors | Blocking anchors |
 |---|---|---|
-| Prompt tokens | 2.00 to 2.30 million | 10.87 million |
-| Completion tokens | 60.8k to 64.0k | 314k |
-| Wall time | 10 to 11 minutes | about 11 minutes in parallel (4 runs) plus 10 minutes (run 1) |
+| Overlap coefficient (shared / smaller union) | 0.54 | 0.73 |
+| File-level Jaccard (files with at least one anchor) | 0.45 (35 shared of 76 and 37) | 0.23 (9 shared of 37 and 11) |
+| File-level overlap coefficient | 0.95 | 0.82 |
+| B's union covers A's stable core (anchors in 3+ runs) | 0.20 (of 112) | 0.19 (of 31) |
+| Mean Jaccard of one A run vs one B run | 0.07 | 0.04 |
 
-No provider-reported cost was available.
+Chao1 estimate of how many anchors each model could produce in total (unseen anchors
+inferred from the number seen once or twice):
 
-## 6. Findings per run
+| Model | All: observed / estimated | Blocking: observed / estimated | One run reveals (blocking) |
+|---|---|---|---|
+| A | 233 / about 307 | 42 / about 46 | about 65% |
+| B | 63 / about 177 | 11 / about 61 | about 4% |
 
-| Run | Total | P0 | P1 | P2 | Blocking (P0+P1) |
-|---|---|---|---|---|---|
-| 1 | 142 | 1 | 28 | 113 | 29 |
-| 2 | 136 | 1 | 29 | 106 | 30 |
-| 3 | 134 | 0 | 28 | 106 | 28 |
-| 4 | 135 | 1 | 33 | 101 | 34 |
-| 5 | 133 | 0 | 26 | 107 | 26 |
+Reading:
 
-Blocking count ranges from 26 to 34 (mean 29.4). Totals range from 133 to 142.
+- Almost all of B's files are also flagged by A at file level (overlap 0.95 for all
+  anchors), but B's anchors land on different lines or ranges, so the anchor Jaccard is low.
+  The models mostly look in the same places.
+- Of B's blocking anchors, 73% are also found by A, but B finds only about a fifth of A's
+  stable core. B is a sparse sample of what A reports.
+- Model A has nearly exhausted its blocking anchors in five runs (42 of about 46). Model B
+  has not: many more blocking anchors are probably still unseen, so five runs understate
+  its true variety and a single run is unreliable.
 
-### Where findings occur
+### 7.3 Further ideas, not yet done
 
-Across the five runs (average per run):
-
-| Pattern | Meaning | Avg findings per run |
-|---|---|---|
-| EH02 | swallowed error | 37.0 |
-| EH03 | silent wrong default | 27.4 |
-| EH12 | error erasure or lost context | 22.8 |
-| EH06 | missing expected handler | 12.2 |
-| EH05 | overbroad catch | 11.0 |
-| EH10 | log and continue | 9.2 |
-| EH07 | panic on recoverable path | 4.6 |
-| EH08 | partial write | 3.8 |
-| EH04 | destructive wrapping | 3.2 |
-| EH11 | missing cleanup | 2.6 |
-| EH09 | retry misuse | 2.2 |
-
-Of the 147 blocking observations over five runs, 145 are EH02 (swallowed error), one is
-EH03 and one is EH08. Blocking findings are essentially one pattern.
-
-By location (all findings, five runs combined): 622 in application code (3 P0, 110 P1,
-509 P2) and 58 in test code (34 P1, 24 P2). About 23% of blocking observations (34 of
-147) are in test files, which a team may or may not want to gate on.
-
-## 7. Blocking stability
-
-Measured with the repository's stability analysis script (`--all-files`).
-
-| Measure | Value |
-|---|---|
-| Blocking findings per run | 29, 30, 28, 34, 26 |
-| Distinct blocking anchors (union of five runs) | 42 |
-| Anchors seen in 1 / 2 / 3 / 4 / 5 runs | 6 / 5 / 7 / 10 / 14 |
-| Anchors seen in 3 or more of 5 runs | 31 (74%) |
-| Anchors seen in all five runs | 14 (33%) |
-| Anchors seen in one run only | 6 (14%) |
-| Union a three-run gate sees (10 permutations) | min 37, median 39.5, mean 39.1, max 41 |
-| Gate failed to fire | never (10/10 permutations block) |
-| Shared anchors (2+ runs) | 36 |
-| Priority differs on a shared anchor | 1 of 36 (3%) |
-| Blocking status differs on a shared anchor | 0 of 36 (0%) |
-
-Reading the numbers:
-
-- The core of the list is stable: nearly three quarters of anchors recur in at least three
-  runs.
-- The edge of the list is not: about one in seven anchors is a one-run observation, and a
-  single run reports 26 to 34 of the 42 known anchors (62% to 81%).
-- At file level, 37 files contain at least one blocking finding in some run. Of these,
-  14 are flagged in all five runs, 11 in four, 6 in three, 2 in two and 4 in only one.
-- The blocking decision itself is deterministic: once two runs report the same anchor, they
-  agree on whether it blocks.
+1. **Human labelling.** Sample anchors from each category (A-only, B-only, both, one-run
+   only) and have a developer mark real defect or false positive. This is the only way to
+   turn overlap into quality: precision per model, and whether the stable core is right.
+2. **Seeded defects.** Inject known swallowed-error defects into a copy of the corpus and
+   measure recall per model.
+3. **Agreement of pattern labels** on shared anchors (do both call it the same category,
+   Cohen's kappa), since the same site can be classified differently.
+4. **Cost per distinct true anchor** once labels exist, instead of cost per run.
+5. **Rank-based view.** Whether each model's highest-priority anchors coincide, rather than
+   whole sets.
 
 ## 8. Caveats
 
-1. **A stable list is not a correct list.** Recurring in 5 of 5 runs shows
-   reproducibility, not that the defect is real. No human validation of the findings was
-   done.
-2. **Stability scales with the number of anchors.** 42 anchors is a more meaningful sample
-   than a handful, but the numbers should not be compared with a campaign on a different
-   corpus size without saying so.
-3. **Duplicated code.** 21 files are byte-identical to another file, so the same defect can
-   appear as several anchors. This inflates the anchor count slightly and may inflate
-   apparent stability as well.
-4. **Test files are in scope.** Roughly a quarter of blocking observations are in tests.
-5. **Anchor definitions differ between tools.** The analysis script groups findings into 42
-   anchors. A naive grouping by file and start line gives a larger number (61), because
-   neighbouring line ranges describing the same site are not merged. The script's figure is
-   used throughout.
-6. **Reasoning not verifiable.** See section 4.
-7. **The effort is recorded outside the artifact.** `run.json` predates the
-   `reasoning_effort` field, so the value this campaign ran at is in `provenance.json`
-   only. A run.json from a build with `ERRWISE_REASONING_EFFORT` carries it next to
-   `temperature`, which is where a comparison needs it.
+1. **A stable list is not a correct list.** Model A reporting more does not make it more
+   correct; some findings may be false positives, and Model B's restraint could be
+   precision. No validation was done.
+2. **Stability scales with the number of anchors.** 42 versus 11 blocking anchors are not
+   directly comparable as quality.
+3. **Duplicate code.** 21 files are byte-identical to another file, which inflates anchor
+   counts in both campaigns.
+4. **Tests are in scope.** Roughly a quarter of Model A's blocking observations are in tests.
+5. **Reasoning not verifiable.** Neither endpoint reports reasoning tokens, so whether
+   either model reasoned cannot be shown from the artifacts, and the two completion-token
+   figures are not comparable with each other or with a model that does report them.
+6. **The effort is recorded outside the artifact.** Both campaigns' `run.json` predate the
+   `reasoning_effort` field, so the value they ran at is in `provenance.json` only. A
+   `run.json` from a build with `ERRWISE_REASONING_EFFORT` carries it next to `temperature`,
+   which is where a model comparison needs it.
+7. Model A's runs used two access tokens; Model B's used one.
+8. A naive grouping by file and start line gives a larger anchor count (61 blocking for A)
+   than the stability script (42), because neighbouring ranges for the same site are not
+   merged. The script's figure is used throughout.
 
 ## 9. Artifacts
 
-Campaign directory (outside any repository, not committed):
+Outside any repository, not committed, under `/tmp/errwise-campaigns/`:
 
-- `provenance.json`: revision, configuration and prompt, schema and policy hashes
-- `source-repos.tsv`: source commit per repository (names are not part of this report)
-- `run-1` to `run-5`: `run.json`, `findings.raw.json`, `findings.scored.json`,
-  `findings.jsonl`, `coverage.json`, `results.sarif`, `review.md`, `run.log`, `units/`
-- `blocking-stability.json`: machine-readable output of the stability analysis
-- `failed-token-expired-run-2` to `-5`: failed first attempts, kept for the record
+- Model A campaign directory and Model B campaign directory: `provenance.json`,
+  `source-repos.tsv`, `run-1`..`run-5` (full per-run artifacts), `blocking-stability.json`.
+- `jaccard/`: `jaccard_models.py`, `jaccard.json`, `extra_metrics.py`, `extra_metrics.json`.
+- The first campaign's expired-token runs are kept in the Model A directory, unused.

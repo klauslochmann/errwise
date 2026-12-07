@@ -592,7 +592,14 @@ over 184 JavaScript files from 41 small services follows the runbook end to end:
 five runs, 38 units each, nothing skipped. The gate fired in 5 of 5 runs and
 10 of 10 three-run permutations, and the blocking decision never flipped on an
 anchor two runs shared — while the reported *set* varied by roughly a quarter,
-with 14 of 42 anchors in all five runs and 6 in only one. See
+with 14 of 42 anchors in all five runs and 6 in only one.
+
+Running a second model over the same frozen revision changes the picture, and not
+in the direction the numbers alone suggest. The two anchor unions share 13% of
+their anchors, 18% of the blocking ones. The second model's blocking set is
+almost entirely one-run noise — 10 of its 11 anchors appear in a single run and
+none in three — so one run of it found nothing blocking at all, and its apparent
+stability is a size effect, not a result. See
 [`docs/campaign-javascript-service-corpus.md`](docs/campaign-javascript-service-corpus.md).
 
 ## How the review works
