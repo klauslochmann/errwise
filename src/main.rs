@@ -90,9 +90,6 @@ struct ReviewArgs {
     /// Provider model ID; may also be set with ERRWISE_MODEL.
     #[arg(long, env = "ERRWISE_MODEL")]
     model: String,
-    /// Maximum completion tokens per review unit.
-    #[arg(long, default_value_t = 16_000)]
-    max_output_tokens: u32,
     /// Sampling temperature. Omitted means the provider default.
     #[arg(long)]
     temperature: Option<f64>,
@@ -283,7 +280,6 @@ async fn run(cli: Cli) -> Result<i32> {
             let provider = errwise::providers::make_provider(
                 args.provider,
                 args.model.clone(),
-                args.max_output_tokens,
                 sampling.clone(),
             )?;
             let exclude = if args.exclude.is_empty() {
@@ -305,7 +301,6 @@ async fn run(cli: Cli) -> Result<i32> {
                 max_units: args.max_units,
                 fail_on: parse_fail_on(&args.fail_on)?,
                 baseline_aware: args.baseline_aware,
-                max_output_tokens: args.max_output_tokens,
                 max_repairs: args.max_repairs,
                 sampling,
                 agentic: args.agentic,
@@ -341,7 +336,6 @@ async fn run(cli: Cli) -> Result<i32> {
                 (Some(model), DedupMode::Llm) => Some(errwise::providers::make_provider(
                     args.provider,
                     model.clone(),
-                    args.max_output_tokens,
                     multi_options.review.sampling.clone(),
                 )?),
                 _ => None,

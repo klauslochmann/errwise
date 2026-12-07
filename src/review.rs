@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -49,8 +50,6 @@ pub struct ReviewOptions {
     pub max_units: usize,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
-    /// Output token budget per unit, recorded for reproducibility.
-    pub max_output_tokens: u32,
     /// How many times an invalid submission is sent back to the model with the
     /// validation errors and the real source lines before the unit fails.
     pub max_repairs: usize,
@@ -116,7 +115,6 @@ pub struct RunEnvironment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_slug: Option<String>,
     pub reasoning_enabled: Option<bool>,
-    pub max_output_tokens: u32,
     pub max_unit_chars: usize,
     pub max_file_bytes: usize,
     pub context_lines: usize,
@@ -134,10 +132,6 @@ pub struct RunEnvironment {
     /// Model rounds allowed per unit in agentic mode. Recorded even when the
     /// mode is off, so a rerun cannot silently pick a different cap.
     pub max_steps: usize,
-    /// Output budget for one agentic exploration round. Kept separate from
-    /// `max_output_tokens` (the finding budget) and recorded so an agentic run
-    /// states the budget it actually used.
-    pub explore_output_tokens: u32,
     /// Conversation size in estimated tokens that triggers a compaction.
     pub compact_at_tokens: usize,
     /// Digest of the agentic system prompt. The agentic loop sends a different
@@ -559,13 +553,27 @@ impl<'a> Reviewer<'a> {
                 "running",
                 None,
             )?;
-            eprintln!(
-                "errwise: unit {}/{} started ({} file(s), {} chars)",
-                unit.id,
-                units.len(),
-                unit.files.len(),
-                unit.prompt.len()
-            );
+            if options.agentic {
+                // The agentic loop seeds the model with the inventory, not the
+                // source: `unit.prompt` is never sent. Report the bytes that
+                // actually go out, so the log does not suggest a payload the
+                // model never received.
+                eprintln!(
+                    "errwise: unit {}/{} started ({} file(s), inventory {} chars; source is read via tools)",
+                    unit.id,
+                    units.len(),
+                    unit.files.len(),
+                    unit.inventory.len()
+                );
+            } else {
+                eprintln!(
+                    "errwise: unit {}/{} started ({} file(s), {} chars)",
+                    unit.id,
+                    units.len(),
+                    unit.files.len(),
+                    unit.prompt.len()
+                );
+            }
             let result = self
                 .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options)
                 .await;
@@ -645,12 +653,13 @@ impl<'a> Reviewer<'a> {
                         &partial_coverage,
                     )?;
                     eprintln!(
-                        "errwise: unit {}/{} complete: {} finding(s), {} total, {} protocol retries",
+                        "errwise: unit {}/{} complete: {} finding(s), {} total, {} protocol retries{}",
                         unit.id,
                         units.len(),
                         unit_findings,
                         raw.findings.len(),
-                        success.protocol_retries
+                        success.protocol_retries,
+                        unit_summary_line(&agentic_summary(&attempts)),
                     );
                     write_progress(
                         options,
@@ -674,6 +683,21 @@ impl<'a> Reviewer<'a> {
                         .iter()
                         .filter(|attempt| attempt.purpose == "tool_retry")
                         .count();
+                    // Both the failure detail and the run summary have to be
+                    // taken before the fields below are moved into the error
+                    // report.
+                    let summary_tail = unit_summary_line(&agentic_summary(&attempts));
+                    let provider_detail = match failure.provider_error.as_ref() {
+                        Some(error) => format!(
+                            " [provider {}{}]",
+                            error_kind_name(error.kind),
+                            error
+                                .http_status
+                                .map(|status| format!(" HTTP {status}"))
+                                .unwrap_or_default()
+                        ),
+                        None => String::new(),
+                    };
                     write_unit_artifacts(
                         &unit_dir,
                         unit,
@@ -712,11 +736,13 @@ impl<'a> Reviewer<'a> {
                         Some(failure.message.clone()),
                     )?;
                     eprintln!(
-                        "errwise: unit {}/{} failed after {} attempt(s): {}",
+                        "errwise: unit {}/{} failed after {} attempt(s): {}{}{}",
                         unit.id,
                         units.len(),
                         failure.attempts.len(),
-                        failure.message
+                        failure.message,
+                        provider_detail,
+                        summary_tail
                     );
                     return Err(anyhow::anyhow!(
                         "review unit {}: {}",
@@ -781,7 +807,6 @@ impl<'a> Reviewer<'a> {
             temperature: options.sampling.temperature,
             provider_slug: options.sampling.provider_slug.clone(),
             reasoning_enabled: options.sampling.reasoning_enabled,
-            max_output_tokens: options.max_output_tokens,
             max_unit_chars: options.max_unit_chars,
             max_file_bytes: options.max_file_bytes,
             context_lines: options.context_lines,
@@ -791,7 +816,6 @@ impl<'a> Reviewer<'a> {
             max_repairs: options.max_repairs,
             agentic: options.agentic,
             max_steps: options.max_steps,
-            explore_output_tokens: crate::providers::DEFAULT_EXPLORE_OUTPUT_TOKENS,
             compact_at_tokens: agentic::COMPACT_AT_TOKENS,
             policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
             schema_sha256: format!(
@@ -879,6 +903,11 @@ impl<'a> Reviewer<'a> {
         options: &ReviewOptions,
     ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
         if options.agentic {
+            let trace = options
+                .output_dir
+                .join("units")
+                .join(format!("unit-{:03}", unit.id))
+                .join("rounds.jsonl");
             return agentic::submit_unit(
                 self.provider,
                 unit,
@@ -886,6 +915,7 @@ impl<'a> Reviewer<'a> {
                 diff_scope,
                 options.max_repairs,
                 options.max_steps,
+                Some(trace),
             )
             .await;
         }
@@ -1097,14 +1127,66 @@ fn write_unit_artifacts(
     write_json(&dir.join("status.json"), &status_value)
 }
 
+/// A short tail for the unit's stderr line: rounds, tokens and cost, but only
+/// when the unit actually ran an agentic loop. A single-shot unit has no steps
+/// and would print a meaningless row of zeroes.
+fn unit_summary_line(summary: &Value) -> String {
+    if summary.get("rounds").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        return String::new();
+    }
+    let tokens = summary.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cost = summary.get("cost").and_then(Value::as_f64);
+    let mut line = format!(", {tokens} tokens");
+    if let Some(cost) = cost {
+        line.push_str(&format!(", ${cost:.4}"));
+    }
+    if let Some(retries) = summary.get("transport_retries").and_then(Value::as_u64) {
+        if retries > 0 {
+            line.push_str(&format!(", {retries} transport retries"));
+        }
+    }
+    line
+}
+
+/// The provider error kind as the short name used in the live log. Kept here so
+/// the stderr line and the JSON artifact name the same failure the same way.
+fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
+    match kind {
+        ProviderErrorKind::Request => "request",
+        ProviderErrorKind::Transport => "transport",
+        ProviderErrorKind::Timeout => "timeout",
+        ProviderErrorKind::HttpStatus => "http_status",
+        ProviderErrorKind::InvalidJson => "invalid_json",
+        ProviderErrorKind::InvalidResponse => "invalid_response",
+        ProviderErrorKind::MissingToolCall => "missing_tool_call",
+        ProviderErrorKind::InvalidToolArguments => "invalid_tool_arguments",
+        ProviderErrorKind::Truncated => "truncated",
+    }
+}
+
 /// A compact, computed view of what an agentic unit did, written next to the raw
 /// steps so a run can be judged without post-processing the JSON.
 ///
-/// Counts are taken from the recorded steps (including the `text`, `truncated`
-/// and `compact` pseudo-steps), tokens and cost from the attempt usage. A
-/// single-shot unit has no agentic steps and reports zeroes, which keeps the
-/// field present without claiming anything happened.
+/// Counts are taken from the recorded steps (including the `text`, `truncated`,
+/// `transport` and `compact` pseudo-steps), tokens and cost from the usage each
+/// step carries. A single-shot unit has no agentic steps and reports zeroes,
+/// which keeps the field present without claiming anything happened.
+///
+/// Every attempt holds the steps recorded around it — a submission carries the
+/// whole prefix, an abort attempt only the tail — so the same round may appear
+/// in more than one attempt. The steps are folded by step number first;
+/// otherwise a unit with five attempts would report its early rounds five
+/// times. The same fold is what makes `tokens` truthful: the usage lives on the
+/// rounds, not on the attempt, so summing the attempts would report a paid-for
+/// run as zero tokens.
 fn agentic_summary(attempts: &[UnitAttempt]) -> Value {
+    let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
+    for attempt in attempts {
+        for step in &attempt.agentic_steps {
+            by_step.insert(step.step, step);
+        }
+    }
+
     let mut rounds = 0usize;
     let mut reads = 0usize;
     let mut searches = 0usize;
@@ -1112,43 +1194,42 @@ fn agentic_summary(attempts: &[UnitAttempt]) -> Value {
     let mut prose = 0usize;
     let mut truncations = 0usize;
     let mut compactions = 0usize;
+    let mut transport_retries = 0usize;
+    let mut stalls = 0usize;
     let mut rejected = 0usize;
     let mut models: Vec<String> = Vec::new();
-    for attempt in attempts {
-        for step in &attempt.agentic_steps {
-            rounds += 1;
-            match step.tool.as_str() {
-                "read_file" => reads += 1,
-                "search" => searches += 1,
-                "list_files" => lists += 1,
-                "text" => prose += 1,
-                "truncated" => truncations += 1,
-                "compact" => compactions += 1,
-                _ => {}
-            }
-            if step.rejected.is_some() {
-                rejected += 1;
-            }
-            if let Some(model) = &step.model {
-                if !model.is_empty() && !models.contains(model) {
-                    models.push(model.clone());
-                }
-            }
-        }
-    }
     let mut tokens = 0u64;
     let mut cost = 0f64;
     let mut has_cost = false;
-    for attempt in attempts {
-        let Some(usage) = &attempt.usage else {
-            continue;
-        };
-        if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
-            tokens += total;
+    for step in by_step.values() {
+        rounds += 1;
+        match step.tool.as_str() {
+            "read_file" => reads += 1,
+            "search" => searches += 1,
+            "list_files" => lists += 1,
+            "text" => prose += 1,
+            "truncated" => truncations += 1,
+            "compact" => compactions += 1,
+            "transport" => transport_retries += 1,
+            "stall" => stalls += 1,
+            _ => {}
         }
-        if let Some(reported) = usage.get("cost").and_then(Value::as_f64) {
-            cost += reported;
-            has_cost = true;
+        if step.rejected.is_some() {
+            rejected += 1;
+        }
+        if let Some(model) = &step.model {
+            if !model.is_empty() && !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
+        if let Some(usage) = &step.usage {
+            if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
+                tokens += total;
+            }
+            if let Some(reported) = usage.get("cost").and_then(Value::as_f64) {
+                cost += reported;
+                has_cost = true;
+            }
         }
     }
     let mut summary = json!({
@@ -1159,6 +1240,8 @@ fn agentic_summary(attempts: &[UnitAttempt]) -> Value {
         "prose_rounds": prose,
         "truncated_rounds": truncations,
         "compactions": compactions,
+        "transport_retries": transport_retries,
+        "stalls": stalls,
         "rejected_rounds": rejected,
         "tokens": tokens,
     });
@@ -1722,7 +1805,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_output_tokens: 16_000,
             max_repairs: 2,
             sampling: SamplingOptions::default(),
             agentic: false,
@@ -2167,7 +2249,6 @@ mod tests {
             outcome.run.environment.requested_model,
             "deepseek/deepseek-v4.1-flash"
         );
-        assert_eq!(outcome.run.environment.max_output_tokens, 16_000);
         assert!(outcome.run.environment.policy_sha256.starts_with("sha256:"));
         assert!(outcome.run.environment.repo_tree.is_some());
         assert!(outcome.run.environment.repo_head.is_some());
@@ -2255,7 +2336,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_output_tokens: 16_000,
             max_repairs: 2,
             sampling: SamplingOptions::default(),
             agentic: false,
@@ -2394,15 +2474,22 @@ mod tests {
 
     #[test]
     fn agentic_summary_counts_each_round_kind() {
-        let step = |tool: &str, rejected: bool| AgenticStep {
-            step: 1,
-            tool: tool.into(),
-            arguments: json!({}),
-            result: "r".into(),
-            model: Some("m".into()),
-            usage: None,
-            metadata: None,
-            rejected: rejected.then(|| "no".to_string()),
+        let mut next = 0usize;
+        let mut step = |tool: &str, rejected: bool| {
+            next += 1;
+            AgenticStep {
+                step: next,
+                tool: tool.into(),
+                arguments: json!({}),
+                result: "r".into(),
+                model: Some("m".into()),
+                // The usage lives on the round, not on the attempt: a failed
+                // attempt records no usage of its own, so the summary has to sum
+                // the rounds or it reports zero tokens for a paid-for run.
+                usage: (next == 1).then(|| json!({"total_tokens": 100, "cost": 0.5})),
+                metadata: None,
+                rejected: rejected.then(|| "no".to_string()),
+            }
         };
         let attempts = vec![UnitAttempt {
             attempt: 1,
@@ -2424,18 +2511,22 @@ mod tests {
                 step("text", true),
                 step("truncated", true),
                 step("compact", false),
+                step("transport", true),
+                step("stall", true),
                 step("submit_findings", false),
             ],
         }];
         let summary = agentic_summary(&attempts);
-        assert_eq!(summary["rounds"], 7);
+        assert_eq!(summary["rounds"], 9);
         assert_eq!(summary["reads"], 1);
         assert_eq!(summary["searches"], 1);
         assert_eq!(summary["lists"], 1);
         assert_eq!(summary["prose_rounds"], 1);
         assert_eq!(summary["truncated_rounds"], 1);
         assert_eq!(summary["compactions"], 1);
-        assert_eq!(summary["rejected_rounds"], 2);
+        assert_eq!(summary["transport_retries"], 1);
+        assert_eq!(summary["stalls"], 1);
+        assert_eq!(summary["rejected_rounds"], 4);
         assert_eq!(summary["tokens"], 100);
         assert_eq!(summary["cost"], 0.5);
         assert_eq!(summary["models"], json!(["m"]));
@@ -2510,6 +2601,132 @@ mod tests {
         assert_ne!(
             run.environment.agentic_prompt_sha256,
             run.environment.system_prompt_sha256
+        );
+    }
+
+    #[tokio::test]
+    async fn the_round_trace_records_every_round_with_its_cost() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let _ = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+
+        // The trace is written per unit, next to the artifacts, and is valid
+        // JSONL: one object per round, in order.
+        let trace =
+            std::fs::read_to_string(output.path().join("units/unit-001/rounds.jsonl")).unwrap();
+        let lines: Vec<Value> = trace
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+
+        // The read round carries what the live log needs and what analysis
+        // later needs: the call, its result size, the tokens and running cost.
+        assert_eq!(lines[0]["round"], 1);
+        assert_eq!(lines[0]["unit"], 1);
+        assert_eq!(lines[0]["tool"], "read_file");
+        assert_eq!(lines[0]["arguments"]["path"], "payment.py");
+        assert!(lines[0]["result_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(lines[0]["model"], "deepseek/deepseek-v4.1-flash");
+        assert_eq!(lines[0]["total_tokens"], 7);
+        assert_eq!(lines[0]["tokens_cumulative"], 7);
+        assert_eq!(lines[0]["reads"], 1);
+        assert!(lines[0]["read_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(lines[0]["read_paths"], json!(["payment.py"]));
+        assert!(lines[0]["context_tokens"].as_u64().unwrap() > 0);
+
+        // The submission round is in the same trace, so a run that ended in a
+        // unit failure can be read round by round without the JSON artifacts.
+        assert_eq!(lines[1]["tool"], "submit_findings");
+        assert_eq!(lines[1]["tokens_cumulative"], 14);
+        // A round reports its own duration; the field must be present and
+        // numeric even when a round is instantaneous in a test.
+        assert!(lines[1]["duration_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_is_retried_instead_of_failing_the_unit() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The transport dies twice — exactly what killed the rust campaign
+        // after twenty-eight good rounds — and the third call succeeds. Without
+        // the retry the whole unit, and its paid-for reading, would be lost.
+        let provider = ExploreProvider::new(vec![
+            Err(ProviderError::transport(
+                "read provider response: error decoding response body",
+            )),
+            Err(ProviderError::transport(
+                "read provider response: connection reset",
+            )),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.run.findings, 1);
+        // Four calls: two failures, one read, one submission. The unit survived
+        // a failure that used to abort it.
+        assert_eq!(provider.explore_count(), 4);
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["summary"]["transport_retries"], 2);
+        // The retries are on the record at the head of the round list, before
+        // the read that followed them.
+        let steps = status["attempts"].as_array().unwrap().last().unwrap()["agentic_steps"]
+            .as_array()
+            .unwrap();
+        assert_eq!(steps[0]["tool"], "transport");
+        assert_eq!(steps[1]["tool"], "transport");
+        assert_eq!(steps[2]["tool"], "read_file");
+    }
+
+    #[tokio::test]
+    async fn a_persistent_transport_failure_still_ends_the_unit() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The retry budget is bounded: a provider that never answers must not
+        // burn the whole round budget, or a run against a down provider would
+        // look like a model that cannot review.
+        let rounds = (0..(agentic::MAX_TRANSPORT_RETRIES + 1))
+            .map(|_| Err(ProviderError::transport("read provider response: timeout")))
+            .collect();
+        let provider = ExploreProvider::new(rounds);
+        let error = match Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+        {
+            Ok(_) => panic!("a provider that never answers must fail the unit"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("timeout"), "{message}");
+        assert_eq!(provider.explore_count(), agentic::MAX_TRANSPORT_RETRIES + 1);
+        // The failed rounds are still on the record, so the reason is visible.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            status["summary"]["transport_retries"],
+            agentic::MAX_TRANSPORT_RETRIES
         );
     }
 
@@ -2962,5 +3179,84 @@ mod tests {
         let results = provider.tool_results();
         assert!(results[0].contains("lines 23-28"));
         assert!(results[0].contains("return 1000"));
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_reported_but_never_replayed() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // A deadline is not a broken connection: replaying the identical request
+        // would spend the same minutes again. The unit fails after one call.
+        let provider = ExploreProvider::new(vec![Err(ProviderError::timeout(
+            "read provider response: operation timed out",
+        ))]);
+        let error = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .map(|_| ())
+            .expect_err("a timeout must fail the unit");
+        assert_eq!(provider.explore_count(), 1);
+        let message = format!("{error:#}");
+        assert!(message.contains("timed out"), "{message}");
+        // The failure is named as such in the artifact, so a timeout is not
+        // confused with a provider that is down.
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["provider_error"]["kind"], "timeout");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_only_searches_is_stopped_by_the_stall_guard() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The failure mode this guard exists for: one read, then an endless
+        // sequence of *different* searches, so the identical-call check never
+        // fires. The reads and searches all return real (small) results.
+        let mut rounds = vec![Ok(tool_round(
+            "read_file",
+            json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
+        ))];
+        for pattern in [
+            "unwrap",
+            "let _",
+            "unwrap_or",
+            ".ok()",
+            "Err(",
+            "?",
+            "except",
+            "log.",
+            "None",
+            "return",
+            "pass",
+            "open(",
+        ] {
+            rounds.push(Ok(tool_round("search", json!({"pattern": pattern}))));
+        }
+        let provider = ExploreProvider::new(rounds);
+        let error = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .map(|_| ())
+            .expect_err("an endless search loop must be stopped");
+        let message = format!("{error:#}");
+        assert!(message.contains("made no progress"), "{message}");
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        // The guard fired long before the 50-round budget and recorded why.
+        assert!(
+            provider.explore_count() < 12,
+            "{}",
+            provider.explore_count()
+        );
+        // One stall step for the nudge, one for the abort.
+        assert_eq!(status["summary"]["stalls"], 2);
+        let steps = status["attempts"].as_array().unwrap().last().unwrap()["agentic_steps"]
+            .as_array()
+            .unwrap();
+        assert!(steps.iter().any(|step| step["tool"] == "stall"));
     }
 }

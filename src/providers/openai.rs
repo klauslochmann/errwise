@@ -22,6 +22,18 @@ fn looks_truncated(body: &str) -> bool {
     !balanced_braces || odd_quotes
 }
 
+/// Classify a reqwest failure. A deadline is reported as `Timeout` and is not
+/// retried: the same request would spend the same minutes again. Everything
+/// else (DNS, connect, reset, a body that stopped mid-stream) stays `Transport`,
+/// which the agentic loop may replay.
+fn transport_error(message: String, error: &reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        ProviderError::timeout(message)
+    } else {
+        ProviderError::transport(message)
+    }
+}
+
 /// Test-only re-export so the truncation heuristic can be exercised from the
 /// review module without widening the public surface.
 #[cfg(test)]
@@ -35,29 +47,17 @@ pub struct OpenAiCompatible {
     api_key: String,
     model: String,
     kind: ProviderKind,
-    max_output_tokens: u32,
-    /// Budget for exploration rounds, kept separate from the finding submission
-    /// budget: a reasoning model spends the whole completion cap on reasoning,
-    /// so a round needs its own, larger ceiling.
-    explore_output_tokens: u32,
     sampling: SamplingOptions,
 }
 
 impl OpenAiCompatible {
-    pub fn new(
-        kind: ProviderKind,
-        model: String,
-        max_output_tokens: u32,
-        sampling: SamplingOptions,
-    ) -> Result<Self> {
+    pub fn new(kind: ProviderKind, model: String, sampling: SamplingOptions) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
             endpoint: endpoint(kind),
             api_key: api_key(kind)?,
             model,
             kind,
-            max_output_tokens,
-            explore_output_tokens: super::DEFAULT_EXPLORE_OUTPUT_TOKENS,
             sampling,
         })
     }
@@ -68,7 +68,6 @@ impl OpenAiCompatible {
             &self.model,
             SYSTEM_PROMPT,
             user_prompt,
-            self.max_output_tokens,
             Some(&self.sampling),
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
@@ -93,7 +92,6 @@ impl OpenAiCompatible {
             &self.model,
             contract,
             user_prompt,
-            self.max_output_tokens,
             Some(&self.sampling),
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
@@ -113,19 +111,16 @@ impl OpenAiCompatible {
     /// more than one tool. Only the transport and the usage accounting are
     /// shared with a review call.
     ///
-    /// Truncation is detected here. A reasoning round can exhaust its output
-    /// budget before it emits the tool call, and OpenRouter may then return a
-    /// body that is not even valid JSON. Both cases become a typed `Truncated`
-    /// error so the loop can react instead of replaying the same request.
+    /// Truncation is detected here. A reasoning round can exhaust the provider's
+    /// output default before it emits the tool call, and OpenRouter may then
+    /// return a body that is not even valid JSON. Both cases become a typed
+    /// `Truncated` error so the loop can react instead of replaying the same
+    /// request. Errwise sends no completion cap, so this guards against the
+    /// provider's own default, not ours.
     async fn explore_round(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
-        let body = build_exploration_request(
-            self.kind,
-            &self.model,
-            messages,
-            self.explore_output_tokens,
-            Some(&self.sampling),
-        )
-        .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        let body =
+            build_exploration_request(self.kind, &self.model, messages, Some(&self.sampling))
+                .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
         let (status, text) = self.post_raw(body).await?;
         if !status.is_success() {
             return Err(ProviderError::http(status.as_u16(), text));
@@ -167,12 +162,12 @@ impl OpenAiCompatible {
             .json(&body)
             .send()
             .await
-            .map_err(|error| ProviderError::request(format!("POST {}: {error}", self.endpoint)))?;
+            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
         let status = response.status();
         let text = response
             .text()
             .await
-            .map_err(|error| ProviderError::request(format!("read provider response: {error}")))?;
+            .map_err(|error| transport_error(format!("read provider response: {error}"), &error))?;
         Ok((status, text))
     }
 

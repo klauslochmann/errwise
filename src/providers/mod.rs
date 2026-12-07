@@ -33,12 +33,6 @@ pub const EXPLORE_SYSTEM_PROMPT: &str = include_str!("../../prompts/explore.md")
 pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
 pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
 pub const SEARCH_SCHEMA: &str = include_str!("../../schemas/search.schema.json");
-/// Output budget for an exploration round when the caller does not override it.
-/// It is deliberately far larger than a finding submission: a reasoning model
-/// can spend the whole budget of a submission call on reasoning tokens, leaving
-/// no room for the tool call itself, and the round dies as a truncated response.
-/// The value only bounds the round, not the answer, so generous is cheap.
-pub const DEFAULT_EXPLORE_OUTPUT_TOKENS: u32 = 32_768;
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
 #[derive(Debug, Clone)]
@@ -124,6 +118,18 @@ impl ResponseMetadata {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderErrorKind {
     Request,
+    /// The call never produced a response: the connection failed, the body
+    /// could not be read, or the body did not decode. Unlike `Request` (a
+    /// request this program built wrong) or `InvalidJson` (a body the provider
+    /// sent wrong), this says nothing about the request: the identical request
+    /// may well succeed on the next attempt, so the loop is allowed to retry it
+    /// instead of failing a unit that may already have read twenty files.
+    Transport,
+    /// The call produced no answer within the client deadline. A reasoning
+    /// model can spend minutes on one round, so this is reported separately
+    /// from a broken connection and is deliberately *not* retried: replaying
+    /// the identical request would burn the same deadline again.
+    Timeout,
     HttpStatus,
     InvalidJson,
     InvalidResponse,
@@ -160,6 +166,30 @@ impl ProviderError {
     pub fn request(message: impl Into<String>) -> Self {
         Self {
             kind: ProviderErrorKind::Request,
+            message: message.into(),
+            http_status: None,
+            response: None,
+            response_text: None,
+            usage: None,
+            metadata: None,
+        }
+    }
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderErrorKind::Transport,
+            message: message.into(),
+            http_status: None,
+            response: None,
+            response_text: None,
+            usage: None,
+            metadata: None,
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderErrorKind::Timeout,
             message: message.into(),
             http_status: None,
             response: None,
@@ -499,16 +529,8 @@ pub fn build_request(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
-    max_output_tokens: u32,
 ) -> Result<Value> {
-    build_request_with(
-        kind,
-        model,
-        system_prompt,
-        user_prompt,
-        max_output_tokens,
-        None,
-    )
+    build_request_with(kind, model, system_prompt, user_prompt, None)
 }
 
 /// Build a request for an explicit tool contract, so a second kind of call
@@ -519,7 +541,6 @@ pub fn build_request_for(
     model: &str,
     contract: &ToolContract,
     user_prompt: &str,
-    max_output_tokens: u32,
     sampling: Option<&SamplingOptions>,
 ) -> Result<Value> {
     let mut request = json!({
@@ -534,13 +555,11 @@ pub fn build_request_for(
     });
     match kind {
         ProviderKind::Openai => {
-            request["max_completion_tokens"] = json!(max_output_tokens);
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, false);
             }
         }
         ProviderKind::Openrouter => {
-            request["max_tokens"] = json!(max_output_tokens);
             // `require_parameters` deliberates between a 404 and a silently
             // dropped parameter. It is set here only as the pool-wide default:
             // apply_sampling turns it off when the caller pins a single
@@ -573,7 +592,6 @@ pub fn build_request_with(
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
-    max_output_tokens: u32,
     sampling: Option<&SamplingOptions>,
 ) -> Result<Value> {
     let mut request = json!({
@@ -588,19 +606,19 @@ pub fn build_request_with(
     });
     match kind {
         ProviderKind::Openai => {
-            // Chat Completions reasoning models require this name and may reject
-            // the deprecated max_tokens. temperature is deliberately omitted
-            // unless the caller pins it: several current models only accept
-            // their default sampling value.
-            request["max_completion_tokens"] = json!(max_output_tokens);
+            // No completion cap is sent: Chat Completions reasoning models can
+            // spend an entire cap on reasoning tokens and never reach the tool
+            // call. The provider default applies instead, and temperature is
+            // deliberately omitted unless the caller pins it: several current
+            // models only accept their default sampling value.
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, false);
             }
         }
         ProviderKind::Openrouter => {
-            // OpenRouter accepts max_tokens across its provider pool and routes
-            // to providers that declare support for the parameters we send.
-            request["max_tokens"] = json!(max_output_tokens);
+            // OpenRouter accepts the parameters we send and routes to providers
+            // that declare support for them. No max_tokens is sent: a cap would
+            // cut the tool call off mid-reasoning.
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -643,9 +661,19 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
     }
 }
 
+/// How long one provider call may take before the client gives up.
+///
+/// A single exploration round of a reasoning model can legitimately think for
+/// minutes before it emits its tool call: measured rounds on
+/// `deepseek/deepseek-v4.1-flash` ran 80-100 s with a few thousand tokens of
+/// context. The old 180 s deadline killed exactly those rounds and was then
+/// reported as a broken connection. The deadline stays finite so a hung
+/// provider cannot block a unit forever.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(HTTP_TIMEOUT)
         .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(Into::into)
@@ -654,43 +682,41 @@ pub fn http_client() -> Result<reqwest::Client> {
 pub fn make_provider(
     kind: ProviderKind,
     model: String,
-    max_output_tokens: u32,
     sampling: SamplingOptions,
 ) -> Result<OpenAiCompatible> {
     match kind {
-        ProviderKind::Openai => OpenAiCompatible::new(kind, model, max_output_tokens, sampling),
-        ProviderKind::Openrouter => openrouter::make(model, max_output_tokens, sampling),
+        ProviderKind::Openai => OpenAiCompatible::new(kind, model, sampling),
+        ProviderKind::Openrouter => openrouter::make(model, sampling),
     }
 }
 
 /// Build the request for one exploration round. Same transport and sampling
 /// policy as a review call, different system prompt, four tools, and
-/// `tool_choice: auto` instead of a forced submission: a round may legitimately
-/// end without a tool call when the model is done, and the loop turns that into
-/// a single "submit now" prompt rather than a hard error.
+/// `tool_choice: required`: a round must be a tool call. Under `auto` a
+/// reasoning model could answer in prose or keep calling inspection tools
+/// forever, because nothing in the request ever required it to finish. The
+/// submission is not forced — it stays one tool of four — but the model can no
+/// longer talk its way out of the loop.
 pub fn build_exploration_request(
     kind: ProviderKind,
     model: &str,
     messages: &[Value],
-    max_output_tokens: u32,
     sampling: Option<&SamplingOptions>,
 ) -> Result<Value> {
     let mut request = json!({
         "model": model,
         "messages": messages,
         "tools": exploration_tools()?,
-        "tool_choice": "auto",
+        "tool_choice": "required",
         "parallel_tool_calls": false,
     });
     match kind {
         ProviderKind::Openai => {
-            request["max_completion_tokens"] = json!(max_output_tokens);
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, false);
             }
         }
         ProviderKind::Openrouter => {
-            request["max_tokens"] = json!(max_output_tokens);
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -715,7 +741,7 @@ mod tests {
 
     #[test]
     fn openai_request_forces_the_submission_tool_without_legacy_sampling() {
-        let request = build_request(ProviderKind::Openai, "gpt-test", "s", "u", 100).unwrap();
+        let request = build_request(ProviderKind::Openai, "gpt-test", "s", "u").unwrap();
         assert_eq!(request["tool_choice"]["function"]["name"], TOOL_NAME);
         assert_eq!(request["tools"][0]["function"]["strict"], true);
         assert_eq!(
@@ -725,7 +751,8 @@ mod tests {
         assert!(request["tools"][0]["function"]["parameters"]
             .get("$schema")
             .is_none());
-        assert_eq!(request["max_completion_tokens"], 100);
+        // No completion cap is sent: the provider default applies.
+        assert!(request.get("max_completion_tokens").is_none());
         assert!(request.get("max_tokens").is_none());
         assert!(request.get("temperature").is_none());
         assert_eq!(request["parallel_tool_calls"], false);
@@ -734,10 +761,10 @@ mod tests {
 
     #[test]
     fn openrouter_uses_portable_parameters() {
-        let request =
-            build_request(ProviderKind::Openrouter, "openai/test", "s", "u", 100).unwrap();
+        let request = build_request(ProviderKind::Openrouter, "openai/test", "s", "u").unwrap();
         assert_eq!(request["provider"]["require_parameters"], true);
-        assert_eq!(request["max_tokens"], 100);
+        // No completion cap is sent to OpenRouter either.
+        assert!(request.get("max_tokens").is_none());
         assert!(request.get("max_completion_tokens").is_none());
         // No temperature is sent by default: the provider default applies, and
         // the run record must not claim a sampling value the request never
@@ -756,7 +783,6 @@ mod tests {
             "openai/test",
             "s",
             "u",
-            100,
             Some(&sampling),
         )
         .unwrap();
@@ -775,7 +801,6 @@ mod tests {
             "deepseek/test",
             "s",
             "u",
-            100,
             Some(&sampling),
         )
         .unwrap();
@@ -797,7 +822,6 @@ mod tests {
                 serde_json::json!({"role": "system", "content": EXPLORE_SYSTEM_PROMPT}),
                 serde_json::json!({"role": "user", "content": "unit"}),
             ],
-            100,
             None,
         )
         .unwrap();
@@ -816,11 +840,11 @@ mod tests {
                 TOOL_NAME
             ]
         );
-        // `auto`, not a forced tool or `required`: the model may end a round in
-        // prose when it is done, and the loop turns that into a single submit
-        // prompt. It never gains the ability to submit free-form output.
-        assert_eq!(request["tool_choice"], "auto");
-        assert_eq!(request["max_completion_tokens"], 100);
+        // `required`: a round must be a tool call, but the submission is not
+        // forced — the model may still choose which of the four tools to call.
+        assert_eq!(request["tool_choice"], "required");
+        // No completion cap: the round rides the provider default.
+        assert!(request.get("max_completion_tokens").is_none());
         assert!(request.get("max_tokens").is_none());
         assert_eq!(request["parallel_tool_calls"], false);
         // The messages are handed over as-is; the caller owns the conversation.
@@ -881,7 +905,6 @@ mod tests {
             "deepseek/test",
             &dedup_contract().unwrap(),
             "u",
-            100,
             None,
         )
         .unwrap();
@@ -898,7 +921,6 @@ mod tests {
             "deepseek/test",
             &contract,
             "u",
-            100,
             None,
         )
         .unwrap();
@@ -952,15 +974,9 @@ mod tests {
             provider_slug: Some("cohere".into()),
             reasoning_enabled: None,
         };
-        let request = build_request_with(
-            ProviderKind::Openai,
-            "gpt-test",
-            "s",
-            "u",
-            100,
-            Some(&sampling),
-        )
-        .unwrap();
+        let request =
+            build_request_with(ProviderKind::Openai, "gpt-test", "s", "u", Some(&sampling))
+                .unwrap();
         assert_eq!(request["temperature"], 0.3);
         assert!(request.get("provider").is_none());
         assert!(request.get("reasoning").is_none());
