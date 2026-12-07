@@ -85,6 +85,11 @@ evidence rather than a guess:
   provider may reject the parameter. If the model should not spend output tokens
   on reasoning at all, `--no-reasoning` exists, but that is a configuration
   change: use it in all five runs or in none.
+- Pin the reasoning effort explicitly on the OpenAI provider
+  (`ERRWISE_REASONING_EFFORT`, see the README). It decides whether a tool call
+  is possible at all on the newer models, it is recorded in `run.json`, and an
+  unset value silently means the provider's default — which is a different
+  configuration from the one you think you pinned.
 - Do not pass `--baseline` or `--baseline-aware`. A baseline changes which
   findings may block, which is precisely the quantity being measured.
 

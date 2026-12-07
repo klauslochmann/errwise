@@ -6,7 +6,6 @@ use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{ProviderKind, ReviewInput};
 use errwise::policy::Policy;
-use errwise::providers::SamplingOptions;
 use errwise::review::multi::DedupMode;
 use errwise::review::{
     default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
@@ -413,11 +412,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 ),
                 ReviewCommand::Repo(args) => (ReviewMode::Repo, args),
             };
-            let sampling = SamplingOptions {
-                temperature: args.temperature,
-                provider_slug: args.provider_slug.clone(),
-                reasoning_enabled: args.no_reasoning.then_some(false),
-            };
+            let sampling = errwise::providers::sampling_from_env(
+                args.provider,
+                args.temperature,
+                args.provider_slug.clone(),
+                args.no_reasoning,
+            )?;
             let provider = errwise::providers::make_provider(
                 args.provider,
                 args.model.clone(),
@@ -667,11 +667,12 @@ async fn run(cli: Cli) -> Result<i32> {
             }
         },
         Command::Health(args) => {
-            let sampling = SamplingOptions {
-                temperature: args.temperature,
-                provider_slug: args.provider_slug,
-                reasoning_enabled: if args.no_reasoning { Some(false) } else { None },
-            };
+            let sampling = errwise::providers::sampling_from_env(
+                args.provider,
+                args.temperature,
+                args.provider_slug,
+                args.no_reasoning,
+            )?;
             let options = errwise::health::HealthOptions {
                 kind: args.provider,
                 model: args.model,

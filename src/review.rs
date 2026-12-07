@@ -113,7 +113,16 @@ pub struct RunEnvironment {
     /// OpenRouter upstream the run was pinned to, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_slug: Option<String>,
+    /// `--no-reasoning` as it reached the request. `None` means the request
+    /// carried no such field and the provider default applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_enabled: Option<bool>,
+    /// OpenAI's `reasoning_effort` as it reached the request. Recorded because
+    /// it decides whether a tool call is possible at all on the newer models:
+    /// two runs that differ here are not the same run, and the stability
+    /// comparison has to see that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub max_unit_chars: usize,
     pub max_file_bytes: usize,
     pub context_lines: usize,
@@ -806,6 +815,7 @@ impl<'a> Reviewer<'a> {
             temperature: options.sampling.temperature,
             provider_slug: options.sampling.provider_slug.clone(),
             reasoning_enabled: options.sampling.reasoning_enabled,
+            reasoning_effort: options.sampling.reasoning_effort.clone(),
             max_unit_chars: options.max_unit_chars,
             max_file_bytes: options.max_file_bytes,
             context_lines: options.context_lines,

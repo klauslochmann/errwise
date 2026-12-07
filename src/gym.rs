@@ -512,11 +512,12 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
     let scope = options.scope.unwrap_or_default();
     prepare_repo_for_scope(&options.repo_dir, scope)?;
     let cases = Cases::load(options.cases_path.as_deref())?;
-    let sampling = crate::providers::SamplingOptions {
-        temperature: options.temperature,
-        provider_slug: options.provider_slug,
-        reasoning_enabled: options.no_reasoning.then_some(false),
-    };
+    let sampling = crate::providers::sampling_from_env(
+        options.provider,
+        options.temperature,
+        options.provider_slug,
+        options.no_reasoning,
+    )?;
     let provider =
         crate::providers::make_provider(options.provider, options.model, sampling.clone())?;
     let review_options = ReviewOptions {
