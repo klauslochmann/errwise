@@ -7,25 +7,39 @@ can defend in writing is easy to praise and hard to measure without labels.
 
 ## What is in it
 
-`tests/fixtures/gym/` contains six Rust files (they are data, not compiled) and
+`tests/fixtures/gym/` contains seven Rust files (they are data, not compiled) and
 `cases.json`:
 
-- 47 seeded error-handling defects covering EH01, EH02, EH03, EH06, EH07, EH09
-  and EH10 across config loading, HTTP, persistence, workers, an API edge and
-  parsing,
-- 19 benign twins: documented defaults, best-effort diagnostics and cleanup,
+- 52 seeded defects: 47 error-handling defects covering EH01, EH02, EH03, EH06,
+  EH07, EH09 and EH10, plus five reliability defects covering RE13–RE16,
+- 25 benign twins: documented defaults, best-effort diagnostics and cleanup,
   intentional lossy display, cache misses, a `filter_map` over a series of
-  expected outcomes, and similar code that a conservative reviewer should leave
-  alone.
+  expected outcomes, a deadline, an idempotency key, explicit bounds, a retry
+  budget, atomic and mutex-protected access, and similar code a conservative
+  reviewer should leave alone.
 
 Every case names an exact line range, a kind, and (for defects) the pattern a
 reasonable reviewer should use. The labels are intentionally not a severity
 model: the policy still decides priority, and the answer key only says whether
 there is a defect and what class it is.
 
+The two vocabularies are graded separately. Each case carries a
+`not_applicable` list, and a scope ignores the cases listed there: the five
+reliability defects and their six twins are `not_applicable` for
+`error-handling`, the 47 EH defects and 19 EH twins are `not_applicable` for
+`reliability`. `all` grades everything. A finding on a case that the selected
+scope does not cover is reported but not counted, exactly like a finding outside
+the known cases. That keeps the counts honest: `error-handling` scores
+47/19, `reliability` scores 5/6, `all` scores 52/25.
+
+A raw findings file is validated against the selected scope's schema, so a
+mixed raw report cannot be re-graded with a narrower scope. Grade the already
+scored `findings.scored.json` instead, or use `--scope all`.
+
 The answer key is **never** part of the review input. `gym run` prepares a
-separate git repository containing only `src/`, and the review uses
-`include = src/**`, so the model cannot read `cases.json`.
+separate git repository with the fixtures, `cases.json` and `policy.yaml`, but
+the review uses `include = src/**`; the answer key is outside the reviewed
+scope and the model cannot read it through the review tools.
 
 ## Commands
 
@@ -38,6 +52,7 @@ export OPENROUTER_API_KEY=...
 errwise gym run \
   --repo-dir .errwise-gym/repo \
   --output .errwise-gym/review \
+  --scope reliability \
   --provider openrouter \
   --model deepseek/deepseek-v4.1-flash \
   --provider-slug cohere \
@@ -72,7 +87,7 @@ multi-line chain gets credit for the whole chain.
 | `true_negative_cases` | benign cases that were correctly left alone |
 | `precision` | findings on seeded defects / (findings on seeded defects + findings on benign cases) |
 | `recall` | found defect cases / all defect cases |
-| `pattern agreement` | found defect cases whose finding also used the expected EH pattern |
+| `pattern agreement` | found defect cases whose finding also used the expected EH/RE pattern |
 
 A finding on a seeded defect counts as a true positive for precision, even when
 the pattern differs; `pattern agreement` is the stricter classification metric.
@@ -98,7 +113,7 @@ the reviewer, because the synthetic corpus does not prove they are wrong.
 ## First real measurement (2026-12-07)
 
 One run, not a campaign: OpenRouter `deepseek/deepseek-v4.1-flash`, pinned to
-`cohere`, temperature 0, `--runs 1`, default review prompt, 50 max steps.
+`cohere`, temperature 0, `--runs 1`, `--scope error-handling`, 50 max steps.
 
 ```text
 47 seeded defects, 19 benign cases
@@ -128,3 +143,38 @@ Caveats, in order of importance:
 - This is a synthetic corpus with obvious, well-commented patterns. A
   precision of 1.000 here is not a precision claim for real code.
 - One run is one sample. Repeat before comparing prompts.
+
+### Re-scoring existing artifacts under the scopes (2026-12-07)
+
+The scope split is measurable offline, without a new model call, by re-scoring
+the already scored `findings.scored.json` of the reliability run:
+
+```text
+scope reliability     5 seeded defects, 6 benign
+  5 found, 0 missed · 0 wrongly flagged, 6 clean · recall 1.000 · agreement 5/5
+  the 31 EH findings in the same file are outside the graded cases
+scope error-handling  47 seeded defects, 19 benign
+  32 found, 15 missed · 0 wrongly flagged, 19 clean · recall 0.681 · agreement 30/47
+  the 5 RE findings in the same file are outside the graded cases
+scope all             52 seeded defects, 25 benign
+  37 found, 15 missed · 0 wrongly flagged, 25 clean · recall 0.712 · agreement 35/52
+```
+
+These are the same 36 observations counted three ways, so the numbers are
+consistent with each other and with the earlier run. They are not a prompt
+comparison: both scopes were exercised by the same combined artifacts.
+
+## Reliability cases (2026-12-07)
+
+The five reliability defects and six twins in `src/reliability.rs` are paired:
+a repeated charge versus an idempotency-key call, an unbounded HTTP request
+versus a client deadline, an unbounded `read_to_end` versus `Read::take`, an
+infinite retry loop versus a three-attempt budget, an unsynchronised `static
+mut` counter versus an atomic counter, and a mutex-protected cache read. The
+exact line ranges and labels are in `cases.json`.
+
+These cases are deliberately small and synthetic. They test whether a reviewer
+can recognise a visible mechanism and distinguish it from a safe twin; they do
+not estimate production precision or prove that a real codebase has the
+same defect. The reliability extension and its sources are documented in the
+[README](../README.md#reliability-categories-re13re16).

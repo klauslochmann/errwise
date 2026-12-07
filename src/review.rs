@@ -12,11 +12,10 @@ use crate::baseline::{Baseline, BaselineDiff};
 use crate::git::GitRepo;
 use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
 use crate::policy::Policy;
-use crate::providers::{
-    ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
-};
+use crate::providers::{ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions};
+use crate::scope::{ReviewProfile, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
-use crate::validate::{schema_errors, semantic_errors_with_source, DiffScope};
+use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 
 pub mod multi;
 
@@ -39,6 +38,9 @@ pub use multi::{
 pub struct ReviewOptions {
     pub repo: PathBuf,
     pub mode: ReviewMode,
+    /// Which prompt/schema/policy profile this run uses. `None` means the
+    /// stable default (`error-handling`); `Some` is an explicit user choice.
+    pub scope: Option<ReviewScope>,
     pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub baseline_path: Option<PathBuf>,
@@ -130,6 +132,12 @@ pub struct RunEnvironment {
     pub max_steps: usize,
     /// Conversation size in estimated tokens that triggers a compaction.
     pub compact_at_tokens: usize,
+    /// Selected review scope (`error-handling`, `reliability`, `all`).
+    #[serde(default = "default_scope_name")]
+    pub scope: String,
+    /// Stable identifier of the prompt generation, independent of its bytes.
+    #[serde(default)]
+    pub prompt_id: String,
     /// Digest of the review system prompt. A run has to record which prompt it
     /// sent, because the prompt is part of the experiment.
     pub agentic_prompt_sha256: String,
@@ -137,6 +145,10 @@ pub struct RunEnvironment {
     pub schema_sha256: String,
     pub started_at: String,
     pub finished_at: String,
+}
+
+fn default_scope_name() -> String {
+    ReviewScope::default().as_str().into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,7 +412,8 @@ impl<'a> Reviewer<'a> {
         started: Instant,
         started_wall: std::time::SystemTime,
     ) -> Result<ReviewOutcome> {
-        let policy = Policy::load(options.policy_path.as_deref())?;
+        let profile = options.scope.unwrap_or_default().profile();
+        let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
         let exclude = build_globs(&options.exclude)?;
@@ -744,8 +757,12 @@ impl<'a> Reviewer<'a> {
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
         // Tagged, so a finding set produced by this generation of the tool can
         // never be mistaken for one an older single-shot run produced.
-        let input_fingerprint =
-            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v3")?;
+        let input_fingerprint = fingerprint_input_tagged_for(
+            &raw,
+            &policy,
+            "errwise-agentic-input-v3",
+            profile.schema,
+        )?;
         let baseline_diff = match &options.baseline_path {
             Some(path) if path.is_file() => {
                 let baseline = Baseline::load(path)?;
@@ -792,15 +809,11 @@ impl<'a> Reviewer<'a> {
             agentic: true,
             max_steps: options.max_steps,
             compact_at_tokens: round::COMPACT_AT_TOKENS,
-            policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
-            schema_sha256: format!(
-                "sha256:{}",
-                sha256_hex(crate::validate::FINDING_SCHEMA.as_bytes())
-            ),
-            agentic_prompt_sha256: format!(
-                "sha256:{}",
-                sha256_hex(crate::providers::REVIEW_SYSTEM_PROMPT.as_bytes())
-            ),
+            scope: profile.scope.as_str().into(),
+            prompt_id: profile.prompt_id.into(),
+            policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
+            schema_sha256: format!("sha256:{}", sha256_hex(profile.schema.as_bytes())),
+            agentic_prompt_sha256: format!("sha256:{}", sha256_hex(profile.prompt.as_bytes())),
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
         };
@@ -882,6 +895,7 @@ impl<'a> Reviewer<'a> {
             .join("units")
             .join(format!("unit-{:03}", unit.id))
             .join("rounds.jsonl");
+        let profile = options.scope.unwrap_or_default().profile();
         round::submit_unit(
             self.provider,
             unit,
@@ -890,6 +904,7 @@ impl<'a> Reviewer<'a> {
             options.max_repairs,
             options.max_steps,
             Some(trace),
+            &profile,
         )
         .await
     }
@@ -1098,10 +1113,11 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
 /// The input fingerprint under an explicit domain tag, so a run that let the
 /// model read extra source can never collide with a finding set produced by an
 /// older generation of the tool.
-pub(crate) fn fingerprint_input_tagged(
+pub(crate) fn fingerprint_input_tagged_for(
     raw: &ReviewInput,
     policy: &Policy,
     tag: &str,
+    schema_text: &str,
 ) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(tag.as_bytes());
@@ -1110,7 +1126,7 @@ pub(crate) fn fingerprint_input_tagged(
     hasher.update(b"\0policy\0");
     hasher.update(serde_json::to_vec(policy)?);
     hasher.update(b"\0schema\0");
-    hasher.update(crate::validate::FINDING_SCHEMA.as_bytes());
+    hasher.update(schema_text.as_bytes());
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
@@ -1134,11 +1150,15 @@ fn workspace_fingerprint(files: &[SelectedFile]) -> Vec<u8> {
 /// SHA-256 of the policy source text, so a run recorded a hash that changes if
 /// the on-disk policy changes even when the parsed struct happens to match.
 pub fn policy_source_sha256(path: Option<&Path>) -> Result<String> {
+    policy_source_sha256_for(path, &ReviewScope::default().profile())
+}
+
+pub fn policy_source_sha256_for(path: Option<&Path>, profile: &ReviewProfile) -> Result<String> {
     let text = match path {
         Some(path) => {
             std::fs::read(path).with_context(|| format!("read policy {}", path.display()))?
         }
-        None => crate::policy::BUILTIN_POLICY.as_bytes().to_vec(),
+        None => profile.policy.as_bytes().to_vec(),
     };
     Ok(format!("sha256:{}", sha256_hex(&text)))
 }
@@ -1170,12 +1190,13 @@ pub fn rfc3339_utc(time: std::time::SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn validate_payload(
+fn validate_payload_for(
     payload: &Value,
     source: &dyn Source,
     diff_scope: Option<&DiffScope>,
+    schema_text: &str,
 ) -> Vec<String> {
-    let mut errors = match schema_errors(payload) {
+    let mut errors = match schema_errors_for(schema_text, payload) {
         Ok(errors) => errors,
         Err(error) => return vec![error.to_string()],
     };
@@ -1546,6 +1567,7 @@ mod tests {
         ReviewOptions {
             repo: repo.to_path_buf(),
             mode: ReviewMode::Repo,
+            scope: None,
             policy_path: None,
             output_dir: output.to_path_buf(),
             baseline_path: None,
@@ -1925,10 +1947,8 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let mut bad = valid_payload();
         bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
-        let provider = ScriptedProvider::new(vec![Ok(tool_round(
-            crate::providers::TOOL_NAME,
-            bad,
-        ))]);
+        let provider =
+            ScriptedProvider::new(vec![Ok(tool_round(crate::providers::TOOL_NAME, bad))]);
         let mut options = test_options(repo.path(), output.path());
         options.max_repairs = 0;
         let result = Reviewer::new(&provider).run(&options).await;
@@ -1995,27 +2015,27 @@ mod tests {
         let provider = ScriptedProvider::new(vec![Ok(tool_round(
             crate::providers::TOOL_NAME,
             json!({
-            "findings": [{
-                "pattern_id": "EH12",
-                "path": "payment.py",
-                "line_start": 2,
-                "line_end": 2,
-                "facts": {
-                    "failure_point": "unknown",
-                    "failure_effect": "unknown",
-                    "data_class": "unknown",
-                    "blast_radius": "unknown",
-                    "exposure": "unknown",
-                    "test_covers_path": "unknown",
-                    "observability": "neither",
-                    "recoverability": "unknown"
-                },
-                "evidence": [{"path": "payment.py", "line": 2, "quote": "    return \"exit — crash\""}],
-                "message": "context is erased",
-                "suggestion": null,
-                "confidence": 0.4
-            }]
-        }),
+                "findings": [{
+                    "pattern_id": "EH12",
+                    "path": "payment.py",
+                    "line_start": 2,
+                    "line_end": 2,
+                    "facts": {
+                        "failure_point": "unknown",
+                        "failure_effect": "unknown",
+                        "data_class": "unknown",
+                        "blast_radius": "unknown",
+                        "exposure": "unknown",
+                        "test_covers_path": "unknown",
+                        "observability": "neither",
+                        "recoverability": "unknown"
+                    },
+                    "evidence": [{"path": "payment.py", "line": 2, "quote": "    return \"exit — crash\""}],
+                    "message": "context is erased",
+                    "suggestion": null,
+                    "confidence": 0.4
+                }]
+            }),
         ))]);
         let outcome = Reviewer::new(&provider)
             .run(&test_options(repo.path(), output.path()))
@@ -2172,6 +2192,7 @@ mod tests {
         let options = ReviewOptions {
             repo: repo.path().to_path_buf(),
             mode: ReviewMode::Repo,
+            scope: None,
             policy_path: None,
             output_dir: output.path().to_path_buf(),
             baseline_path: None,
@@ -2754,7 +2775,9 @@ mod tests {
         }];
         let units = build_units(&selected, None, 0, 1_000).unwrap();
         assert_eq!(units.len(), 1);
-        assert!(units[0].inventory.contains("huge.py — whole file, 400 line(s)"));
+        assert!(units[0]
+            .inventory
+            .contains("huge.py — whole file, 400 line(s)"));
         // The inventory stays small even though the file does not.
         assert!(units[0].inventory.len() < 200);
     }
@@ -2979,11 +3002,7 @@ mod tests {
         )
         .unwrap();
         // The guard fired long before the 50-round budget and recorded why.
-        assert!(
-            provider.round_count() < 12,
-            "{}",
-            provider.round_count()
-        );
+        assert!(provider.round_count() < 12, "{}", provider.round_count());
         // One stall step for the nudge, one for the abort.
         assert_eq!(status["summary"]["stalls"], 2);
         let steps = status["attempts"].as_array().unwrap().last().unwrap()["agentic_steps"]

@@ -6,6 +6,7 @@ pub mod policy;
 pub mod providers;
 pub mod report;
 pub mod review;
+pub mod scope;
 pub mod source;
 pub mod validate;
 
@@ -15,6 +16,7 @@ pub use review::{
     DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, ReviewOptions,
     ReviewOutcome, Reviewer,
 };
+pub use scope::{ReviewProfile, ReviewScope};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BLOCKED: i32 = 1;

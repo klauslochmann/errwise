@@ -288,7 +288,8 @@ impl<'a> MultiReviewer<'a> {
             anyhow::bail!("all {runs} run(s) failed: {detail}");
         }
 
-        let policy = Policy::load(options.review.policy_path.as_deref())?;
+        let profile = options.review.scope.unwrap_or_default().profile();
+        let policy = Policy::load_profile(options.review.policy_path.as_deref(), &profile)?;
         let runs_total = outcomes.len();
         let (union_input, dedup_report, run_runs) = self
             .build_union(options, &outcomes, runs_total, &output)
@@ -315,8 +316,12 @@ impl<'a> MultiReviewer<'a> {
         // The union fingerprint carries the same domain tag as the runs it was
         // merged from, so a union and a single run over the same findings are
         // never mistaken for one and the same input.
-        let input_fingerprint =
-            super::fingerprint_input_tagged(&union_input, &policy, "errwise-agentic-input-v3")?;
+        let input_fingerprint = super::fingerprint_input_tagged_for(
+            &union_input,
+            &policy,
+            "errwise-agentic-input-v3",
+            profile.schema,
+        )?;
         let run = MultiRunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1871,8 +1876,7 @@ mod tests {
                 .filter_map(|message| message["tool_calls"].as_array().cloned())
                 .flatten()
                 .filter(|call| {
-                    call["function"]["name"].as_str()
-                        == Some(crate::providers::READ_FILE_TOOL_NAME)
+                    call["function"]["name"].as_str() == Some(crate::providers::READ_FILE_TOOL_NAME)
                 })
                 .filter_map(|call| {
                     let arguments: Value =
@@ -1996,6 +2000,7 @@ mod tests {
             review: ReviewOptions {
                 repo: repo.to_path_buf(),
                 mode: ReviewMode::Repo,
+                scope: None,
                 policy_path: None,
                 output_dir: output.to_path_buf(),
                 baseline_path: None,
@@ -2031,7 +2036,12 @@ mod tests {
             vec![],
         );
         let outcome = MultiReviewer::new(&provider)
-            .run(&multi_options(repo.path(), output.path(), 2, DedupMode::Off))
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Off,
+            ))
             .await
             .unwrap();
         // Dedup is off, so both runs' findings survive side by side.

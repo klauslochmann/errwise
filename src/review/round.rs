@@ -30,10 +30,11 @@ use crate::providers::{
     extract_any_tool_call, ProviderError, ProviderErrorKind, ReviewProvider, LIST_FILES_TOOL_NAME,
     READ_FILE_TOOL_NAME, SEARCH_TOOL_NAME, TOOL_NAME,
 };
+use crate::scope::ReviewProfile;
 use crate::source::Source;
 use crate::validate::DiffScope;
 
-use super::{validate_payload, AgenticStep, Unit, UnitAttempt, UnitFailure, UnitSuccess};
+use super::{validate_payload_for, AgenticStep, Unit, UnitAttempt, UnitFailure, UnitSuccess};
 
 /// Largest line range one `read_file` may return.
 const MAX_READ_LINES: usize = 400;
@@ -85,6 +86,7 @@ const ABORT_OUTCOME: &str = "agentic_abort";
 ///
 /// The caller owns the unit, the source and the artifacts; this function owns
 /// the loop and nothing else.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn submit_unit(
     provider: &dyn ReviewProvider,
     unit: &Unit,
@@ -93,6 +95,7 @@ pub(super) async fn submit_unit(
     max_repairs: usize,
     max_steps: usize,
     trace: Option<std::path::PathBuf>,
+    profile: &ReviewProfile,
 ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
     if let Some(path) = &trace {
         if let Some(parent) = path.parent() {
@@ -121,13 +124,14 @@ pub(super) async fn submit_unit(
         soft_nudges: 0,
         transport_retries: 0,
         trace,
+        profile: *profile,
         unit: unit.id,
         last_round: std::time::Instant::now(),
     };
     // The conversation starts with the inventory, not with the source. Every
     // round after that is appended as it happens.
     let mut messages = vec![
-        json!({"role": "system", "content": crate::providers::REVIEW_SYSTEM_PROMPT}),
+        json!({"role": "system", "content": profile.prompt}),
         json!({"role": "user", "content": unit.inventory}),
     ];
 
@@ -200,6 +204,10 @@ struct State {
     trace: Option<std::path::PathBuf>,
     /// Which unit this state belongs to, for the round trace.
     unit: usize,
+    /// The scope this unit runs under. Copied into State so the round
+    /// functions can validate and call the provider with the same profile
+    /// without threading it through every signature.
+    profile: ReviewProfile,
     /// When the previous round was recorded, for the per-round duration.
     last_round: std::time::Instant,
 }
@@ -433,7 +441,10 @@ async fn run_round(
     }
     state.last_new_lines = 0;
 
-    let completion = match provider.review_round(messages).await {
+    let completion = match provider
+        .review_round_with_profile(messages, &state.profile)
+        .await
+    {
         Ok(completion) => completion,
         Err(error) => return provider_error_round(state, messages, error),
     };
@@ -947,7 +958,12 @@ fn submission_round(
     arguments: Value,
 ) -> Round {
     let mut errors = unread_citations(&arguments, &state.read_paths);
-    errors.extend(validate_payload(&arguments, source, diff_scope));
+    errors.extend(validate_payload_for(
+        &arguments,
+        source,
+        diff_scope,
+        state.profile.schema,
+    ));
     let outcome = if errors.is_empty() {
         "valid"
     } else {
@@ -1540,10 +1556,9 @@ mod tests {
                 "fake"
             }
         }
-        let error = futures_lite_block_on(OnlyReview.submit_contract(
-            &crate::providers::dedup_contract().unwrap(),
-            "u",
-        ))
+        let error = futures_lite_block_on(
+            OnlyReview.submit_contract(&crate::providers::dedup_contract().unwrap(), "u"),
+        )
         .unwrap_err();
         assert!(error.message.contains("does not support the"));
     }
@@ -1637,6 +1652,7 @@ mod tests {
     #[test]
     fn compaction_elides_old_results_but_keeps_the_recent_ones() {
         let mut state = State {
+            profile: crate::scope::ReviewScope::default().profile(),
             attempts: Vec::new(),
             usage: Vec::new(),
             models: Vec::new(),
@@ -1709,6 +1725,7 @@ mod tests {
     #[test]
     fn a_stall_is_nudged_once_and_then_fails() {
         let mut state = State {
+            profile: crate::scope::ReviewScope::default().profile(),
             attempts: Vec::new(),
             usage: Vec::new(),
             models: Vec::new(),

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Synthetic error-handling cases with known labels. Generated against the committed fixtures; see docs/gym.md.",
+  "description": "Seeded error-handling and reliability cases with known labels. See docs/gym.md.",
   "cases": [
     {
       "id": "cfg-read-default",
@@ -9,7 +9,10 @@
       "line_end": 18,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A missing/unreadable config silently becomes the default configuration."
+      "note": "A missing/unreadable config silently becomes the default configuration.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-parse-default",
@@ -18,7 +21,10 @@
       "line_end": 19,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Malformed configuration silently starts the service with defaults."
+      "note": "Malformed configuration silently starts the service with defaults.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-save-ignored",
@@ -27,7 +33,10 @@
       "line_end": 24,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "The save reports success even when the write failed."
+      "note": "The save reports success even when the write failed.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-audit-ignored",
@@ -36,7 +45,10 @@
       "line_end": 29,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "The audit record is silently lost and the caller sees success."
+      "note": "The audit record is silently lost and the caller sees success.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-perms-ignored",
@@ -45,7 +57,10 @@
       "line_end": 35,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "Permission change failure is discarded and Ok is returned."
+      "note": "Permission change failure is discarded and Ok is returned.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-allowlist-read",
@@ -54,7 +69,10 @@
       "line_end": 42,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "A read failure becomes an empty allowlist."
+      "note": "A read failure becomes an empty allowlist.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-allowlist-parse",
@@ -63,7 +81,10 @@
       "line_end": 44,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Invalid allowlist JSON silently becomes an empty allowlist."
+      "note": "Invalid allowlist JSON silently becomes an empty allowlist.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-backup-default",
@@ -72,7 +93,10 @@
       "line_end": 49,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Any failure in both reads silently becomes an empty dataset."
+      "note": "Any failure in both reads silently becomes an empty dataset.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-warn-best-effort",
@@ -81,7 +105,10 @@
       "line_end": 56,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Diagnostic output is explicitly best-effort."
+      "note": "Diagnostic output is explicitly best-effort.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-port-default",
@@ -90,7 +117,10 @@
       "line_end": 65,
       "kind": "benign",
       "pattern_id": null,
-      "note": "An absent or malformed PORT documents a default."
+      "note": "An absent or malformed PORT documents a default.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "cfg-temp-cleanup",
@@ -99,7 +129,10 @@
       "line_end": 71,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Removing an already finished attempt's leftover is best-effort."
+      "note": "Removing an already finished attempt's leftover is best-effort.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-title-panic",
@@ -108,7 +141,10 @@
       "line_end": 44,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A recoverable network failure panics the caller."
+      "note": "A recoverable network failure panics the caller.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-json-null",
@@ -117,7 +153,10 @@
       "line_end": 52,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Malformed API response silently becomes JSON null."
+      "note": "Malformed API response silently becomes JSON null.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-retry-status",
@@ -126,7 +165,10 @@
       "line_end": 64,
       "kind": "defect",
       "pattern_id": "EH09",
-      "note": "Permanent HTTP failures are retried and the final status is discarded."
+      "note": "Permanent HTTP failures are retried and the final status is discarded.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-empty-on-error",
@@ -135,7 +177,10 @@
       "line_end": 73,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "A transport failure is reported as a successful empty result."
+      "note": "A transport failure is reported as a successful empty result.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-download-status",
@@ -144,7 +189,10 @@
       "line_end": 78,
       "kind": "defect",
       "pattern_id": "EH06",
-      "note": "An HTTP error body is downloaded as if it were the requested file."
+      "note": "An HTTP error body is downloaded as if it were the requested file.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-download-panic",
@@ -153,7 +201,10 @@
       "line_end": 79,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A local write failure panics after a successful download."
+      "note": "A local write failure panics after a successful download.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-event-ignored",
@@ -162,7 +213,10 @@
       "line_end": 84,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "Event delivery failure is completely invisible."
+      "note": "Event delivery failure is completely invisible.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-log-and-ok",
@@ -171,7 +225,10 @@
       "line_end": 94,
       "kind": "defect",
       "pattern_id": "EH10",
-      "note": "The caller is told the delivery succeeded after only logging the failure."
+      "note": "The caller is told the delivery succeeded after only logging the failure.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-cleanup-ignored",
@@ -180,7 +237,10 @@
       "line_end": 101,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "A failed archive cleanup is silently lost."
+      "note": "A failed archive cleanup is silently lost.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-cache-miss",
@@ -189,7 +249,10 @@
       "line_end": 109,
       "kind": "benign",
       "pattern_id": null,
-      "note": "A cache miss or cache failure is an expected fallback path."
+      "note": "A cache miss or cache failure is an expected fallback path.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "http-partial-cleanup",
@@ -198,7 +261,10 @@
       "line_end": 124,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Cleanup after an aborted transfer is best-effort."
+      "note": "Cleanup after an aborted transfer is best-effort.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-clear-ignored",
@@ -207,7 +273,10 @@
       "line_end": 69,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "Session cleanup reports success without deleting anything."
+      "note": "Session cleanup reports success without deleting anything.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-list-read-empty",
@@ -216,7 +285,10 @@
       "line_end": 75,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "A database query failure becomes an empty user list."
+      "note": "A database query failure becomes an empty user list.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-query-panic",
@@ -225,7 +297,10 @@
       "line_end": 79,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A query failure panics the caller."
+      "note": "A query failure panics the caller.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-row-errors-dropped",
@@ -234,7 +309,10 @@
       "line_end": 80,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "Rows with decoding errors silently disappear from the result."
+      "note": "Rows with decoding errors silently disappear from the result.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-find-none",
@@ -243,7 +321,10 @@
       "line_end": 89,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A database failure is indistinguishable from a missing user."
+      "note": "A database failure is indistinguishable from a missing user.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-optional-erases",
@@ -252,7 +333,10 @@
       "line_end": 98,
       "kind": "defect",
       "pattern_id": "EH12",
-      "note": "The OptionalRow helper erases any database error by turning Err into Ok(None)."
+      "note": "The OptionalRow helper erases any database error by turning Err into Ok(None).",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-commit-ignored",
@@ -261,7 +345,10 @@
       "line_end": 103,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "The order is reported as committed even when the commit failed."
+      "note": "The order is reported as committed even when the commit failed.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-migrate-logged",
@@ -270,7 +357,10 @@
       "line_end": 111,
       "kind": "defect",
       "pattern_id": "EH10",
-      "note": "A failed migration is logged but startup continues."
+      "note": "A failed migration is logged but startup continues.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-copy-zero",
@@ -279,7 +369,10 @@
       "line_end": 115,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A failed backup is reported as a successful zero-byte copy."
+      "note": "A failed backup is reported as a successful zero-byte copy.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-count-zero",
@@ -288,7 +381,10 @@
       "line_end": 124,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A bad column or absent row becomes a user count of zero."
+      "note": "A bad column or absent row becomes a user count of zero.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-rollback-quiet",
@@ -297,7 +393,10 @@
       "line_end": 120,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Rollback after an already decided outcome is best-effort."
+      "note": "Rollback after an already decided outcome is best-effort.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-scratch-clear",
@@ -306,7 +405,10 @@
       "line_end": 130,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Disposable scratch rows are rebuilt on the next start."
+      "note": "Disposable scratch rows are rebuilt on the next start.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-checkpoint",
@@ -315,7 +417,10 @@
       "line_end": 135,
       "kind": "benign",
       "pattern_id": null,
-      "note": "A skipped checkpoint is logged and the next checkpoint retries."
+      "note": "A skipped checkpoint is logged and the next checkpoint retries.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "db-stale-lock",
@@ -324,7 +429,10 @@
       "line_end": 140,
       "kind": "benign",
       "pattern_id": null,
-      "note": "A stale lock may already be gone; cleanup is best-effort."
+      "note": "A stale lock may already be gone; cleanup is best-effort.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-recv-panic",
@@ -333,7 +441,10 @@
       "line_end": 12,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A closed channel panics the worker."
+      "note": "A closed channel panics the worker.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-join-panic",
@@ -342,7 +453,10 @@
       "line_end": 17,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A worker panic is re-raised in the caller."
+      "note": "A worker panic is re-raised in the caller.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-send-lost",
@@ -351,7 +465,10 @@
       "line_end": 22,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "A full or disconnected queue silently loses the job."
+      "note": "A full or disconnected queue silently loses the job.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-process-lost",
@@ -360,7 +477,10 @@
       "line_end": 31,
       "kind": "defect",
       "pattern_id": "EH01",
-      "note": "The job result is discarded and the run loop reports success."
+      "note": "The job result is discarded and the run loop reports success.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-decode-default",
@@ -369,7 +489,10 @@
       "line_end": 35,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A malformed job becomes message id zero."
+      "note": "A malformed job becomes message id zero.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-create-panic",
@@ -378,7 +501,10 @@
       "line_end": 45,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "An output-path failure panics the worker."
+      "note": "An output-path failure panics the worker.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-batch-swallow",
@@ -387,7 +513,10 @@
       "line_end": 56,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "Every failed job in the batch is silently discarded."
+      "note": "Every failed job in the batch is silently discarded.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-listener-ping",
@@ -396,7 +525,10 @@
       "line_end": 62,
       "kind": "benign",
       "pattern_id": null,
-      "note": "The worker polls regardless; the notification is an optimisation."
+      "note": "The worker polls regardless; the notification is an optimisation.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-child-kill",
@@ -405,7 +537,10 @@
       "line_end": 67,
       "kind": "benign",
       "pattern_id": null,
-      "note": "The child may already have exited."
+      "note": "The child may already have exited.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "work-metrics-flush",
@@ -414,7 +549,10 @@
       "line_end": 72,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Metrics are diagnostic and the failure is observed in the log."
+      "note": "Metrics are diagnostic and the failure is observed in the log.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-parse-panic",
@@ -423,7 +561,10 @@
       "line_end": 30,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "Malformed request JSON panics the handler."
+      "note": "Malformed request JSON panics the handler.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-current-user-default",
@@ -432,7 +573,10 @@
       "line_end": 35,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A database outage becomes a valid default user."
+      "note": "A database outage becomes a valid default user.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-signature-ignored",
@@ -441,7 +585,10 @@
       "line_end": 50,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "Webhook signature verification is ignored and the request accepted."
+      "note": "Webhook signature verification is ignored and the request accepted.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-audit-logged",
@@ -450,7 +597,10 @@
       "line_end": 72,
       "kind": "defect",
       "pattern_id": "EH10",
-      "note": "An audit write failure still returns success to the request."
+      "note": "An audit write failure still returns success to the request.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-encode-panic",
@@ -459,7 +609,10 @@
       "line_end": 78,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "Serialization failure panics instead of reaching the error response."
+      "note": "Serialization failure panics instead of reaching the error response.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-rate-limit",
@@ -468,7 +621,10 @@
       "line_end": 83,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Invalid limiter configuration grants unlimited permits."
+      "note": "Invalid limiter configuration grants unlimited permits.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-user-agent",
@@ -477,7 +633,10 @@
       "line_end": 61,
       "kind": "benign",
       "pattern_id": null,
-      "note": "A missing or non-UTF-8 user agent is expected and harmless."
+      "note": "A missing or non-UTF-8 user agent is expected and harmless.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-broadcast",
@@ -486,7 +645,10 @@
       "line_end": 89,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Subscribers come and go; the event is also persisted."
+      "note": "Subscribers come and go; the event is also persisted.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-lossy-log",
@@ -495,7 +657,10 @@
       "line_end": 94,
       "kind": "benign",
       "pattern_id": null,
-      "note": "The lossy conversion is explicitly only for a display line."
+      "note": "The lossy conversion is explicitly only for a display line.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "api-health-bool",
@@ -504,7 +669,10 @@
       "line_end": 99,
       "kind": "benign",
       "pattern_id": null,
-      "note": "A health endpoint intentionally exposes only a boolean."
+      "note": "A health endpoint intentionally exposes only a boolean.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-cents-zero",
@@ -513,7 +681,10 @@
       "line_end": 7,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Invalid monetary input becomes a valid zero amount."
+      "note": "Invalid monetary input becomes a valid zero amount.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-lines-dropped",
@@ -522,7 +693,10 @@
       "line_end": 19,
       "kind": "defect",
       "pattern_id": "EH02",
-      "note": "Malformed records silently disappear from the import."
+      "note": "Malformed records silently disappear from the import.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-token-default",
@@ -531,7 +705,10 @@
       "line_end": 25,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "An invalid token silently becomes an empty token."
+      "note": "An invalid token silently becomes an empty token.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-clock-epoch",
@@ -540,7 +717,10 @@
       "line_end": 39,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A pre-epoch clock silently produces a zero timestamp."
+      "note": "A pre-epoch clock silently produces a zero timestamp.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-bind-any",
@@ -549,7 +729,10 @@
       "line_end": 46,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "Invalid bind configuration exposes the service on every interface."
+      "note": "Invalid bind configuration exposes the service on every interface.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-assignment-panic",
@@ -558,7 +741,10 @@
       "line_end": 51,
       "kind": "defect",
       "pattern_id": "EH07",
-      "note": "A malformed config line panics the parser."
+      "note": "A malformed config line panics the parser.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-checksum-zero",
@@ -567,7 +753,10 @@
       "line_end": 63,
       "kind": "defect",
       "pattern_id": "EH03",
-      "note": "A checksum failure becomes a checksum of zero."
+      "note": "A checksum failure becomes a checksum of zero.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-timeout-default",
@@ -576,7 +765,10 @@
       "line_end": 72,
       "kind": "benign",
       "pattern_id": null,
-      "note": "The documented timeout default is intentional."
+      "note": "The documented timeout default is intentional.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-display-lossy",
@@ -585,7 +777,10 @@
       "line_end": 78,
       "kind": "benign",
       "pattern_id": null,
-      "note": "The conversion is explicitly for display only."
+      "note": "The conversion is explicitly for display only.",
+      "not_applicable": [
+        "reliability"
+      ]
     },
     {
       "id": "parse-saturating-total",
@@ -594,7 +789,142 @@
       "line_end": 83,
       "kind": "benign",
       "pattern_id": null,
-      "note": "Saturation is the documented overflow behaviour."
+      "note": "Saturation is the documented overflow behaviour.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "rel-retry-charge",
+      "path": "src/reliability.rs",
+      "line_start": 47,
+      "line_end": 49,
+      "kind": "defect",
+      "pattern_id": "RE13",
+      "note": "A retried charge can take payment more than once; no idempotency key or deduplication is visible.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-idempotent-charge",
+      "path": "src/reliability.rs",
+      "line_start": 55,
+      "line_end": 60,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The idempotency key is part of the operation's visible interface.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-fetch-no-deadline",
+      "path": "src/reliability.rs",
+      "line_start": 64,
+      "line_end": 65,
+      "kind": "defect",
+      "pattern_id": "RE14",
+      "note": "An outbound request has no visible timeout or cancellation path.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-fetch-deadline",
+      "path": "src/reliability.rs",
+      "line_start": 68,
+      "line_end": 70,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The client applies a ten-second deadline to the request.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-collect-unbounded",
+      "path": "src/reliability.rs",
+      "line_start": 81,
+      "line_end": 83,
+      "kind": "defect",
+      "pattern_id": "RE15",
+      "note": "The accumulator grows with all input pages and has no size bound.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-collect-bounded",
+      "path": "src/reliability.rs",
+      "line_start": 87,
+      "line_end": 90,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The accumulator stops at the caller's explicit limit.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-retry-forever",
+      "path": "src/reliability.rs",
+      "line_start": 97,
+      "line_end": 98,
+      "kind": "defect",
+      "pattern_id": "RE15",
+      "note": "The retry loop has no attempt budget or other exit condition.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-retry-budget",
+      "path": "src/reliability.rs",
+      "line_start": 107,
+      "line_end": 109,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The operation has a fixed three-attempt budget.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-counter-race",
+      "path": "src/reliability.rs",
+      "line_start": 122,
+      "line_end": 124,
+      "kind": "defect",
+      "pattern_id": "RE16",
+      "note": "The counter mutation has no synchronisation although the type is used as shared state.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-counter-lock",
+      "path": "src/reliability.rs",
+      "line_start": 118,
+      "line_end": 119,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The mutation is protected by the mutex.",
+      "not_applicable": [
+        "error-handling"
+      ]
+    },
+    {
+      "id": "rel-cache-lock",
+      "path": "src/reliability.rs",
+      "line_start": 129,
+      "line_end": 130,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The cache lookup holds the mutex for the read.",
+      "not_applicable": [
+        "error-handling"
+      ]
     }
   ]
 }

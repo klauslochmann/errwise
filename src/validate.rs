@@ -7,6 +7,9 @@ use crate::model::{Finding, ReviewInput};
 use crate::source::{safe_relative_path, Source, WorktreeSource};
 
 pub const FINDING_SCHEMA: &str = include_str!("../schemas/findings.schema.json");
+pub const RELIABILITY_FINDING_SCHEMA: &str =
+    include_str!("../schemas/findings-reliability.schema.json");
+pub const ALL_FINDING_SCHEMA: &str = include_str!("../schemas/findings-all.schema.json");
 pub const DEDUP_SCHEMA: &str = include_str!("../schemas/dedup.schema.json");
 
 /// Validate a value against an embedded JSON schema and return the violations
@@ -23,7 +26,14 @@ pub fn schema_violations(schema_text: &str, value: &Value) -> Result<Vec<String>
 }
 
 pub fn schema_errors(value: &Value) -> Result<Vec<String>> {
-    schema_violations(FINDING_SCHEMA, value)
+    schema_errors_for(FINDING_SCHEMA, value)
+}
+
+/// Validate against the schema of the selected review scope. The default
+/// `schema_errors` remains the error-handling contract for callers that do not
+/// run a model review.
+pub fn schema_errors_for(schema_text: &str, value: &Value) -> Result<Vec<String>> {
+    schema_violations(schema_text, value)
 }
 
 pub fn dedup_schema_errors(value: &Value) -> Result<Vec<String>> {
@@ -291,8 +301,12 @@ pub fn parse_input(value: &Value) -> Result<ReviewInput> {
 }
 
 pub fn read_input(path: &Path) -> Result<ReviewInput> {
+    read_input_for(path, FINDING_SCHEMA)
+}
+
+pub fn read_input_for(path: &Path, schema_text: &str) -> Result<ReviewInput> {
     let value = crate::policy::load_json_value(path)?;
-    let errors = schema_errors(&value)?;
+    let errors = schema_errors_for(schema_text, &value)?;
     if !errors.is_empty() {
         anyhow::bail!(
             "finding schema validation failed:\n  {}",

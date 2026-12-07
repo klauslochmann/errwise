@@ -2,8 +2,9 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, build_request_for, build_review_request, endpoint, extract_tool_payload, http_client,
-    Completion, ProviderError, ReviewProvider, SamplingOptions, ToolContract,
+    api_key, build_request_for, build_review_request_for_profile, endpoint, extract_tool_payload,
+    http_client, Completion, ProviderError, ReviewProfile, ReviewProvider, ReviewScope,
+    SamplingOptions, ToolContract,
 };
 use crate::model::ProviderKind;
 
@@ -99,9 +100,23 @@ impl OpenAiCompatible {
     /// request. Errwise sends no completion cap, so this guards against the
     /// provider's own default, not ours.
     async fn review_round_inner(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
-        let body =
-            build_review_request(self.kind, &self.model, messages, Some(&self.sampling))
-                .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        self.review_round_with_profile_inner(messages, &ReviewScope::default().profile())
+            .await
+    }
+
+    async fn review_round_with_profile_inner(
+        &self,
+        messages: &[Value],
+        profile: &ReviewProfile,
+    ) -> Result<Completion, ProviderError> {
+        let body = build_review_request_for_profile(
+            self.kind,
+            &self.model,
+            messages,
+            Some(&self.sampling),
+            profile,
+        )
+        .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
         let (status, text) = self.post_raw(body).await?;
         if !status.is_success() {
             return Err(ProviderError::http(status.as_u16(), text));
@@ -187,6 +202,15 @@ impl ReviewProvider for OpenAiCompatible {
 
     async fn review_round(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
         self.review_round_inner(messages).await
+    }
+
+    async fn review_round_with_profile(
+        &self,
+        messages: &[Value],
+        profile: &ReviewProfile,
+    ) -> Result<Completion, ProviderError> {
+        self.review_round_with_profile_inner(messages, profile)
+            .await
     }
 
     fn name(&self) -> &'static str {

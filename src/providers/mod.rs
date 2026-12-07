@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::model::ProviderKind;
+use crate::scope::{ReviewProfile, ReviewScope};
 use crate::validate::FINDING_SCHEMA;
 
 pub const TOOL_NAME: &str = "submit_findings";
@@ -28,6 +29,8 @@ pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
 pub const READ_FILE_TOOL_NAME: &str = "read_file";
 pub const LIST_FILES_TOOL_NAME: &str = "list_files";
 pub const SEARCH_TOOL_NAME: &str = "search";
+/// The default error-handling prompt. Kept under this name because older
+/// callers and tests use it; scope-specific code goes through `ReviewProfile`.
 pub const REVIEW_SYSTEM_PROMPT: &str = include_str!("../../prompts/review.md");
 pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
 pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
@@ -305,6 +308,18 @@ pub trait ReviewProvider: Send + Sync {
     /// legitimately offers more than one tool.
     async fn review_round(&self, messages: &[Value]) -> Result<Completion, ProviderError>;
 
+    /// Run one review round under the selected scope. The default keeps the
+    /// historical provider contract for test doubles and external
+    /// implementations; the HTTP provider overrides it so the request carries
+    /// the scope's prompt and submission schema.
+    async fn review_round_with_profile(
+        &self,
+        messages: &[Value],
+        _profile: &ReviewProfile,
+    ) -> Result<Completion, ProviderError> {
+        self.review_round(messages).await
+    }
+
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
 
@@ -326,7 +341,11 @@ pub trait ReviewProvider: Send + Sync {
 }
 
 pub fn tool_parameters() -> Result<Value> {
-    schema_parameters(FINDING_SCHEMA)
+    tool_parameters_for(FINDING_SCHEMA)
+}
+
+pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
+    schema_parameters(schema_text)
 }
 
 /// Strip the documentation-only keys from an embedded JSON schema so it can be
@@ -356,11 +375,26 @@ pub struct ToolContract {
 }
 
 pub fn findings_contract() -> Result<ToolContract> {
+    findings_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn findings_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
+    let description = match profile.scope {
+        ReviewScope::ErrorHandling => {
+            "Submit evidence-backed error-handling findings. Never assign severity."
+        }
+        ReviewScope::Reliability => {
+            "Submit evidence-backed reliability findings. Never assign severity."
+        }
+        ReviewScope::All => {
+            "Submit evidence-backed error-handling and reliability findings. Never assign severity."
+        }
+    };
     Ok(ToolContract {
-        system_prompt: REVIEW_SYSTEM_PROMPT,
+        system_prompt: profile.prompt,
         tool_name: TOOL_NAME,
-        description: "Submit evidence-backed error-handling findings. Never assign severity.",
-        parameters: tool_parameters()?,
+        description,
+        parameters: tool_parameters_for(profile.schema)?,
     })
 }
 
@@ -374,8 +408,12 @@ pub fn dedup_contract() -> Result<ToolContract> {
 }
 
 pub fn read_file_contract() -> Result<ToolContract> {
+    read_file_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
-        system_prompt: REVIEW_SYSTEM_PROMPT,
+        system_prompt: profile.prompt,
         tool_name: READ_FILE_TOOL_NAME,
         description: "Read a line range of one file that belongs to the current review unit.",
         parameters: schema_parameters(READ_FILE_SCHEMA)?,
@@ -383,8 +421,12 @@ pub fn read_file_contract() -> Result<ToolContract> {
 }
 
 pub fn list_files_contract() -> Result<ToolContract> {
+    list_files_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
-        system_prompt: REVIEW_SYSTEM_PROMPT,
+        system_prompt: profile.prompt,
         tool_name: LIST_FILES_TOOL_NAME,
         description: "List the files of the current review unit that match a glob.",
         parameters: schema_parameters(LIST_FILES_SCHEMA)?,
@@ -392,8 +434,12 @@ pub fn list_files_contract() -> Result<ToolContract> {
 }
 
 pub fn search_contract() -> Result<ToolContract> {
+    search_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
-        system_prompt: REVIEW_SYSTEM_PROMPT,
+        system_prompt: profile.prompt,
         tool_name: SEARCH_TOOL_NAME,
         description: "Search the files of the current review unit for a literal substring and \
                       return the matching lines with their numbers.",
@@ -405,11 +451,15 @@ pub fn search_contract() -> Result<ToolContract> {
 /// searching the unit, plus the submission tool. The model chooses; nothing else
 /// is reachable from this request.
 pub fn review_tools() -> Result<Value> {
-    let submission = findings_contract()?;
+    review_tools_for(&ReviewScope::default().profile())
+}
+
+pub fn review_tools_for(profile: &ReviewProfile) -> Result<Value> {
+    let submission = findings_contract_for(profile)?;
     Ok(json!([
-        tool_definition(&read_file_contract()?),
-        tool_definition(&list_files_contract()?),
-        tool_definition(&search_contract()?),
+        tool_definition(&read_file_contract_for(profile)?),
+        tool_definition(&list_files_contract_for(profile)?),
+        tool_definition(&search_contract_for(profile)?),
         tool_definition(&submission),
     ]))
 }
@@ -641,10 +691,26 @@ pub fn build_review_request(
     messages: &[Value],
     sampling: Option<&SamplingOptions>,
 ) -> Result<Value> {
+    build_review_request_for_profile(
+        kind,
+        model,
+        messages,
+        sampling,
+        &ReviewScope::default().profile(),
+    )
+}
+
+pub fn build_review_request_for_profile(
+    kind: ProviderKind,
+    model: &str,
+    messages: &[Value],
+    sampling: Option<&SamplingOptions>,
+    profile: &ReviewProfile,
+) -> Result<Value> {
     let mut request = json!({
         "model": model,
         "messages": messages,
-        "tools": review_tools()?,
+        "tools": review_tools_for(profile)?,
         "tool_choice": "required",
         "parallel_tool_calls": false,
     });
@@ -680,14 +746,8 @@ mod tests {
     #[test]
     fn the_submission_contract_is_forced_and_strict() {
         let contract = findings_contract().unwrap();
-        let request = build_request_for(
-            ProviderKind::Openai,
-            "gpt-test",
-            &contract,
-            "u",
-            None,
-        )
-        .unwrap();
+        let request =
+            build_request_for(ProviderKind::Openai, "gpt-test", &contract, "u", None).unwrap();
         assert_eq!(request["tool_choice"]["function"]["name"], TOOL_NAME);
         assert_eq!(request["tools"][0]["function"]["strict"], true);
         assert_eq!(
@@ -929,15 +989,14 @@ mod tests {
             provider_slug: Some("cohere".into()),
             reasoning_enabled: None,
         };
-        let request =
-            build_request_for(
-                ProviderKind::Openai,
-                "gpt-test",
-                &findings_contract().unwrap(),
-                "u",
-                Some(&sampling),
-            )
-            .unwrap();
+        let request = build_request_for(
+            ProviderKind::Openai,
+            "gpt-test",
+            &findings_contract().unwrap(),
+            "u",
+            Some(&sampling),
+        )
+        .unwrap();
         assert_eq!(request["temperature"], 0.3);
         assert!(request.get("provider").is_none());
         assert!(request.get("reasoning").is_none());
@@ -1037,5 +1096,34 @@ mod tests {
         assert_eq!(error.kind, ProviderErrorKind::HttpStatus);
         assert_eq!(error.http_status, Some(429));
         assert_eq!(error.response_text.as_deref(), Some("rate limited"));
+    }
+}
+
+#[cfg(test)]
+mod reliability_schema_tests {
+    use super::*;
+
+    #[test]
+    fn finding_schema_accepts_all_reliability_patterns() {
+        let schema = tool_parameters_for(ReviewScope::All.profile().schema).unwrap();
+        let patterns = schema
+            .pointer("/definitions/finding/properties/pattern_id/enum")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        for pattern in ["EH01", "EH12", "RE13", "RE14", "RE15", "RE16"] {
+            assert!(patterns.iter().any(|value| value == pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn review_prompt_covers_every_pattern_and_rejects_absence_only_claims() {
+        let prompt = ReviewScope::All.profile().prompt;
+        for pattern in [
+            "EH01", "EH02", "EH03", "EH04", "EH05", "EH06", "EH07", "EH08", "EH09", "EH10", "EH11",
+            "EH12", "RE13", "RE14", "RE15", "RE16",
+        ] {
+            assert!(prompt.contains(pattern), "prompt is missing {pattern}");
+        }
+        assert!(prompt.contains("do not report the mere absence"));
     }
 }

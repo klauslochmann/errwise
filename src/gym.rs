@@ -1,8 +1,8 @@
-//! Errwise gym: a synthetic review target with known error-handling labels.
+//! Errwise gym: a synthetic review target with known error-handling and reliability labels.
 //!
 //! This is deliberately a benchmark, not a lint test. The fixture files under
 //! `tests/fixtures/gym/src/` contain both seeded defects and benign error
-//! handling, and `cases.json` says which is which. The bench reproduces the
+//! handling and reliability, and `cases.json` says which is which. The bench reproduces the
 //! only question the historical campaigns could not answer: how many findings
 //! are real, and how many real defects are missed?
 
@@ -15,14 +15,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::ScoredReport;
 use crate::review::{
-    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer,
-    ReviewMode, ReviewOptions, Reviewer,
+    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
+    ReviewOptions, Reviewer,
 };
+use crate::scope::ReviewScope;
 
 pub const DEFAULT_CASES: &str = include_str!("../tests/fixtures/gym/cases.json");
 pub const DEFAULT_POLICY: &str = include_str!("../policies/default.yaml");
 const FIXTURE_FILES: &[(&str, &str)] = &[
-    ("src/api.rs", include_str!("../tests/fixtures/gym/src/api.rs")),
+    (
+        "src/api.rs",
+        include_str!("../tests/fixtures/gym/src/api.rs"),
+    ),
     (
         "src/config_loader.rs",
         include_str!("../tests/fixtures/gym/src/config_loader.rs"),
@@ -35,7 +39,14 @@ const FIXTURE_FILES: &[(&str, &str)] = &[
         "src/parse_utils.rs",
         include_str!("../tests/fixtures/gym/src/parse_utils.rs"),
     ),
-    ("src/store.rs", include_str!("../tests/fixtures/gym/src/store.rs")),
+    (
+        "src/reliability.rs",
+        include_str!("../tests/fixtures/gym/src/reliability.rs"),
+    ),
+    (
+        "src/store.rs",
+        include_str!("../tests/fixtures/gym/src/store.rs"),
+    ),
     (
         "src/worker.rs",
         include_str!("../tests/fixtures/gym/src/worker.rs"),
@@ -70,6 +81,18 @@ pub struct Case {
     pub pattern_id: Option<String>,
     #[serde(default)]
     pub note: String,
+    /// Scopes for which this case is not a valid target or false-positive
+    /// check. The corpus stays one file; each scope only grades its own
+    /// vocabulary, so an EH run is not penalised for missing RE cases and a
+    /// reliability run is not penalised for missing EH cases.
+    #[serde(default)]
+    pub not_applicable: Vec<ReviewScope>,
+}
+
+impl Case {
+    pub fn applies_to(&self, scope: ReviewScope) -> bool {
+        !self.not_applicable.contains(&scope)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +136,10 @@ impl Cases {
                 bail!("defect case {} has no expected pattern_id", case.id);
             }
             if case.kind == CaseKind::Benign && case.pattern_id.is_some() {
-                bail!("benign case {} must not have an expected pattern_id", case.id);
+                bail!(
+                    "benign case {} must not have an expected pattern_id",
+                    case.id
+                );
             }
         }
         Ok(())
@@ -135,8 +161,11 @@ impl Cases {
 /// gym prepares its own instead of pointing at the Errwise work tree (which
 /// would review the fixture *and* the whole project).
 pub fn prepare_repo(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("create gym repo {}", dir.display()))?;
+    prepare_repo_for_scope(dir, ReviewScope::default())
+}
+
+pub fn prepare_repo_for_scope(dir: &Path, scope: ReviewScope) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create gym repo {}", dir.display()))?;
     let git = |args: &[&str]| -> Result<()> {
         let status = Command::new("git")
             .arg("-C")
@@ -161,14 +190,18 @@ pub fn prepare_repo(dir: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&path, text)
-            .with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     }
     std::fs::write(dir.join("cases.json"), DEFAULT_CASES)?;
-    std::fs::write(dir.join("policy.yaml"), DEFAULT_POLICY)?;
+    std::fs::write(dir.join("policy.yaml"), scope.profile().policy)?;
     if fresh {
         git(&["add", "."])?;
-        git(&["commit", "-q", "-m", "gym fixture: seeded error handling"])?;
+        git(&[
+            "commit",
+            "-q",
+            "-m",
+            "gym fixture: seeded error handling and reliability",
+        ])?;
     }
     Ok(())
 }
@@ -229,6 +262,9 @@ pub struct GymMetrics {
 pub struct GymReport {
     pub policy: String,
     pub policy_version: String,
+    /// Scope that was graded; `all` grades every case.
+    #[serde(default = "default_gym_scope")]
+    pub scope: String,
     pub cases_total: usize,
     pub defects_total: usize,
     pub benign_total: usize,
@@ -240,8 +276,19 @@ pub struct GymReport {
     pub cases: Vec<CaseOutcome>,
 }
 
-fn overlaps(path_a: &str, start_a: usize, end_a: usize, path_b: &str, start_b: usize, end_b: usize) -> bool {
+fn overlaps(
+    path_a: &str,
+    start_a: usize,
+    end_a: usize,
+    path_b: &str,
+    start_b: usize,
+    end_b: usize,
+) -> bool {
     path_a == path_b && start_a <= end_b && start_b <= end_a
+}
+
+fn default_gym_scope() -> String {
+    ReviewScope::All.as_str().into()
 }
 
 fn ratio(numerator: usize, denominator: usize) -> f64 {
@@ -259,6 +306,33 @@ fn ratio(numerator: usize, denominator: usize) -> f64 {
 /// be reported at a different line of the same expression. The patterns are
 /// scored separately, as a stricter diagnostic.
 pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
+    score_report_for_scope(cases, report, ReviewScope::All)
+}
+
+/// Grade only the cases that apply to the selected scope. A finding on a case
+/// marked `not_applicable` is reported as unscored, never as a true or false
+/// positive: the scope was not asked to find it.
+pub fn score_report_for_scope(
+    cases: &Cases,
+    report: &ScoredReport,
+    scope: ReviewScope,
+) -> GymReport {
+    let applicable = Cases {
+        version: cases.version,
+        description: cases.description.clone(),
+        cases: cases
+            .cases
+            .iter()
+            .filter(|case| case.applies_to(scope))
+            .cloned()
+            .collect(),
+    };
+    let mut graded = score_report_inner(&applicable, report);
+    graded.scope = scope.as_str().into();
+    graded
+}
+
+fn score_report_inner(cases: &Cases, report: &ScoredReport) -> GymReport {
     let mut outcomes = Vec::with_capacity(cases.cases.len());
     let mut false_positives = Vec::new();
     let mut false_negatives = Vec::new();
@@ -294,9 +368,7 @@ pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
         let detected = !hits.is_empty();
         let pattern_match = match (&case.pattern_id, case.kind) {
             (Some(expected), CaseKind::Defect) => {
-                let matched = hits
-                    .iter()
-                    .any(|hit| hit.pattern_id == expected.as_str());
+                let matched = hits.iter().any(|hit| hit.pattern_id == expected.as_str());
                 if matched {
                     pattern_hits += 1;
                 }
@@ -365,7 +437,10 @@ pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
         }
     }
     let precision = ratio(defect_findings, defect_findings + benign_findings);
-    let recall = ratio(true_positive_cases, true_positive_cases + false_negative_cases);
+    let recall = ratio(
+        true_positive_cases,
+        true_positive_cases + false_negative_cases,
+    );
     let f1 = if precision + recall == 0.0 {
         0.0
     } else {
@@ -375,6 +450,7 @@ pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
     GymReport {
         policy: report.policy.clone(),
         policy_version: report.policy_version.clone(),
+        scope: ReviewScope::All.as_str().into(),
         cases_total: cases.cases.len(),
         defects_total: true_positive_cases + false_negative_cases,
         benign_total: true_negative_cases + false_positive_cases,
@@ -418,6 +494,8 @@ pub struct GymRunOptions {
     pub repo_dir: PathBuf,
     pub output_dir: PathBuf,
     pub cases_path: Option<PathBuf>,
+    /// Scope to review and score. `None` uses the stable default.
+    pub scope: Option<crate::scope::ReviewScope>,
     pub provider: crate::model::ProviderKind,
     pub model: String,
     pub temperature: Option<f64>,
@@ -431,7 +509,8 @@ pub struct GymRunOptions {
 }
 
 pub async fn run(options: GymRunOptions) -> Result<GymReport> {
-    prepare_repo(&options.repo_dir)?;
+    let scope = options.scope.unwrap_or_default();
+    prepare_repo_for_scope(&options.repo_dir, scope)?;
     let cases = Cases::load(options.cases_path.as_deref())?;
     let sampling = crate::providers::SamplingOptions {
         temperature: options.temperature,
@@ -443,6 +522,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
     let review_options = ReviewOptions {
         repo: options.repo_dir,
         mode: ReviewMode::Repo,
+        scope: options.scope,
         policy_path: None,
         output_dir: options.output_dir,
         baseline_path: None,
@@ -476,7 +556,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
             .await?
             .report
     };
-    Ok(score_report(&cases, &scored))
+    Ok(score_report_for_scope(&cases, &scored, scope))
 }
 
 /// Human-readable summary of one gym run.
@@ -484,8 +564,12 @@ pub fn render_summary(report: &GymReport) -> String {
     let metrics = &report.metrics;
     let mut out = String::new();
     out.push_str(&format!(
-        "Errwise gym · policy {} v{} · {} seeded defects, {} benign cases\n",
-        report.policy, report.policy_version, report.defects_total, report.benign_total
+        "Errwise gym · scope {} · policy {} v{} · {} seeded defects, {} benign cases\n",
+        report.scope,
+        report.policy,
+        report.policy_version,
+        report.defects_total,
+        report.benign_total
     ));
     out.push_str(&format!(
         "findings: {} ({} on seeded defects, {} on benign, {} outside known cases)\n",
@@ -510,12 +594,21 @@ pub fn render_summary(report: &GymReport) -> String {
         for case in &report.false_positives {
             out.push_str(&format!(
                 "  {} {}:{}-{} — {}\n",
-                case.id, case.path, case.line_start, case.line_end, case.expected_pattern.as_deref().unwrap_or("")
+                case.id,
+                case.path,
+                case.line_start,
+                case.line_end,
+                case.expected_pattern.as_deref().unwrap_or("")
             ));
             for hit in &case.hits {
                 out.push_str(&format!(
                     "    {}: {} {} at {}:{}-{}\n",
-                    hit.pattern_id, hit.priority, hit.finding_id, case.path, case.line_start, case.line_end
+                    hit.pattern_id,
+                    hit.priority,
+                    hit.finding_id,
+                    case.path,
+                    case.line_start,
+                    case.line_end
                 ));
             }
         }
@@ -558,7 +651,7 @@ mod tests {
     fn scored(findings: Vec<ScoredFinding>) -> ScoredReport {
         ScoredReport {
             policy: "error-handling".into(),
-            policy_version: "0.1.0".into(),
+            policy_version: "0.2.0".into(),
             findings,
         }
     }
@@ -598,9 +691,9 @@ mod tests {
     fn bundled_cases_are_valid_and_balanced() {
         let cases = Cases::parse(DEFAULT_CASES).unwrap();
         let (defects, benign) = cases.counts();
-        assert_eq!(defects, 47);
-        assert_eq!(benign, 19);
-        assert_eq!(defects + benign, 66);
+        assert_eq!(defects, 52);
+        assert_eq!(benign, 25);
+        assert_eq!(defects + benign, 77);
     }
 
     #[test]
@@ -637,12 +730,31 @@ mod tests {
                 "log::",
                 "Err(error)",
                 "Err(_) =>",
+                "for _attempt",
+                "loop {",
+                "reqwest::get",
+                ".lock()",
+                "Vec::new()",
+                "counter.value",
+                ".is_ok()",
+                "idempotency_key",
+                ".timeout(",
+                "unsafe",
+                "fetch_add",
             ]
             .iter()
             .any(|needle| selected.contains(needle));
-            assert!(suspicious, "{} has no error-handling shape", case.id);
+            assert!(
+                suspicious,
+                "{} has no reviewable failure or reliability shape",
+                case.id
+            );
             if let Some(expected) = &case.pattern_id {
-                assert!(expected.starts_with("EH"), "{}: {expected}", case.id);
+                assert!(
+                    expected.starts_with("EH") || expected.starts_with("RE"),
+                    "{}: {expected}",
+                    case.id
+                );
             }
         }
     }

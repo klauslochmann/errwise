@@ -1,7 +1,7 @@
 //! Configuration loading for the example service.
 //!
 //! The fixtures in this directory are data for the Errwise gym. They are not
-//! compiled and are intentionally allowed to contain error-handling defects.
+//! compiled and are intentionally allowed to contain error-handling and reliability defects.
 
 use std::env;
 use std::fs;

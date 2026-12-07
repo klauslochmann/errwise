@@ -6,7 +6,7 @@ use crate::model::{Priority, ScoredFinding, ScoredReport};
 pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
     let mut out = String::new();
     let counts = report.counts();
-    let _ = writeln!(out, "## Errwise error-handling review");
+    let _ = writeln!(out, "## Errwise error-handling and reliability review");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -32,7 +32,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
     }
     if report.findings.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "No error-handling findings.");
+        let _ = writeln!(out, "No error-handling or reliability findings.");
         return out;
     }
     for priority in [Priority::P0, Priority::P1, Priority::P2, Priority::P3] {

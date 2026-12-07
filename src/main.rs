@@ -12,15 +12,16 @@ use errwise::review::{
     default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
     ReviewOptions, Reviewer,
 };
-use errwise::validate::{read_input, schema_errors, semantic_errors};
+use errwise::scope::ReviewScope;
+use errwise::validate::semantic_errors;
 use errwise::{EXIT_BLOCKED, EXIT_ERROR, EXIT_OK};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "errwise",
     version,
-    about = "Evidence-backed error-handling review with deterministic priorities",
-    long_about = "Errwise extracts error-handling findings with an LLM and assigns P0-P3 in deterministic code.\nThe model never chooses severity. Invalid submissions never pass silently."
+    about = "Evidence-backed error-handling and reliability review with deterministic priorities",
+    long_about = "Errwise extracts error-handling and reliability findings with an LLM and assigns P0-P3 in deterministic code.\nThe model never chooses severity. Invalid submissions never pass silently."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -62,6 +63,12 @@ enum GymCommand {
         /// Directory of the git repository to create.
         #[arg(long, default_value = ".errwise-gym/repo")]
         repo_dir: PathBuf,
+        /// Review profile; writes the matching policy into the gym.
+        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+        scope: ReviewScope,
+        /// Known-answer cases; defaults to the bundled corpus.
+        #[arg(long)]
+        cases: Option<PathBuf>,
     },
     /// Review the gym and score it against the known answers.
     Run(GymRunArgs),
@@ -80,6 +87,9 @@ struct GymRunArgs {
     /// Known-answer cases; defaults to the bundled corpus.
     #[arg(long)]
     cases: Option<PathBuf>,
+    /// Review profile to run and score.
+    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+    scope: ReviewScope,
     /// Provider.
     #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
     provider: ProviderKind,
@@ -120,6 +130,11 @@ struct GymScoreArgs {
     /// Known-answer cases; defaults to the bundled corpus.
     #[arg(long)]
     cases: Option<PathBuf>,
+    /// Review profile used to score cases and validate raw findings.
+    /// Defaults to `all` because an existing report may contain both
+    /// vocabularies; choose a narrower scope to grade only its cases.
+    #[arg(long, value_enum, default_value_t = ReviewScope::All)]
+    scope: ReviewScope,
     /// Policy used when the input is a raw findings file.
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -147,7 +162,11 @@ struct ReviewArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Policy YAML; defaults to the built-in error-handling policy.
+    /// Review profile: error-handling (default), reliability, or all.
+    /// Selects prompt, submission schema and built-in policy together.
+    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+    scope: ReviewScope,
+    /// Policy YAML; defaults to the built-in policy of the selected scope.
     #[arg(long)]
     policy: Option<PathBuf>,
     /// Output directory for JSON, Markdown and SARIF artifacts.
@@ -228,9 +247,12 @@ struct ReviewArgs {
 
 #[derive(Debug, Args)]
 struct ScoreArgs {
-    /// findings.raw.json or any JSON matching the finding schema.
+    /// findings.raw.json or any JSON matching the selected scope's schema.
     #[arg(long)]
     input: PathBuf,
+    /// Review profile used for schema validation and the built-in policy.
+    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+    scope: ReviewScope,
     #[arg(long)]
     policy: Option<PathBuf>,
     #[arg(long)]
@@ -247,6 +269,9 @@ struct ScoreArgs {
 struct ValidateArgs {
     #[arg(long)]
     input: PathBuf,
+    /// Review profile whose schema the submission must satisfy.
+    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+    scope: ReviewScope,
     /// Git repository used to verify paths, lines and quotes.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -259,11 +284,17 @@ struct ValidateArgs {
 enum PolicyCommand {
     /// Parse and validate a policy.
     Check {
-        /// Policy file; built-in policy when omitted.
+        /// Policy file; built-in policy of the selected scope when omitted.
         path: Option<PathBuf>,
+        /// Review profile whose built-in policy is used when no path is given.
+        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+        scope: ReviewScope,
     },
-    /// Print the built-in policy.
-    ShowBuiltin,
+    /// Print the built-in policy of the selected scope.
+    ShowBuiltin {
+        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+        scope: ReviewScope,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,6 +305,9 @@ enum BaselineCommand {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Review profile whose schema the input must satisfy.
+        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+        scope: ReviewScope,
     },
 }
 
@@ -366,6 +400,7 @@ async fn run(cli: Cli) -> Result<i32> {
             let options = ReviewOptions {
                 repo: args.repo,
                 mode: review_mode,
+                scope: Some(args.scope),
                 policy_path: args.policy,
                 output_dir: args.output.clone(),
                 baseline_path: args.baseline,
@@ -438,8 +473,9 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(outcome.run.exit_code)
         }
         Command::Score(args) => {
-            let input = read_input(&args.input)?;
-            let policy = Policy::load(args.policy.as_deref())?;
+            let profile = args.scope.profile();
+            let input = errwise::validate::read_input_for(&args.input, profile.schema)?;
+            let policy = Policy::load_profile(args.policy.as_deref(), &profile)?;
             let mut report = policy.score(&input);
             if let Some(path) = &args.baseline {
                 let baseline = Baseline::load(path)?;
@@ -469,7 +505,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::Validate(args) => {
             let value = errwise::policy::load_json_value(&args.input)?;
-            let errors = schema_errors(&value)?;
+            let errors = errwise::validate::schema_errors_for(args.scope.profile().schema, &value)?;
             if !errors.is_empty() {
                 for error in &errors {
                     eprintln!("schema: {error}");
@@ -499,8 +535,8 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Command::Policy { command } => match command {
-            PolicyCommand::Check { path } => {
-                let policy = Policy::load(path.as_deref())?;
+            PolicyCommand::Check { path, scope } => {
+                let policy = Policy::load_profile(path.as_deref(), &scope.profile())?;
                 println!(
                     "errwise: policy {} v{} valid ({} rules)",
                     policy.policy,
@@ -509,19 +545,33 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
                 Ok(EXIT_OK)
             }
-            PolicyCommand::ShowBuiltin => {
-                print!("{}", errwise::policy::BUILTIN_POLICY);
+            PolicyCommand::ShowBuiltin { scope } => {
+                print!("{}", scope.profile().policy);
                 Ok(EXIT_OK)
             }
         },
         Command::Gym { command } => match command {
-            GymCommand::Prepare { repo_dir } => {
-                errwise::gym::prepare_repo(&repo_dir)?;
-                let cases = errwise::gym::Cases::load(None)?;
-                let (defects, benign) = cases.counts();
+            GymCommand::Prepare {
+                repo_dir,
+                scope,
+                cases,
+            } => {
+                errwise::gym::prepare_repo_for_scope(&repo_dir, scope)?;
+                let cases = errwise::gym::Cases::load(cases.as_deref())?;
+                let applicable: Vec<_> = cases
+                    .cases
+                    .iter()
+                    .filter(|case| case.applies_to(scope))
+                    .collect();
+                let defects = applicable
+                    .iter()
+                    .filter(|case| case.kind == errwise::gym::CaseKind::Defect)
+                    .count();
+                let benign = applicable.len() - defects;
                 println!(
-                    "errwise: gym prepared in {} ({defects} seeded defects, {benign} benign cases)",
-                    repo_dir.display()
+                    "errwise: gym prepared in {} (scope {}, {defects} seeded defects, {benign} benign cases)",
+                    repo_dir.display(),
+                    scope.as_str()
                 );
                 Ok(EXIT_OK)
             }
@@ -530,6 +580,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     repo_dir: args.repo_dir,
                     output_dir: args.output.clone(),
                     cases_path: args.cases,
+                    scope: Some(args.scope),
                     provider: args.provider,
                     model: args.model,
                     temperature: args.temperature,
@@ -558,18 +609,22 @@ async fn run(cli: Cli) -> Result<i32> {
                 // A scored report has the policy next to the findings; a raw
                 // findings file has only the `findings` array. Looking at the
                 // first finding does not work for an empty report.
-                let is_scored = value.get("policy").and_then(|policy| policy.as_str()).is_some()
+                let is_scored = value
+                    .get("policy")
+                    .and_then(|policy| policy.as_str())
+                    .is_some()
                     && value
                         .get("policy_version")
                         .and_then(|version| version.as_str())
                         .is_some();
+                let profile = args.scope.profile();
                 let scored = if is_scored {
                     serde_json::from_value(value).context("deserialize scored findings")?
                 } else {
-                    let input = read_input(&args.input)?;
-                    Policy::load(args.policy.as_deref())?.score(&input)
+                    let input = errwise::validate::read_input_for(&args.input, profile.schema)?;
+                    Policy::load_profile(args.policy.as_deref(), &profile)?.score(&input)
                 };
-                let report = errwise::gym::score_report(&cases, &scored);
+                let report = errwise::gym::score_report_for_scope(&cases, &scored, args.scope);
                 std::fs::create_dir_all(&args.output)?;
                 write_json(&args.output.join("gym.json"), &report)?;
                 std::fs::write(
@@ -581,8 +636,12 @@ async fn run(cli: Cli) -> Result<i32> {
             }
         },
         Command::Baseline { command } => match command {
-            BaselineCommand::Create { input, output } => {
-                let input = read_input(&input)?;
+            BaselineCommand::Create {
+                input,
+                output,
+                scope,
+            } => {
+                let input = errwise::validate::read_input_for(&input, scope.profile().schema)?;
                 let baseline = Baseline::from_input(&input);
                 if let Some(parent) = output.parent() {
                     std::fs::create_dir_all(parent)?;

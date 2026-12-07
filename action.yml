@@ -1,5 +1,5 @@
 name: Errwise
-description: Evidence-backed error-handling review with deterministic priorities
+description: Evidence-backed error-handling and reliability review with deterministic priorities
 author: Errwise contributors
 branding:
   icon: alert-triangle
@@ -28,8 +28,12 @@ inputs:
   api-key:
     description: API key for the selected provider
     required: true
+  scope:
+    description: Review profile (error-handling, reliability, all)
+    required: false
+    default: error-handling
   policy:
-    description: Optional policy YAML path
+    description: Optional policy YAML path; defaults to the selected scope's policy
     required: false
     default: ""
   baseline:
@@ -148,6 +152,7 @@ runs:
         INPUT_BASE: ${{ inputs.base }}
         INPUT_HEAD: ${{ inputs.head }}
         INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_SCOPE: ${{ inputs.scope }}
         INPUT_POLICY: ${{ inputs.policy }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_BASELINE_AWARE: ${{ inputs.baseline-aware }}
@@ -164,8 +169,9 @@ runs:
         set -uo pipefail
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
         case "$INPUT_PROVIDER" in openai|openrouter) ;; *) echo "provider must be openai or openrouter" >&2; exit 2 ;; esac
+        case "$INPUT_SCOPE" in error-handling|reliability|all) ;; *) echo "scope must be error-handling, reliability or all" >&2; exit 2 ;; esac
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
-          --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
+          --scope "$INPUT_SCOPE" --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
           --max-units "$INPUT_MAX_UNITS" --max-unit-chars "$INPUT_MAX_UNIT_CHARS"
           --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES"
           --runs "$INPUT_RUNS")
