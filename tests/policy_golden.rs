@@ -268,7 +268,11 @@ fn all_policy_keeps_reliability_rules_behind_eh_boundaries() {
 
 #[test]
 fn readme_cites_the_reliability_sources() {
-    let readme = std::fs::read_to_string("README.md").unwrap();
+    // A Windows checkout has CRLF line endings; compare on normalized text so
+    // the multi-line citations below match on every platform.
+    let readme = std::fs::read_to_string("README.md")
+        .unwrap()
+        .replace("\r\n", "\n");
     for source in [
         "https://arxiv.org/abs/2308.05014v2",
         "https://doi.org/10.48550/arXiv.2308.05014",

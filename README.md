@@ -8,13 +8,12 @@ The model extracts findings and evidence; a versioned policy assigns P0–P3 in
 deterministic Rust code. Results are written as Markdown, JSON and SARIF, with
 CI-friendly exit codes. GitHub Copilot and MCP are not required.
 
-> **Early technical preview:** v0.1.0 is the first release. The CLI is the
+> **Early technical preview:** v0.2.0 is the second release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
 >
-> **Version note:** no release ships the scope profiles, the gym or the
-> tool-using review loop documented here; `v0.1.0` predates them and its CLI and
-> action do not accept `--scope`. Build from source from a checkout of this
-> revision until the next release.
+> **Version note:** scope profiles, the gym and the tool-using review loop are
+> part of v0.2.0. `v0.1.0` predates them and its CLI and action do not accept
+> `--scope`; pin `v0.2.0` or build from source from a checkout of this revision.
 
 ## What a finding looks like
 
@@ -371,7 +370,7 @@ runs a review and exposes its exit code. A workflow example is in
 [`.github/workflows/review-example.yml`](.github/workflows/review-example.yml):
 
 ```yaml
-      - uses: klauslochmann/errwise@v0.1.0
+      - uses: klauslochmann/errwise@v0.2.0
         with:
           mode: diff
           base: ${{ github.event.pull_request.base.sha }}
@@ -387,9 +386,9 @@ The action also accepts `scope` (`error-handling`, `reliability`, `all`) and
 and built-in policy. `errwise-version` defaults to `latest`; pin a tag for
 reproducibility. SARIF upload to code scanning needs `security-events: write`.
 
-The snippet above is the v0.1.0-compatible core. It does not include `scope`,
-which the v0.1.0 action does not know; use it with a release that includes the
-scope input, or pass `--scope` when running the CLI directly.
+The snippet above is the pre-scope core, without `scope`. With `v0.2.0` the
+`scope` input is available, so the same step can select the prompt, schema and
+built-in policy directly instead of passing `--scope` on the CLI.
 
 ## Privacy, cost and scope
 
