@@ -148,10 +148,12 @@ pub struct HealthCheck {
     pub endpoint: ProviderEndpoint,
     /// The API key variable and what could be said about it without printing it.
     pub api_key: ApiKeyReport,
-    /// The reasoning effort the probe sent, when it sent one. Reported because
-    /// an OpenAI model that reasons at its default refuses a function tool on
-    /// Chat Completions: without this field a passing probe does not tell the
-    /// reader whether a review would have passed.
+    /// The reasoning effort the probe sent, when it sent one, in the provider's
+    /// own spelling (`reasoning_effort` on OpenAI, `reasoning.effort` on
+    /// OpenRouter). Reported because on OpenAI a model that reasons at its
+    /// default refuses a function tool on Chat Completions: without this field
+    /// a passing probe does not tell the reader whether a review would have
+    /// passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Duration of the call in milliseconds, up to and including the failed ones.
@@ -545,13 +547,30 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         // review and must not cost like one.
         "max_tokens": 32
     });
-    // The probe carries the same reasoning effort a review would. Without it the
-    // probe answers a different question than the one that matters: an OpenAI
-    // model that reasons at its default refuses a function tool on Chat
-    // Completions, so a defaulted probe can fail while a review would have
-    // succeeded, or pass while every review round returns 400.
-    if let Some(effort) = &options.sampling.reasoning_effort {
-        body["reasoning_effort"] = json!(effort);
+    // The probe carries the same reasoning settings a review would, in the
+    // spelling the selected provider accepts. Without it the probe answers a
+    // different question than the one that matters: on OpenAI a model that
+    // reasons at its default refuses a function tool on Chat Completions, so a
+    // defaulted probe can fail while a review would have succeeded, or pass
+    // while every review round returns 400.
+    match options.kind {
+        ProviderKind::Openai => {
+            if let Some(effort) = &options.sampling.reasoning_effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
+        ProviderKind::Openrouter => {
+            let mut reasoning = serde_json::Map::new();
+            if let Some(effort) = &options.sampling.reasoning_effort {
+                reasoning.insert("effort".into(), json!(effort));
+            }
+            if let Some(enabled) = options.sampling.reasoning_enabled {
+                reasoning.insert("enabled".into(), json!(enabled));
+            }
+            if !reasoning.is_empty() {
+                body["reasoning"] = Value::Object(reasoning);
+            }
+        }
     }
 
     let response = match provider.post_health(body, options.timeout).await {

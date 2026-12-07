@@ -208,8 +208,9 @@ attempt already carries.
 record can tell the two generations apart), `max_steps`, `compact_at_tokens` and
 `agentic_prompt_sha256` in its environment block. It also records the sampling
 policy the run was held to — `temperature`, `provider_slug`, `reasoning_enabled`
-and, on the OpenAI provider, `reasoning_effort` (from `ERRWISE_REASONING_EFFORT`,
-`none` when `--no-reasoning` was given). The effort belongs there for the same
+and `reasoning_effort` (from `ERRWISE_REASONING_EFFORT` on the OpenAI provider or
+`ERRWISE_REASONING_EFFORT_OPENROUTER` on OpenRouter, written in each provider's
+own spelling and `none` when `--no-reasoning` was given on OpenAI). The effort belongs there for the same
 reason as the prompt digest: an OpenAI model that reasons at its default refuses
 a function tool call on Chat Completions, so a run at `effort: none` and a run at
 `effort: xhigh` are not two samples of the same experiment, and a comparison that

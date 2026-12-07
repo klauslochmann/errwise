@@ -670,7 +670,10 @@ fn an_invented_reasoning_effort_fails_before_any_request() {
 }
 
 #[test]
-fn an_openrouter_run_with_a_reasoning_effort_stops_before_the_request() {
+fn the_openai_effort_variable_on_an_openrouter_run_stops_before_the_request() {
+    // The two providers have separate variables. Setting the wrong one would
+    // otherwise be dropped in silence and the run would look pinned while it
+    // ran at the provider default.
     let output_dir = tempfile::tempdir().unwrap();
     let output = Command::new(bin())
         .args([
@@ -691,7 +694,51 @@ fn an_openrouter_run_with_a_reasoning_effort_stops_before_the_request() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("openai"), "{stderr}");
+    assert!(
+        stderr.contains("ERRWISE_REASONING_EFFORT_OPENROUTER"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_openrouter_effort_reaches_the_request_as_a_reasoning_object() {
+    // The same value the OpenAI path sends flat, written where OpenRouter reads
+    // it. A flat `reasoning_effort` there is an unknown parameter.
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openrouter",
+            "--model",
+            "openai/gpt-6-sol",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+        .env("ERRWISE_REASONING_EFFORT_OPENROUTER", "high")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(
+        body.contains("\"reasoning\":{\"effort\":\"high\"}"),
+        "{body}"
+    );
+    assert!(!body.contains("\"reasoning_effort\""), "{body}");
+    // And the record names the value that was used.
+    let text = std::fs::read_to_string(output_dir.path().join("run.json")).unwrap();
+    assert!(text.contains("\"reasoning_effort\": \"high\""), "{text}");
 }
 
 // ---------------------------------------------------------------------------
