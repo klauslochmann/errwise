@@ -8,8 +8,9 @@ pub use openai::OpenAiCompatible;
 use std::fmt;
 use std::time::Duration;
 
-use anyhow::Result;
-use serde::Serialize;
+use anyhow::{bail, Result};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::ProviderKind;
@@ -322,6 +323,13 @@ pub trait ReviewProvider: Send + Sync {
 
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
+
+    /// Endpoint and extra-header names of this provider, when it talks HTTP.
+    /// A test double or any other in-process provider returns `None`, so a run
+    /// record only ever claims an endpoint that was really used.
+    fn endpoint_record(&self) -> Option<&ProviderEndpoint> {
+        None
+    }
 
     /// Run one call under an explicit tool contract. Providers that only know
     /// the finding submission tool keep the default, which fails loudly rather
@@ -663,6 +671,19 @@ pub fn http_client() -> Result<reqwest::Client> {
         .map_err(Into::into)
 }
 
+/// The client a provider uses. Identical to `http_client`, except that the
+/// extra headers from the environment are installed as client defaults, so
+/// every call of the run carries them — review rounds, tool contracts and the
+/// dedup adjudication alike.
+pub fn http_client_for(kind: ProviderKind) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
+        .default_headers(extra_headers(kind)?)
+        .build()
+        .map_err(Into::into)
+}
+
 pub fn make_provider(
     kind: ProviderKind,
     model: String,
@@ -735,8 +756,184 @@ pub fn api_key(kind: ProviderKind) -> Result<String> {
     std::env::var(var).map_err(|_| anyhow::anyhow!("{var} is not set"))
 }
 
-pub fn endpoint(kind: ProviderKind) -> String {
-    std::env::var("ERRWISE_ENDPOINT").unwrap_or_else(|_| kind.default_endpoint().to_string())
+/// Generic endpoint override, used by every provider unless the
+/// provider-specific variable is set. Exists so a run can be pointed at a
+/// gateway, a proxy or a mock server without a code change.
+pub const ENDPOINT_ENV: &str = "ERRWISE_ENDPOINT";
+
+/// Generic extra-header variable. Value is a `;`-separated list of
+/// `Name: value` pairs, for example
+/// `ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'`.
+pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
+
+/// Read an environment variable, treating "set but not valid UTF-8" as an
+/// error instead of a silent fallback: a mistyped endpoint or header would
+/// otherwise send the review somewhere unintended without a word.
+fn env_value(name: &str) -> Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{name} is set but is not valid UTF-8")
+        }
+    }
+}
+
+/// The endpoint a run actually talks to, plus the *names* of the extra headers
+/// it sends. Recorded in `run.json`; header values are never recorded because
+/// they may be credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderEndpoint {
+    pub url: String,
+    /// `true` when the URL came from an environment variable rather than the
+    /// provider's built-in default.
+    #[serde(default)]
+    pub overridden: bool,
+    /// Lowercased header names, sorted, deduplicated. Never the values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_header_names: Vec<String>,
+}
+
+/// Resolve the endpoint for one provider. Precedence: the provider-specific
+/// variable, then the generic one, then the built-in default.
+pub fn endpoint(kind: ProviderKind) -> Result<ProviderEndpoint> {
+    resolve_endpoint(
+        kind,
+        env_value(kind.endpoint_env())?,
+        env_value(ENDPOINT_ENV)?,
+    )
+}
+
+/// The precedence rule of `endpoint`, without the environment, so it can be
+/// tested without racing on process-global variables.
+fn resolve_endpoint(
+    kind: ProviderKind,
+    specific: Option<String>,
+    generic: Option<String>,
+) -> Result<ProviderEndpoint> {
+    let (url, overridden) = match specific {
+        Some(url) => (url, true),
+        None => match generic {
+            Some(url) => (url, true),
+            None => (kind.default_endpoint().to_string(), false),
+        },
+    };
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        bail!(
+            "{} or {} is empty; unset it to use the built-in endpoint",
+            kind.endpoint_env(),
+            ENDPOINT_ENV
+        );
+    }
+    // Reject a typo here rather than at the first request: a URL that does not
+    // parse would otherwise be reported as a transport failure, which the loop
+    // is allowed to retry.
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|error| anyhow::anyhow!("endpoint {url:?} is not a valid URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!(
+            "endpoint {url:?} uses scheme {:?}; only http and https are supported",
+            parsed.scheme()
+        );
+    }
+    Ok(ProviderEndpoint {
+        url,
+        overridden,
+        extra_header_names: Vec::new(),
+    })
+}
+
+/// Parse one header list. The first colon separates name from value, so a value
+/// may contain colons (a URL, a timestamp, a bearer token). A trailing `;` is
+/// allowed; an empty item is skipped.
+fn parse_header_pairs(var: &str, spec: &str) -> Result<Vec<(HeaderName, HeaderValue)>> {
+    let mut pairs = Vec::new();
+    for (index, item) in spec.split(';').enumerate() {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let position = index + 1;
+        let Some((name, value)) = item.split_once(':') else {
+            bail!("{var}: entry {position} ({item:?}) has no ':' separating header name and value");
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("{var}: entry {position} has an empty header name");
+        }
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            anyhow::anyhow!("{var}: entry {position}: invalid header name: {error}")
+        })?;
+        let value = value.trim();
+        if value.is_empty() {
+            bail!(
+                "{var}: entry {position} ({}) has an empty value",
+                name.as_str()
+            );
+        }
+        let mut value = HeaderValue::from_str(value).map_err(|error| {
+            anyhow::anyhow!(
+                "{var}: entry {position} ({}): invalid header value: {error}",
+                name.as_str()
+            )
+        })?;
+        // Keep the value out of any `Debug` rendering of a request.
+        value.set_sensitive(true);
+        pairs.push((name, value));
+    }
+    Ok(pairs)
+}
+
+/// Extra headers to send with every provider call. The generic variable is
+/// applied first, the provider-specific one second, so for the same name the
+/// provider-specific value wins — a header can be set once and still be
+/// overridden for a single provider.
+pub fn extra_headers(kind: ProviderKind) -> Result<HeaderMap> {
+    resolve_extra_headers(
+        kind,
+        env_value(HEADERS_ENV)?,
+        env_value(kind.headers_env())?,
+    )
+}
+
+/// The merge rule of `extra_headers`, without the environment: the generic list
+/// first, the provider-specific one second, so the later value of a name wins.
+fn resolve_extra_headers(
+    kind: ProviderKind,
+    generic: Option<String>,
+    specific: Option<String>,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    for (var, spec) in [(HEADERS_ENV, generic), (kind.headers_env(), specific)] {
+        let Some(spec) = spec else {
+            continue;
+        };
+        for (name, value) in parse_header_pairs(var, &spec)? {
+            headers.insert(name, value);
+        }
+    }
+    Ok(headers)
+}
+
+/// The endpoint record for a run: URL, whether it was overridden, and the
+/// header names that will be sent. Values are deliberately not part of it.
+pub fn endpoint_record(kind: ProviderKind) -> Result<ProviderEndpoint> {
+    endpoint_record_from(endpoint(kind)?, extra_headers(kind)?)
+}
+
+fn endpoint_record_from(
+    mut record: ProviderEndpoint,
+    headers: HeaderMap,
+) -> Result<ProviderEndpoint> {
+    let mut names: Vec<String> = headers
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    record.extra_header_names = names;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -1125,5 +1322,145 @@ mod reliability_schema_tests {
             assert!(prompt.contains(pattern), "prompt is missing {pattern}");
         }
         assert!(prompt.contains("do not report the mere absence"));
+    }
+
+    // -- endpoint and extra headers ------------------------------------------
+
+    fn header_map(spec: &str) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = parse_header_pairs(HEADERS_ENV, spec)
+            .unwrap()
+            .into_iter()
+            .map(|(name, value)| {
+                assert!(value.is_sensitive(), "a configured value stays sensitive");
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[test]
+    fn the_provider_specific_endpoint_wins_over_the_generic_one() {
+        let record = resolve_endpoint(
+            ProviderKind::Openrouter,
+            Some("https://gateway.example/v1/chat/completions".into()),
+            Some("https://generic.example/v1/chat/completions".into()),
+        )
+        .unwrap();
+        assert_eq!(record.url, "https://gateway.example/v1/chat/completions");
+        assert!(record.overridden);
+
+        let record = resolve_endpoint(
+            ProviderKind::Openrouter,
+            None,
+            Some("https://g.example/v1".into()),
+        )
+        .unwrap();
+        assert_eq!(record.url, "https://g.example/v1");
+        assert!(record.overridden);
+    }
+
+    #[test]
+    fn without_an_override_the_built_in_endpoint_is_used() {
+        let record = resolve_endpoint(ProviderKind::Openai, None, None).unwrap();
+        assert_eq!(record.url, ProviderKind::Openai.default_endpoint());
+        assert!(!record.overridden);
+    }
+
+    #[test]
+    fn a_broken_endpoint_override_fails_instead_of_reaching_the_network() {
+        // Empty, unparsable and non-HTTP URLs are configuration errors, not
+        // transport failures: they must fail before a request is built.
+        for url in ["   ", "not a url", "ftp://example.invalid/v1"] {
+            let error = resolve_endpoint(ProviderKind::Openai, Some(url.into()), None).unwrap_err();
+            assert!(error.to_string().contains("endpoint"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_header_list_keeps_colons_inside_a_value_and_tolerates_whitespace() {
+        let pairs = header_map("  X-Api-Version : 2025-11-01 ;  X-Trace: a:b:c ;;");
+        assert_eq!(
+            pairs,
+            vec![
+                ("x-api-version".into(), "2025-11-01".into()),
+                ("x-trace".into(), "a:b:c".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_malformed_header_list_is_an_error_not_a_silent_drop() {
+        for spec in ["X-Trace", "X-Trace:", "  : value", "bad name: value"] {
+            let error = parse_header_pairs(HEADERS_ENV, spec).unwrap_err();
+            assert!(
+                error.to_string().contains(HEADERS_ENV),
+                "spec {spec:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_specific_header_replaces_the_generic_one_of_the_same_name() {
+        let headers = resolve_extra_headers(
+            ProviderKind::Openai,
+            Some("X-Api-Version: generic; X-Only-Generic: yes".into()),
+            Some("X-Api-Version: openai".into()),
+        )
+        .unwrap();
+        assert_eq!(headers.get("x-api-version").unwrap(), "openai");
+        assert_eq!(headers.get("x-only-generic").unwrap(), "yes");
+    }
+
+    #[test]
+    fn the_run_record_lists_header_names_but_never_values() {
+        let record = endpoint_record_from(
+            resolve_endpoint(
+                ProviderKind::Openai,
+                Some("https://gateway.example/v1/chat/completions".into()),
+                None,
+            )
+            .unwrap(),
+            resolve_extra_headers(
+                ProviderKind::Openai,
+                Some("X-Api-Version: 2025-11-01".into()),
+                Some("Authorization: Bearer secret; X-Trace: abc".into()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            record.extra_header_names,
+            vec!["authorization", "x-api-version", "x-trace"]
+        );
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(
+            !json.contains("secret") && !json.contains("abc"),
+            "run.json must not carry a header value: {json}"
+        );
+    }
+
+    #[test]
+    fn an_installer_never_sees_the_endpoint_variables() {
+        // The names are part of the public interface; a rename has to be a
+        // deliberate change, not an accident.
+        assert_eq!(ENDPOINT_ENV, "ERRWISE_ENDPOINT");
+        assert_eq!(HEADERS_ENV, "ERRWISE_HEADERS");
+        assert_eq!(
+            ProviderKind::Openai.endpoint_env(),
+            "ERRWISE_ENDPOINT_OPENAI"
+        );
+        assert_eq!(
+            ProviderKind::Openrouter.endpoint_env(),
+            "ERRWISE_ENDPOINT_OPENROUTER"
+        );
+        assert_eq!(ProviderKind::Openai.headers_env(), "ERRWISE_HEADERS_OPENAI");
+        assert_eq!(
+            ProviderKind::Openrouter.headers_env(),
+            "ERRWISE_HEADERS_OPENROUTER"
+        );
     }
 }

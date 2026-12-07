@@ -12,7 +12,9 @@ use crate::baseline::{Baseline, BaselineDiff};
 use crate::git::GitRepo;
 use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
 use crate::policy::Policy;
-use crate::providers::{ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions};
+use crate::providers::{
+    ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
+};
 use crate::scope::{ReviewProfile, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
@@ -143,6 +145,11 @@ pub struct RunEnvironment {
     pub agentic_prompt_sha256: String,
     pub policy_sha256: String,
     pub schema_sha256: String,
+    /// Endpoint the run actually talked to, whether it was overridden by an
+    /// environment variable, and the *names* of the extra headers that were
+    /// sent. Header values are never recorded: they may be credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_endpoint: Option<ProviderEndpoint>,
     pub started_at: String,
     pub finished_at: String,
 }
@@ -814,10 +821,11 @@ impl<'a> Reviewer<'a> {
             policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
             schema_sha256: format!("sha256:{}", sha256_hex(profile.schema.as_bytes())),
             agentic_prompt_sha256: format!("sha256:{}", sha256_hex(profile.prompt.as_bytes())),
+            provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
         };
-        let run = RunReport {
+        let mut run = RunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             status: "ok".into(),
@@ -846,6 +854,10 @@ impl<'a> Reviewer<'a> {
             input_fingerprint,
             environment,
         };
+        // Recorded after the run exists, from the provider that actually made
+        // the calls: a test double or an in-process provider has no endpoint,
+        // and then the field is omitted rather than invented.
+        run.environment.provider_endpoint = self.provider.endpoint_record().cloned();
         write_progress(
             options,
             mode_name,
