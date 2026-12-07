@@ -328,7 +328,10 @@ vocabulary. Raw findings are validated against the selected scope's schema, so
 a mixed raw report cannot be re-graded through a narrower scope — feed it
 `findings.scored.json`, or use `--scope all`. Scoring is offline and
 deterministic. See [docs/gym.md](docs/gym.md) for the corpus, matching rules
-and how to read the result.
+and how to read the result. A first two-model run on the bundled corpus —
+`gpt-6-sol` and `gpt-6-luna`, one run each, with the cost, token and miss data —
+is written up in
+[docs/gym-sol-luna.md](docs/gym-sol-luna.md).
 
 ## What Errwise detects
 
