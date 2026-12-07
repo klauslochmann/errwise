@@ -53,7 +53,7 @@ campaign directory.
 | Max steps per unit | 50 |
 | Fail-on | `P0,P1` |
 | Temperature, baseline | not set |
-| Reasoning effort | `high`, sent as `reasoning_effort` via a local patch (env variable) |
+| Reasoning effort | `high`, sent as `reasoning_effort` (`ERRWISE_REASONING_EFFORT`) |
 | Review units | 38 per run |
 
 The review prompt, schema and policy SHA-256 values are in `provenance.json` and match
@@ -180,8 +180,10 @@ Reading the numbers:
    neighbouring line ranges describing the same site are not merged. The script's figure is
    used throughout.
 6. **Reasoning not verifiable.** See section 4.
-7. **Local patch.** The reasoning setting required a small local change to the tool; the
-   setting is recorded only in `provenance.json`, not in `run.json`.
+7. **The effort is recorded outside the artifact.** `run.json` predates the
+   `reasoning_effort` field, so the value this campaign ran at is in `provenance.json`
+   only. A run.json from a build with `ERRWISE_REASONING_EFFORT` carries it next to
+   `temperature`, which is where a comparison needs it.
 
 ## 9. Artifacts
 
