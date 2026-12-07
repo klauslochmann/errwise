@@ -122,6 +122,11 @@ Termination:
 - A prose round is nudged once, then fails; a truncated round is nudged once,
   then fails.
 - A provider error is retried once (protocol retry), then fails the unit.
+- One OpenRouter routing refusal is handled below the review loop: a `404` that
+  says no endpoint advertises every parameter of the request is retried once
+  with `provider.require_parameters` off, because that filter can empty the pool
+  for a parameter the model never sees. A `404` for any other reason is not
+  retried.
 - The round budget, the read budget and the repeat check fail the unit with a
   message that names which limit was hit.
 - Past the context budget the oldest inspection results are replaced by a stub

@@ -445,6 +445,26 @@ unless you set it, so the provider default applies. `run.json` records the
 model, sampling parameters, provider slug, policy/schema/prompt hashes and
 repository head/tree.
 
+### OpenRouter parameter filtering
+
+An OpenRouter request carries `provider.require_parameters: true` by default:
+rather than let an endpoint silently ignore a parameter, errwise asks the router
+to keep only endpoints that advertise every parameter the request contains.
+
+That filter can empty the pool. Every `openai/gpt-6-sol` endpoint omits
+`temperature` and `parallel_tool_calls`, and errwise sends the latter always, so
+the router answered `404 No endpoints found that can handle the requested
+parameters` before any model saw the request. Nothing in that response names the
+parameter responsible.
+
+The client therefore retries once, without the filter, but only when the refusal
+is recognisably a routing refusal — the same 404 for a misspelled model is
+returned unchanged. The retry warns on stderr, because the run is no longer the
+one that was requested: the provider may now drop a parameter that was pinned.
+Pinning `--provider-slug` switches the filter off from the start, since routing
+is already decided and the filter could only reject the one endpoint that was
+asked for.
+
 ## Full repository scans and baselines
 
 ```sh

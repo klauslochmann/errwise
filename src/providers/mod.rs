@@ -620,10 +620,11 @@ pub fn build_request_for(
         }
         ProviderKind::Openrouter => {
             // `require_parameters` deliberates between a 404 and a silently
-            // dropped parameter. It is set here only as the pool-wide default:
-            // apply_sampling turns it off when the caller pins a single
-            // upstream, because then routing is already decided and the filter
-            // could only reject the one endpoint that was asked for.
+            // dropped parameter. It is set here as the pool-wide default and
+            // relaxed in two cases: when the caller pins a single upstream
+            // (routing is already decided, so the filter could only reject the
+            // one endpoint that was asked for), and by the client when the pool
+            // refuses the filter outright — see `post_with_fallback`.
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -631,6 +632,38 @@ pub fn build_request_for(
         }
     }
     Ok(request)
+}
+
+/// Whether this request asks OpenRouter to refuse any endpoint that does not
+/// advertise every parameter in it.
+pub fn requests_parameter_filter(body: &Value) -> bool {
+    body.pointer("/provider/require_parameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Switch the parameter filter off, leaving the rest of the `provider` block
+/// alone: a pinned upstream keeps its `only` and `allow_fallbacks`, so falling
+/// back does not turn a pinned run into an unpinned one.
+pub fn relax_parameter_filter(body: &mut Value) {
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.insert("require_parameters".into(), json!(false));
+    }
+}
+
+/// Whether a response body is OpenRouter's refusal to route because of the
+/// parameter filter, rather than a genuine "no such model".
+///
+/// The two arrive as the same 404 and only this distinction says whether
+/// retrying without the filter can help. The message is matched as well as
+/// `failed_routing_step`, because the step name is the part OpenRouter is more
+/// likely to keep stable and the prose the part a reader recognises.
+pub fn parameter_filter_rejected(body: &str) -> bool {
+    const MARKERS: [&str; 2] = [
+        "No endpoints found that can handle the requested parameters",
+        "Filter by Parameters",
+    ];
+    MARKERS.iter().any(|marker| body.contains(marker))
 }
 
 /// Sampling and routing controls that a stability experiment needs to hold
@@ -1304,6 +1337,43 @@ mod tests {
         // parameter we do not need.
         assert_eq!(request["provider"]["require_parameters"], false);
         assert_eq!(request["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn relaxing_the_parameter_filter_keeps_a_pinned_upstream() {
+        let mut request = json!({
+            "provider": {"require_parameters": true, "only": ["openai"], "allow_fallbacks": false}
+        });
+        assert!(requests_parameter_filter(&request));
+        relax_parameter_filter(&mut request);
+        assert_eq!(request["provider"]["require_parameters"], false);
+        // The pin is what the run asked for; only the filter may be dropped.
+        assert_eq!(request["provider"]["only"], serde_json::json!(["openai"]));
+        assert_eq!(request["provider"]["allow_fallbacks"], false);
+    }
+
+    #[test]
+    fn a_body_without_the_filter_is_left_alone() {
+        let mut request = json!({"model": "m"});
+        assert!(!requests_parameter_filter(&request));
+        relax_parameter_filter(&mut request);
+        assert!(request.get("provider").is_none());
+    }
+
+    #[test]
+    fn only_the_routing_refusal_counts_as_a_parameter_filter_rejection() {
+        assert!(parameter_filter_rejected(
+            r#"{"error":{"message":"No endpoints found that can handle the requested parameters."}}"#
+        ));
+        assert!(parameter_filter_rejected(
+            r#"{"error":{"metadata":{"failed_routing_step":"Filter by Parameters"}}}"#
+        ));
+        // A wrong model name is also a 404, and retrying it would only repeat
+        // the same request.
+        assert!(!parameter_filter_rejected(
+            r#"{"error":{"message":"openai/nope is not a valid model ID"}}"#
+        ));
+        assert!(!parameter_filter_rejected(""));
     }
 
     #[test]

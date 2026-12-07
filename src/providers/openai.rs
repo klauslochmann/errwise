@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     api_key, build_request_for, build_review_request_for_profile, debug_dir, extra_headers,
-    extract_tool_payload, http_client_for, insecure_tls, Completion, ProviderEndpoint,
-    ProviderError, ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
+    extract_tool_payload, http_client_for, insecure_tls, parameter_filter_rejected,
+    relax_parameter_filter, requests_parameter_filter, Completion, ProviderEndpoint, ProviderError,
+    ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
 };
 use crate::model::ProviderKind;
 use reqwest::header::HeaderMap;
@@ -111,6 +112,10 @@ pub struct OpenAiCompatible {
     /// Counter behind the dump file names, so a run's dumps are ordered and
     /// never overwrite each other.
     debug_seq: AtomicUsize,
+    /// Whether the parameter-filter warning has been printed. A review makes one
+    /// request per round, so warning every time would repeat the same sentence
+    /// fifty times in one run and bury the rounds it belongs to.
+    warned_parameter_filter: std::sync::atomic::AtomicBool,
 }
 
 impl OpenAiCompatible {
@@ -127,6 +132,7 @@ impl OpenAiCompatible {
             sampling,
             debug_dir: debug_dir()?,
             debug_seq: AtomicUsize::new(0),
+            warned_parameter_filter: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -191,9 +197,9 @@ impl OpenAiCompatible {
             profile,
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
-        let (status, text) = self.post_raw(body).await?;
+        let (status, text, sent) = self.post_raw_with_fallback(body, None).await?;
         if !status.is_success() {
-            return Err(ProviderError::http(status.as_u16(), text));
+            return Err(ProviderError::http(status.as_u16(), text).with_body(&sent));
         }
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
@@ -273,12 +279,57 @@ impl OpenAiCompatible {
         request
     }
 
-    async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
+    /// POST with a one-shot fallback for the parameter filter.
+    ///
+    /// OpenRouter rejects the whole pool when `require_parameters` is on and no
+    /// endpoint advertises every parameter in the request. That is a routing
+    /// refusal, not a bad request: every endpoint is filtered out before a model
+    /// sees anything. Models whose endpoints omit a parameter errwise sends
+    /// anyway — every gpt-6-sol endpoint omits `temperature` and
+    /// `parallel_tool_calls` — are unreachable this way, and until now the only
+    /// way through was to know that pinning an upstream happens to switch the
+    /// filter off.
+    ///
+    /// So: the same request once without the filter, and only when the provider
+    /// says that is what happened. A 404 for a misspelled model matches neither
+    /// marker and is returned unchanged. The retry is reported on stderr because
+    /// the run is no longer the one that was asked for: the provider may now
+    /// drop a parameter the caller pinned.
+    ///
+    /// Returns the body actually sent last, so a caller can record what the
+    /// accepted request looked like.
+    async fn post_raw_with_fallback(
+        &self,
+        body: Value,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(reqwest::StatusCode, String, Value), ProviderError> {
+        let sent = body.clone();
         let response = self
-            .send(body, None)
+            .send(body, timeout)
             .await
             .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
-        Ok((response.status, response.body))
+        if response.status.is_success()
+            || !requests_parameter_filter(&sent)
+            || !parameter_filter_rejected(&response.body)
+        {
+            return Ok((response.status, response.body, sent));
+        }
+        let mut relaxed = sent.clone();
+        relax_parameter_filter(&mut relaxed);
+        if !self.warned_parameter_filter.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "errwise: warning: {} refused the request because no endpoint advertises every \
+                 parameter it carries; retrying once per request with the parameter filter off, \
+                 so the provider may drop a parameter that was pinned. This is reported once \
+                 per run.",
+                self.endpoint
+            );
+        }
+        let response = self
+            .send(relaxed.clone(), timeout)
+            .await
+            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
+        Ok((response.status, response.body, relaxed))
     }
 
     /// One request, returned as it arrived: status, response headers and body,
@@ -376,12 +427,12 @@ impl OpenAiCompatible {
     }
 
     async fn post(&self, body: Value) -> Result<Value, ProviderError> {
-        let (status, text) = self.post_raw(body.clone()).await?;
+        let (status, text, sent) = self.post_raw_with_fallback(body, None).await?;
         if !status.is_success() {
-            return Err(ProviderError::http(status.as_u16(), text).with_body(&body));
+            return Err(ProviderError::http(status.as_u16(), text).with_body(&sent));
         }
         serde_json::from_str(&text)
-            .map_err(|error| ProviderError::invalid_json(text, error).with_body(&body))
+            .map_err(|error| ProviderError::invalid_json(text, error).with_body(&sent))
     }
 
     fn completion(value: Value, payload: Value, fallback_model: &str) -> Completion {
