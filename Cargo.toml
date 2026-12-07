@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 tempfile = "3"
+# TLS test server: a self-signed certificate that is *not* in the trust store,
+# so the insecure switch can be proven to make a difference.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [profile.release]
 strip = true
