@@ -178,3 +178,9 @@ can recognise a visible mechanism and distinguish it from a safe twin; they do
 not estimate production precision or prove that a real codebase has the
 same defect. The reliability extension and its sources are documented in the
 [README](../README.md#reliability-categories-re13re16).
+
+The first two-model run on this corpus — `openai/gpt-6-sol` and
+`openai/gpt-6-luna`, one run each, at a pinned reasoning effort — is written up
+in [gym-sol-luna.md](gym-sol-luna.md), including what the two models missed, what
+they cost, and the two conditions (a routing 404, a wrong "same content" check)
+that had to be understood before the numbers meant anything.
