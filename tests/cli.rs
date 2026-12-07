@@ -259,6 +259,10 @@ fn gym_help_lists_the_three_subcommands() {
 /// A local HTTP server that records every request and answers with a scripted
 /// sequence of bodies (the last one repeats). Used to prove what a run really
 /// sends: endpoint override, request path, extra headers and the bearer token.
+///
+/// A thin wrapper over [`mock_server_with_statuses`]: every body goes out as
+/// `200 OK`. Keeping one implementation means one place where the socket is
+/// handled, so a fix there cannot miss a copy of the accept loop.
 fn mock_server(
     bodies: Vec<String>,
 ) -> (
@@ -266,106 +270,92 @@ fn mock_server(
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let mut served = 0usize;
-        loop {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    // The listener is non-blocking so the accept loop can give
-                    // up when the run is over. On Linux an accepted socket does
-                    // *not* inherit that flag; on macOS and Windows it does, and
-                    // every read would then return WouldBlock, which the loop
-                    // below reads as end-of-input: the request arrives empty and
-                    // the header assertions fail. Say it explicitly.
-                    stream
-                        .set_nonblocking(false)
-                        .expect("the accepted socket can be made blocking");
-                    stream
-                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    // Read the whole request: the header assertions below look at
-                    // the head *and* the recorded body, and a socket closed with
-                    // unread input is reset on Windows.
-                    loop {
-                        let read = match stream.read(&mut buffer) {
-                            Ok(read) => read,
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::WouldBlock
-                                    || error.kind() == std::io::ErrorKind::TimedOut =>
-                            {
-                                // The client stopped talking: answer what we have
-                                // rather than hang the run.
-                                break;
-                            }
-                            Err(error) => panic!("mock server read failed: {error}"),
-                        };
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                        let text = String::from_utf8_lossy(&request).to_string();
-                        let Some(head) = text.split("\r\n\r\n").next() else {
-                            continue;
-                        };
-                        let length: usize = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse().ok())?
-                            })
-                            .unwrap_or(0);
-                        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
-                        if request.len() >= body_start + length {
-                            break;
-                        }
-                        if request.len() > 1_000_000 {
-                            break;
-                        }
-                    }
-                    let _ = sender.send(String::from_utf8_lossy(&request).to_string());
-                    let body = bodies.get(served).unwrap_or_else(|| bodies.last().unwrap());
-                    served += 1;
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
-                    // Drain to EOF so the close is a clean FIN, not a reset.
-                    let _ = stream.read(&mut buffer);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    // Idle once the run is over: stop rather than block forever.
-                    if started.elapsed() > std::time::Duration::from_secs(30) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    (
-        format!("http://{address}/v1/chat/completions"),
-        receiver,
-        handle,
+    mock_server_with_statuses(
+        bodies
+            .into_iter()
+            .map(|body| (200u16, body))
+            .collect::<Vec<_>>(),
     )
 }
 
-/// The same server, but each entry carries its own status code. Used for the
-/// one exchange a `200` only server cannot express: a routing refusal followed
-/// by the accepted retry.
+/// Read one HTTP request from an accepted socket and return it as text.
+///
+/// Shared by every mock server below, because this loop is easy to copy and hard
+/// to copy *correctly*: the accepted socket has to be made blocking (Linux does
+/// not inherit the listener's flag, macOS and Windows do, and a non-blocking
+/// read then looks like end-of-input); `WouldBlock` or a timeout means the
+/// client stopped talking rather than end-of-input; and the whole body has to be
+/// read before the socket is closed, or Windows answers with a reset instead of
+/// a FIN and the next step panics.
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+
+    stream
+        .set_nonblocking(false)
+        .expect("the accepted socket can be made blocking");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // The client stopped talking: answer what we have rather than
+                // hang the run.
+                break;
+            }
+            Err(error) => panic!("mock server read failed: {error}"),
+        };
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&request).to_string();
+        let Some(head) = text.split("\r\n\r\n").next() else {
+            continue;
+        };
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
+        if request.len() >= body_start + length {
+            break;
+        }
+        if request.len() > 1_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request).to_string()
+}
+
+/// Read to EOF, so closing the socket is a clean FIN rather than a reset.
+fn drain_socket(stream: &mut std::net::TcpStream) {
+    use std::io::Read;
+
+    let mut buffer = [0u8; 4096];
+    let _ = stream.read(&mut buffer);
+}
+
+/// A local HTTP server that records every request and answers with a scripted
+/// sequence of `(status, body)` responses (the last one repeats).
+///
+/// The status is part of the script because a run can react to a status: see
+/// the OpenRouter parameter filter, where a `404` is followed by a retry that
+/// has to be observable. [`mock_server`] is the `200` only case.
+///
+/// The listener is non-blocking so the accept loop can give up once the run is
+/// over; the accepted socket is explicitly made blocking again, because it
+/// inherits the flag on macOS and Windows but not on Linux.
 fn mock_server_with_statuses(
     responses: Vec<(u16, String)>,
 ) -> (
@@ -373,7 +363,7 @@ fn mock_server_with_statuses(
     std::sync::mpsc::Receiver<String>,
     std::thread::JoinHandle<()>,
 ) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -386,38 +376,8 @@ fn mock_server_with_statuses(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    loop {
-                        let read = stream.read(&mut buffer).unwrap_or(0);
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                        let text = String::from_utf8_lossy(&request).to_string();
-                        let Some(head) = text.split("\r\n\r\n").next() else {
-                            continue;
-                        };
-                        let length: usize = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse().ok())?
-                            })
-                            .unwrap_or(0);
-                        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
-                        if request.len() >= body_start + length {
-                            break;
-                        }
-                        if request.len() > 1_000_000 {
-                            break;
-                        }
-                    }
-                    let _ = sender.send(String::from_utf8_lossy(&request).to_string());
+                    let request = read_http_request(&mut stream);
+                    let _ = sender.send(request);
                     let (status, body) = responses
                         .get(served)
                         .or_else(|| responses.last())
@@ -431,6 +391,7 @@ fn mock_server_with_statuses(
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
+                    drain_socket(&mut stream);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if started.elapsed() > std::time::Duration::from_secs(30) {
@@ -1575,7 +1536,7 @@ fn rejecting_server(
     status: &'static str,
     body: &'static str,
 ) -> (String, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1586,54 +1547,16 @@ fn rejecting_server(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream
-                        .set_nonblocking(false)
-                        .expect("the accepted socket can be made blocking");
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    loop {
-                        let read = match stream.read(&mut buffer) {
-                            Ok(read) => read,
-                            Err(error)
-                                if error.kind() == std::io::ErrorKind::WouldBlock
-                                    || error.kind() == std::io::ErrorKind::TimedOut =>
-                            {
-                                break;
-                            }
-                            Err(error) => panic!("rejecting server read failed: {error}"),
-                        };
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                        let text = String::from_utf8_lossy(&request).to_string();
-                        let Some(body_start) = text.find("\r\n\r\n").map(|index| index + 4) else {
-                            continue;
-                        };
-                        let length: usize = text[..body_start]
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse().ok())?
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= body_start + length {
-                            break;
-                        }
-                        if request.len() > 1_000_000 {
-                            break;
-                        }
-                    }
+                    // The request is read for the same reason as above: the run
+                    // should see its error body, not a reset.
+                    let _request = read_http_request(&mut stream);
                     let response = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
-                    // Read to EOF so the close is a clean FIN, not a reset.
-                    let _ = stream.read(&mut buffer);
+                    drain_socket(&mut stream);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if started.elapsed() > std::time::Duration::from_secs(30) {
