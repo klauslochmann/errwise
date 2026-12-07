@@ -1171,6 +1171,10 @@ fn a_rejected_request_is_dumped_with_its_error_body() {
 
 /// A local server that answers every request with one error status. The shared
 /// `mock_server` always answers 200; a rejection is what the debug dump is for.
+///
+/// The request is read to its end *before* the answer is written: a socket
+/// closed with unread input is reset on Windows, and the client would then see a
+/// transport failure instead of the status it is supposed to read.
 fn rejecting_server(
     status: &'static str,
     body: &'static str,
@@ -1186,18 +1190,45 @@ fn rejecting_server(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("the accepted socket can be made blocking");
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 4096];
-                    let _ = stream.read(&mut buffer);
-                    request.extend_from_slice(&buffer);
+                    loop {
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        let Some(body_start) = text.find("\r\n\r\n").map(|index| index + 4) else {
+                            continue;
+                        };
+                        let length: usize = text[..body_start]
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= body_start + length {
+                            break;
+                        }
+                        if request.len() > 1_000_000 {
+                            break;
+                        }
+                    }
                     let response = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
-                    let _ = request;
+                    // Read to EOF so the close is a clean FIN, not a reset.
+                    let _ = stream.read(&mut buffer);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if started.elapsed() > std::time::Duration::from_secs(30) {
