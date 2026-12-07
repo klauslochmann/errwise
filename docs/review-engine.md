@@ -122,6 +122,11 @@ Termination:
 - A prose round is nudged once, then fails; a truncated round is nudged once,
   then fails.
 - A provider error is retried once (protocol retry), then fails the unit.
+- One OpenRouter routing refusal is handled below the review loop: a `404` that
+  says no endpoint advertises every parameter of the request is retried once
+  with `provider.require_parameters` off, because that filter can empty the pool
+  for a parameter the model never sees. A `404` for any other reason is not
+  retried.
 - The round budget, the read budget and the repeat check fail the unit with a
   message that names which limit was hit.
 - Past the context budget the oldest inspection results are replaced by a stub
@@ -208,8 +213,9 @@ attempt already carries.
 record can tell the two generations apart), `max_steps`, `compact_at_tokens` and
 `agentic_prompt_sha256` in its environment block. It also records the sampling
 policy the run was held to — `temperature`, `provider_slug`, `reasoning_enabled`
-and, on the OpenAI provider, `reasoning_effort` (from `ERRWISE_REASONING_EFFORT`,
-`none` when `--no-reasoning` was given). The effort belongs there for the same
+and `reasoning_effort` (from `ERRWISE_REASONING_EFFORT` on the OpenAI provider or
+`ERRWISE_REASONING_EFFORT_OPENROUTER` on OpenRouter, written in each provider's
+own spelling and `none` when `--no-reasoning` was given on OpenAI). The effort belongs there for the same
 reason as the prompt digest: an OpenAI model that reasons at its default refuses
 a function tool call on Chat Completions, so a run at `effort: none` and a run at
 `effort: xhigh` are not two samples of the same experiment, and a comparison that

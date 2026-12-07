@@ -620,10 +620,11 @@ pub fn build_request_for(
         }
         ProviderKind::Openrouter => {
             // `require_parameters` deliberates between a 404 and a silently
-            // dropped parameter. It is set here only as the pool-wide default:
-            // apply_sampling turns it off when the caller pins a single
-            // upstream, because then routing is already decided and the filter
-            // could only reject the one endpoint that was asked for.
+            // dropped parameter. It is set here as the pool-wide default and
+            // relaxed in two cases: when the caller pins a single upstream
+            // (routing is already decided, so the filter could only reject the
+            // one endpoint that was asked for), and by the client when the pool
+            // refuses the filter outright — see `post_with_fallback`.
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, true);
@@ -631,6 +632,38 @@ pub fn build_request_for(
         }
     }
     Ok(request)
+}
+
+/// Whether this request asks OpenRouter to refuse any endpoint that does not
+/// advertise every parameter in it.
+pub fn requests_parameter_filter(body: &Value) -> bool {
+    body.pointer("/provider/require_parameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Switch the parameter filter off, leaving the rest of the `provider` block
+/// alone: a pinned upstream keeps its `only` and `allow_fallbacks`, so falling
+/// back does not turn a pinned run into an unpinned one.
+pub fn relax_parameter_filter(body: &mut Value) {
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.insert("require_parameters".into(), json!(false));
+    }
+}
+
+/// Whether a response body is OpenRouter's refusal to route because of the
+/// parameter filter, rather than a genuine "no such model".
+///
+/// The two arrive as the same 404 and only this distinction says whether
+/// retrying without the filter can help. The message is matched as well as
+/// `failed_routing_step`, because the step name is the part OpenRouter is more
+/// likely to keep stable and the prose the part a reader recognises.
+pub fn parameter_filter_rejected(body: &str) -> bool {
+    const MARKERS: [&str; 2] = [
+        "No endpoints found that can handle the requested parameters",
+        "Filter by Parameters",
+    ];
+    MARKERS.iter().any(|marker| body.contains(marker))
 }
 
 /// Sampling and routing controls that a stability experiment needs to hold
@@ -644,14 +677,17 @@ pub struct SamplingOptions {
     /// Ask the provider to omit reasoning tokens from the answer. Unset leaves
     /// the provider default (DeepSeek reasons by default).
     pub reasoning_enabled: Option<bool>,
-    /// OpenAI's `reasoning_effort`, written flat into the request. Pinned once
+    /// The reasoning effort for this run, in one provider-neutral field, so
+    /// `run.json` records one value whichever provider produced it. Pinned once
     /// at startup instead of read per round, so a run cannot change its effort
-    /// halfway through and `run.json` records the value that was used.
+    /// halfway through and the record stays true.
     ///
-    /// Only the OpenAI path writes this. A model that combines reasoning with
-    /// function tools on Chat Completions needs it: GPT-5.4 and later reject a
-    /// tool call at the provider's default effort, and the two ways out are
-    /// `none` or the Responses endpoint. Unset leaves the provider default.
+    /// The spelling is the provider's: OpenAI takes it flat as
+    /// `reasoning_effort`, OpenRouter as `reasoning.effort`. A model that
+    /// combines reasoning with function tools needs it — on OpenAI's Chat
+    /// Completions a tool call is refused while reasoning is on at all, so the
+    /// effort is what makes the run possible there. Unset leaves the provider
+    /// default.
     pub reasoning_effort: Option<String>,
 }
 
@@ -664,23 +700,31 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
     if let Some(temperature) = sampling.temperature {
         request["temperature"] = json!(temperature);
     }
-    // The effort is what makes a tool call possible at all on the newer OpenAI
-    // models: they reason at the provider default, and Chat Completions refuses
-    // a function tool while reasoning is on. Written flat, as OpenAI spells it,
-    // and only on the OpenAI path — OpenRouter has its own `reasoning` object.
-    if !openrouter {
+    // Reasoning, in the spelling each provider accepts. On OpenAI the effort is
+    // what makes a tool call possible at all: the newer models reason at the
+    // provider default and Chat Completions refuses a function tool while
+    // reasoning is on. On OpenRouter the effort is optional and the provider
+    // default applies when it is unset.
+    //
+    // OpenAI has no `reasoning` object — it would be rejected as unknown — and
+    // OpenRouter reads `reasoning.effort`, not a flat `reasoning_effort`. The
+    // two fields go into one object on the OpenRouter path so a request never
+    // carries `effort` and `enabled` as separate top-level keys.
+    if openrouter {
+        let mut reasoning = serde_json::Map::new();
         if let Some(effort) = &sampling.reasoning_effort {
-            request["reasoning_effort"] = json!(effort);
+            reasoning.insert("effort".into(), json!(effort));
         }
-    }
-    if let Some(enabled) = sampling.reasoning_enabled {
-        // OpenRouter speaks "reasoning": {"enabled": bool}. OpenAI has no such
-        // parameter — it would be rejected as unknown — so this is written only
-        // on the OpenRouter path; the OpenAI switch is `reasoning_effort: none`,
-        // which `sampling_from_env` puts into `reasoning_effort` instead.
-        if openrouter {
-            request["reasoning"] = json!({"enabled": enabled});
+        if let Some(enabled) = sampling.reasoning_enabled {
+            // `--no-reasoning`. Written here rather than as `effort: none` so
+            // the flag keeps its own meaning on this provider.
+            reasoning.insert("enabled".into(), json!(enabled));
         }
+        if !reasoning.is_empty() {
+            request["reasoning"] = Value::Object(reasoning);
+        }
+    } else if let Some(effort) = &sampling.reasoning_effort {
+        request["reasoning_effort"] = json!(effort);
     }
     if openrouter {
         if let Some(slug) = &sampling.provider_slug {
@@ -701,20 +745,41 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
     }
 }
 
-/// OpenAI's reasoning effort ladder, lowest first. Model pages name their own
-/// subset (`gpt-6-sol` accepts all of these, `gpt-6.1-sol` rejects `none` and
+/// The reasoning effort ladder, lowest first. Model pages name their own subset
+/// (`gpt-6-sol` accepts all of these, `gpt-6.1-sol` rejects `none` and
 /// `minimal`), which errwise cannot know without a model catalogue. The list
 /// catches the mistakes that are the caller's rather than the model's: a typo,
-/// a capitalised word, a value invented out of thin air.
+/// a capitalised word, a value invented out of thin air. Both providers take
+/// these spellings; OpenRouter normalises them into `reasoning.effort`.
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Reasoning effort for a run, in OpenAI's spelling.
-///
-/// OpenAI only. On OpenRouter the equivalent knob is the `reasoning` object,
-/// which `--no-reasoning` already controls; a second way to say the same thing
-/// would make a request that carries both ambiguous. A `_OPENROUTER` twin can
-/// follow the `ERRWISE_ENDPOINT_*` pattern if a model there needs it.
+/// Reasoning effort for a run on the OpenAI provider, in OpenAI's spelling.
 pub const REASONING_EFFORT_ENV: &str = "ERRWISE_REASONING_EFFORT";
+
+/// The same for the OpenRouter provider, written as `reasoning.effort` there.
+///
+/// Two variables rather than one because the providers spell the value
+/// differently and a run is pinned to one provider: a single variable would
+/// have to be reinterpreted per provider, and a value copied from an OpenAI
+/// command line would then silently mean something else.
+pub const REASONING_EFFORT_OPENROUTER_ENV: &str = "ERRWISE_REASONING_EFFORT_OPENROUTER";
+
+/// The effort variable that belongs to this provider.
+pub fn reasoning_effort_env(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Openai => REASONING_EFFORT_ENV,
+        ProviderKind::Openrouter => REASONING_EFFORT_OPENROUTER_ENV,
+    }
+}
+
+/// The one that belongs to the other provider, so setting it can be reported
+/// as the mistake it is instead of being ignored.
+fn foreign_reasoning_effort_env(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Openai => REASONING_EFFORT_OPENROUTER_ENV,
+        ProviderKind::Openrouter => REASONING_EFFORT_ENV,
+    }
+}
 
 /// Resolve the sampling options once, at startup.
 ///
@@ -728,7 +793,26 @@ pub fn sampling_from_env(
     provider_slug: Option<String>,
     no_reasoning: bool,
 ) -> Result<SamplingOptions> {
-    let effort = parse_reasoning_effort(env_value(REASONING_EFFORT_ENV)?.as_deref())?;
+    let own = reasoning_effort_env(kind);
+    let effort = parse_reasoning_effort(own, env_value(own)?.as_deref())?;
+    // The other provider's variable is a configuration error, not a fallback:
+    // it would otherwise be dropped in silence and the run would look pinned
+    // while it ran at the provider default.
+    let foreign = foreign_reasoning_effort_env(kind);
+    if let Some(value) = env_value(foreign)? {
+        if !value.trim().is_empty() {
+            bail!(
+                "{foreign} is set but the provider is {}; that variable applies to the \
+                 {} provider only. Use {own} for this one, or unset {foreign}.",
+                kind.as_str(),
+                match kind {
+                    ProviderKind::Openai => ProviderKind::Openrouter,
+                    ProviderKind::Openrouter => ProviderKind::Openai,
+                }
+                .as_str()
+            );
+        }
+    }
     build_sampling(kind, temperature, provider_slug, no_reasoning, effort)
 }
 
@@ -741,41 +825,35 @@ fn build_sampling(
     no_reasoning: bool,
     effort: Option<String>,
 ) -> Result<SamplingOptions> {
-    if effort.is_some() && kind != ProviderKind::Openai {
-        // Silently ignoring it would let a caller believe the effort was set
-        // while every request went out without it.
-        bail!(
-            "{REASONING_EFFORT_ENV} is set but the provider is {}; the variable applies \
-             to the openai provider only, unset it or run with --provider openai",
-            kind.as_str()
-        );
-    }
     if effort.is_some() && no_reasoning {
         // Two opposite instructions in one invocation. Whichever won, the run
-        // would not be the one that was asked for.
+        // would not be the one that was asked for. Both providers take an
+        // explicit effort, so this is a contradiction everywhere now.
         bail!(
-            "{REASONING_EFFORT_ENV} and --no-reasoning contradict each other: the flag means \
-             `none`, so unset one of them"
+            "{} and --no-reasoning contradict each other: the flag means `none`, so unset \
+             one of them",
+            reasoning_effort_env(kind)
         );
     }
-    // The OpenAI switch is the effort; a `reasoning` object there would be an
-    // unknown parameter and is rejected.
-    let reasoning_enabled = match (kind, no_reasoning) {
-        (ProviderKind::Openai, _) => None,
-        (ProviderKind::Openrouter, true) => Some(false),
-        (ProviderKind::Openrouter, false) => None,
+    // OpenAI has no `reasoning` object, so its switch is the effort itself: a
+    // tool call on Chat Completions needs `reasoning_effort: none`. OpenRouter
+    // takes the boolean directly and keeps it separate from the effort.
+    let (reasoning_enabled, reasoning_effort) = match kind {
+        ProviderKind::Openai => (
+            None,
+            if no_reasoning {
+                Some("none".to_string())
+            } else {
+                effort
+            },
+        ),
+        ProviderKind::Openrouter => (no_reasoning.then_some(false), effort),
     };
     Ok(SamplingOptions {
         temperature,
         provider_slug,
         reasoning_enabled,
-        reasoning_effort: match (kind, no_reasoning, effort) {
-            // `--no-reasoning` is `none` on OpenAI: that is the only value that
-            // lets a tool call through on Chat Completions.
-            (ProviderKind::Openai, true, _) => Some("none".to_string()),
-            (ProviderKind::Openai, false, effort) => effort,
-            _ => None,
-        },
+        reasoning_effort,
     })
 }
 
@@ -784,7 +862,7 @@ fn build_sampling(
 /// An empty or whitespace-only value counts as unset: a variable exported but
 /// left empty is the normal state of a CI environment, and failing on it would
 /// punish the harmless case.
-fn parse_reasoning_effort(value: Option<&str>) -> Result<Option<String>> {
+fn parse_reasoning_effort(var: &str, value: Option<&str>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -795,8 +873,7 @@ fn parse_reasoning_effort(value: Option<&str>) -> Result<Option<String>> {
     let normalized = value.to_ascii_lowercase();
     if !REASONING_EFFORTS.contains(&normalized.as_str()) {
         bail!(
-            "{REASONING_EFFORT_ENV} is {value:?}, which is not a reasoning effort; \
-             use one of {}",
+            "{var} is {value:?}, which is not a reasoning effort; use one of {}",
             REASONING_EFFORTS.join(", ")
         );
     }
@@ -1260,6 +1337,43 @@ mod tests {
         // parameter we do not need.
         assert_eq!(request["provider"]["require_parameters"], false);
         assert_eq!(request["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn relaxing_the_parameter_filter_keeps_a_pinned_upstream() {
+        let mut request = json!({
+            "provider": {"require_parameters": true, "only": ["openai"], "allow_fallbacks": false}
+        });
+        assert!(requests_parameter_filter(&request));
+        relax_parameter_filter(&mut request);
+        assert_eq!(request["provider"]["require_parameters"], false);
+        // The pin is what the run asked for; only the filter may be dropped.
+        assert_eq!(request["provider"]["only"], serde_json::json!(["openai"]));
+        assert_eq!(request["provider"]["allow_fallbacks"], false);
+    }
+
+    #[test]
+    fn a_body_without_the_filter_is_left_alone() {
+        let mut request = json!({"model": "m"});
+        assert!(!requests_parameter_filter(&request));
+        relax_parameter_filter(&mut request);
+        assert!(request.get("provider").is_none());
+    }
+
+    #[test]
+    fn only_the_routing_refusal_counts_as_a_parameter_filter_rejection() {
+        assert!(parameter_filter_rejected(
+            r#"{"error":{"message":"No endpoints found that can handle the requested parameters."}}"#
+        ));
+        assert!(parameter_filter_rejected(
+            r#"{"error":{"metadata":{"failed_routing_step":"Filter by Parameters"}}}"#
+        ));
+        // A wrong model name is also a 404, and retrying it would only repeat
+        // the same request.
+        assert!(!parameter_filter_rejected(
+            r#"{"error":{"message":"openai/nope is not a valid model ID"}}"#
+        ));
+        assert!(!parameter_filter_rejected(""));
     }
 
     #[test]
@@ -1863,33 +1977,48 @@ mod reliability_schema_tests {
     fn an_empty_effort_variable_counts_as_unset() {
         // A variable exported but left empty is the normal state of a CI
         // environment. Failing on it would punish the harmless case.
-        assert_eq!(parse_reasoning_effort(None).unwrap(), None);
-        assert_eq!(parse_reasoning_effort(Some("")).unwrap(), None);
-        assert_eq!(parse_reasoning_effort(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_reasoning_effort(REASONING_EFFORT_ENV, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_reasoning_effort(REASONING_EFFORT_ENV, Some("")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_reasoning_effort(REASONING_EFFORT_ENV, Some("   ")).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn an_effort_is_lowercased_and_kept() {
         assert_eq!(
-            parse_reasoning_effort(Some(" high ")).unwrap(),
+            parse_reasoning_effort(REASONING_EFFORT_ENV, Some(" high ")).unwrap(),
             Some("high".to_string())
         );
         // `none` is the value that lets a tool call through on Chat
         // Completions, so it has to survive parsing like any other.
         assert_eq!(
-            parse_reasoning_effort(Some("none")).unwrap(),
+            parse_reasoning_effort(REASONING_EFFORT_ENV, Some("none")).unwrap(),
             Some("none".to_string())
         );
     }
 
     #[test]
     fn an_invented_effort_is_a_configuration_error_that_names_the_ladder() {
-        let error = parse_reasoning_effort(Some("turbo"))
+        let error = parse_reasoning_effort(REASONING_EFFORT_ENV, Some("turbo"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("turbo"), "{error}");
         assert!(error.contains(REASONING_EFFORT_ENV), "{error}");
         assert!(error.contains("xhigh"), "{error}");
+        // The message has to name the variable that was actually set: with two
+        // of them, naming the wrong one sends the reader to the wrong line.
+        let error = parse_reasoning_effort(REASONING_EFFORT_OPENROUTER_ENV, Some("turbo"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(REASONING_EFFORT_OPENROUTER_ENV), "{error}");
     }
 
     #[test]
@@ -1925,28 +2054,81 @@ mod reliability_schema_tests {
     }
 
     #[test]
-    fn an_effort_on_openrouter_fails_instead_of_being_ignored() {
-        // Silently dropping it would let a caller believe the effort was set
-        // while every request went out without it.
-        let error = build_sampling(
+    fn an_effort_together_with_no_reasoning_is_a_contradiction_on_both_providers() {
+        for kind in [ProviderKind::Openai, ProviderKind::Openrouter] {
+            let error = build_sampling(kind, None, None, true, Some("high".into()))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--no-reasoning"), "{kind:?}: {error}");
+            assert!(
+                error.contains(reasoning_effort_env(kind)),
+                "{kind:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_provider_has_its_own_effort_variable() {
+        assert_eq!(
+            reasoning_effort_env(ProviderKind::Openai),
+            REASONING_EFFORT_ENV
+        );
+        assert_eq!(
+            reasoning_effort_env(ProviderKind::Openrouter),
+            REASONING_EFFORT_OPENROUTER_ENV
+        );
+        assert_eq!(
+            foreign_reasoning_effort_env(ProviderKind::Openrouter),
+            REASONING_EFFORT_ENV
+        );
+    }
+
+    #[test]
+    fn an_effort_on_openrouter_is_written_into_the_reasoning_object() {
+        // OpenRouter normalises the effort into `reasoning.effort`; a flat
+        // `reasoning_effort` there is an unknown parameter and is ignored by
+        // some upstreams and rejected by others.
+        let sampling = build_sampling(
             ProviderKind::Openrouter,
             None,
             None,
             false,
             Some("high".into()),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains(REASONING_EFFORT_ENV), "{error}");
-        assert!(error.contains("openrouter"), "{error}");
+        .unwrap();
+        assert_eq!(sampling.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(sampling.reasoning_enabled, None);
+        let request = build_request_for(
+            ProviderKind::Openrouter,
+            "openai/gpt-6-sol",
+            &findings_contract().unwrap(),
+            "u",
+            Some(&sampling),
+        )
+        .unwrap();
+        assert_eq!(request["reasoning"]["effort"], "high");
+        assert!(request.get("reasoning_effort").is_none());
     }
 
     #[test]
-    fn an_effort_together_with_no_reasoning_is_a_contradiction() {
-        let error = build_sampling(ProviderKind::Openai, None, None, true, Some("high".into()))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("--no-reasoning"), "{error}");
+    fn openrouter_keeps_the_effort_and_the_disable_flag_in_one_object() {
+        // Two top-level keys would be a request that says two things; on this
+        // provider both belong in `reasoning`.
+        let sampling = SamplingOptions {
+            reasoning_enabled: Some(false),
+            reasoning_effort: Some("low".into()),
+            ..SamplingOptions::default()
+        };
+        let request = build_request_for(
+            ProviderKind::Openrouter,
+            "openai/gpt-6-sol",
+            &findings_contract().unwrap(),
+            "u",
+            Some(&sampling),
+        )
+        .unwrap();
+        assert_eq!(request["reasoning"]["effort"], "low");
+        assert_eq!(request["reasoning"]["enabled"], false);
     }
 
     #[test]

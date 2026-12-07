@@ -338,6 +338,115 @@ fn mock_server(
     )
 }
 
+/// The same server, but each entry carries its own status code. Used for the
+/// one exchange a `200` only server cannot express: a routing refusal followed
+/// by the accepted retry.
+fn mock_server_with_statuses(
+    responses: Vec<(u16, String)>,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut served = 0usize;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        let Some(head) = text.split("\r\n\r\n").next() else {
+                            continue;
+                        };
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
+                        if request.len() >= body_start + length {
+                            break;
+                        }
+                        if request.len() > 1_000_000 {
+                            break;
+                        }
+                    }
+                    let _ = sender.send(String::from_utf8_lossy(&request).to_string());
+                    let (status, body) = responses
+                        .get(served)
+                        .or_else(|| responses.last())
+                        .cloned()
+                        .unwrap_or((200, String::from("{}")));
+                    served += 1;
+                    let reason = if status == 200 { "OK" } else { "Not Found" };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > std::time::Duration::from_secs(30) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (
+        format!("http://{address}/v1/chat/completions"),
+        receiver,
+        handle,
+    )
+}
+
+/// OpenRouter's answer when `require_parameters` filtered every endpoint out.
+fn no_endpoint_for_these_parameters() -> String {
+    serde_json::json!({
+        "error": {
+            "code": 404,
+            "message": "No endpoints found that can handle the requested parameters. \
+                        To learn more about provider routing, visit: \
+                        https://openrouter.ai/docs/guides/routing/provider-selection",
+            "metadata": {"failed_routing_step": "Filter by Parameters"}
+        }
+    })
+    .to_string()
+}
+
+/// The request body of a raw HTTP request captured by a mock server.
+fn body_of(request: &str) -> String {
+    request
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// One complete review round: read the fixture file, then submit a finding.
 fn tool_call_round(name: &str, arguments: serde_json::Value) -> String {
     serde_json::json!({
@@ -670,7 +779,10 @@ fn an_invented_reasoning_effort_fails_before_any_request() {
 }
 
 #[test]
-fn an_openrouter_run_with_a_reasoning_effort_stops_before_the_request() {
+fn the_openai_effort_variable_on_an_openrouter_run_stops_before_the_request() {
+    // The two providers have separate variables. Setting the wrong one would
+    // otherwise be dropped in silence and the run would look pinned while it
+    // ran at the provider default.
     let output_dir = tempfile::tempdir().unwrap();
     let output = Command::new(bin())
         .args([
@@ -691,7 +803,157 @@ fn an_openrouter_run_with_a_reasoning_effort_stops_before_the_request() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("openai"), "{stderr}");
+    assert!(
+        stderr.contains("ERRWISE_REASONING_EFFORT_OPENROUTER"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
+    // Every gpt-6-sol endpoint omits `temperature` and `parallel_tool_calls`,
+    // which errwise sends, so `require_parameters` filtered the whole pool out
+    // and the run died on a 404 before any model saw the request. The client
+    // now retries that one refusal without the filter.
+    // Two rounds, and the mock refuses the filtered request in both: without the
+    // once-per-run guard the same sentence would be printed per round, and a
+    // fifty-round review would bury its own progress lines.
+    let (url, requests, _handle) = mock_server_with_statuses(vec![
+        (404, no_endpoint_for_these_parameters()),
+        (200, read_body()),
+        (404, no_endpoint_for_these_parameters()),
+        (200, submission_body()),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openrouter",
+            "--model",
+            "openai/gpt-6-sol",
+            "--include",
+            "payment.py",
+            "--runs",
+            "1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    // The review itself is not the point here, and it can exit 1 on a blocking
+    // finding: what matters is the two requests it put on the wire.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unit 1/1 complete"), "{stderr}");
+
+    let first = body_of(
+        &requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+    );
+    assert!(first.contains("\"require_parameters\":true"), "{first}");
+    let second = body_of(
+        &requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+    );
+    assert!(second.contains("\"require_parameters\":false"), "{second}");
+    // The retry is a configuration change and says so — once, not once per
+    // round, or a fifty-round run buries its own progress lines.
+    assert_eq!(stderr.matches("refused the request").count(), 1, "{stderr}");
+    assert!(stderr.contains("parameter filter"), "{stderr}");
+}
+
+#[test]
+fn a_404_that_is_not_a_parameter_filter_refusal_is_not_retried() {
+    // A misspelled model is also a 404. Retrying it would repeat a request that
+    // cannot succeed, and paper over a typo as a routing quirk.
+    let (url, requests, _handle) = mock_server_with_statuses(vec![(
+        404,
+        serde_json::json!({"error": {"code": 404, "message": "openai/nope is not a valid model ID"}})
+            .to_string(),
+    )]);
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            ".",
+            "--provider",
+            "openrouter",
+            "--model",
+            "openai/nope",
+            "--runs",
+            "1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let first = body_of(
+        &requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+    );
+    assert!(first.contains("require_parameters"));
+    // Nothing on the wire after the refusal.
+    assert!(
+        requests
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "the refusal was retried"
+    );
+}
+
+#[test]
+fn the_openrouter_effort_reaches_the_request_as_a_reasoning_object() {
+    // The same value the OpenAI path sends flat, written where OpenRouter reads
+    // it. A flat `reasoning_effort` there is an unknown parameter.
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openrouter",
+            "--model",
+            "openai/gpt-6-sol",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+        .env("ERRWISE_REASONING_EFFORT_OPENROUTER", "high")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(
+        body.contains("\"reasoning\":{\"effort\":\"high\"}"),
+        "{body}"
+    );
+    assert!(!body.contains("\"reasoning_effort\""), "{body}");
+    // And the record names the value that was used.
+    let text = std::fs::read_to_string(output_dir.path().join("run.json")).unwrap();
+    assert!(text.contains("\"reasoning_effort\": \"high\""), "{text}");
 }
 
 // ---------------------------------------------------------------------------
