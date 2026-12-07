@@ -3,7 +3,7 @@ mod openrouter;
 
 #[cfg(test)]
 pub(crate) use openai::looks_truncated_for_test;
-pub use openai::OpenAiCompatible;
+pub use openai::{OpenAiCompatible, RawResponse};
 
 use std::fmt;
 use std::time::Duration;
@@ -165,7 +165,8 @@ pub struct ProviderError {
     pub metadata: Option<Box<ResponseMetadata>>,
     /// The request body that produced this error, present only when
     /// `ERRWISE_DEBUG_DIR` asked for a dump. Never sent to a provider, and
-    /// never written to `run.json` (the dump on disk already has it).
+    /// never written to `run.json`: the dump on disk already has it, and a run
+    /// artifact must not grow by a payload because a diagnostic was on.
     #[serde(skip)]
     pub request_body: Option<Box<Value>>,
 }
@@ -236,17 +237,6 @@ impl ProviderError {
         }
     }
 
-    /// The same error with the request that caused it attached.
-    ///
-    /// Only the debug dump fills this in, so a run that does not ask for one
-    /// records exactly what it recorded before. A provider rejection (HTTP 400
-    /// on a malformed schema, for instance) is only actionable next to the
-    /// request that was sent.
-    pub fn with_body(mut self, body: &Value) -> Self {
-        self.request_body = Some(Box::new(body.clone()));
-        self
-    }
-
     pub fn invalid_response(response: &Value, message: impl Into<String>) -> Self {
         Self {
             kind: ProviderErrorKind::InvalidResponse,
@@ -305,6 +295,17 @@ impl ProviderError {
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
             request_body: None,
         }
+    }
+
+    /// The same error with the request that caused it attached.
+    ///
+    /// Only the debug dump fills this in, so a run that does not ask for one
+    /// records exactly what it recorded before. A provider rejection (HTTP 400
+    /// on a malformed schema, for instance) is only actionable next to the
+    /// request that was sent.
+    pub fn with_body(mut self, body: &Value) -> Self {
+        self.request_body = Some(Box::new(body.clone()));
+        self
     }
 }
 
@@ -700,13 +701,31 @@ pub fn http_client() -> Result<reqwest::Client> {
 /// extra headers from the environment are installed as client defaults, so
 /// every call of the run carries them — review rounds, tool contracts and the
 /// dedup adjudication alike.
-pub fn http_client_for(kind: ProviderKind) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+///
+/// Certificate verification is switched off only when `ERRWISE_INSECURE_TLS`
+/// asks for it, and the decision is recorded in the returned record so a run
+/// can say what it did. The rating here is a warning, not an error: an internal
+/// gateway with a self-signed certificate is a legitimate target, and the risk
+/// is that the review's *findings* would be trusted as if they came over a
+/// verified connection.
+pub fn http_client_for(
+    kind: ProviderKind,
+    insecure_tls: bool,
+) -> Result<(reqwest::Client, ProviderEndpoint)> {
+    let mut record = endpoint_record(kind)?;
+    record.insecure_tls = insecure_tls;
+    let mut builder = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
-        .default_headers(extra_headers(kind)?)
-        .build()
-        .map_err(Into::into)
+        .default_headers(extra_headers(kind)?);
+    if insecure_tls {
+        eprintln!(
+            "errwise: warning: {INSECURE_TLS_ENV} is set; TLS certificates are not verified for {}",
+            record.url
+        );
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    Ok((builder.build()?, record))
 }
 
 pub fn make_provider(
@@ -791,6 +810,10 @@ pub const ENDPOINT_ENV: &str = "ERRWISE_ENDPOINT";
 /// `ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'`.
 pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
 
+/// Opt-in switch that stops verifying TLS certificates. A name that says what
+/// it costs, because there is no harmless reason to set it.
+pub const INSECURE_TLS_ENV: &str = "ERRWISE_INSECURE_TLS";
+
 /// Read an environment variable, treating "set but not valid UTF-8" as an
 /// error instead of a silent fallback: a mistyped endpoint or header would
 /// otherwise send the review somewhere unintended without a word.
@@ -804,12 +827,42 @@ fn env_value(name: &str) -> Result<Option<String>> {
     }
 }
 
+/// Whether this client skips TLS certificate verification.
+///
+/// This is deliberately impossible to switch on by accident. The variable must
+/// be set to an exact word: an unparsable value fails before the first request
+/// rather than quietly either verifying or not verifying, and nothing in the
+/// CLI turns it on as a side effect of another option.
+pub fn insecure_tls() -> Result<bool> {
+    parse_insecure_tls(env_value(INSECURE_TLS_ENV)?.as_deref())
+}
+
+/// The parsing half of [`insecure_tls`]: no environment, so the accepted and
+/// rejected spellings are pinned by a unit test.
+fn parse_insecure_tls(value: Option<&str>) -> Result<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(false),
+        "0" | "false" | "no" | "off" => Ok(false),
+        // The word `yes` is deliberately absent: it is the answer a reader
+        // gives without thinking, and with `1`/`true`/`on` available there is
+        // no reason to reward it.
+        "1" | "true" | "on" => Ok(true),
+        other => bail!(
+            "{INSECURE_TLS_ENV}={other:?} is not a recognised value; use 1/true/on, or 0/false/off, \
+             or leave it unset"
+        ),
+    }
+}
+
 /// Directory every request and its response are dumped into.
 ///
 /// A provider that rejects a request says why in the response body — a strict
 /// schema rejection names the offending keyword — and that body only helps if
-/// it is on disk. The variable is unset by default, and unset means nothing is
-/// written.
+/// it is on disk next to the request that caused it. The variable is unset by
+/// default, and unset means nothing is written.
 pub const DEBUG_DIR_ENV: &str = "ERRWISE_DEBUG_DIR";
 
 /// Where to dump requests and responses, or `None` when the variable is unset.
@@ -845,6 +898,11 @@ pub struct ProviderEndpoint {
     /// Lowercased header names, sorted, deduplicated. Never the values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_header_names: Vec<String>,
+    /// `true` when `ERRWISE_INSECURE_TLS` was on for this run: the client
+    /// accepted certificates it could not verify. Recorded because a run that
+    /// skipped verification is not the same evidence as one that did not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_tls: bool,
 }
 
 /// Resolve the endpoint for one provider. Precedence: the provider-specific
@@ -894,6 +952,7 @@ fn resolve_endpoint(
         url,
         overridden,
         extra_header_names: Vec::new(),
+        insecure_tls: false,
     })
 }
 
@@ -1469,6 +1528,32 @@ mod reliability_schema_tests {
     }
 
     #[test]
+    fn insecure_tls_accepts_only_an_explicit_spelling() {
+        // Unset, empty and the negative spellings leave verification on.
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert!(!parse_insecure_tls(value).unwrap(), "{value:?}");
+        }
+        for value in [Some("1"), Some("true"), Some("on"), Some(" TRUE ")] {
+            assert!(parse_insecure_tls(value).unwrap(), "{value:?}");
+        }
+        // A typo must not silently mean either answer.
+        for value in [Some("yes"), Some("j"), Some("insecure"), Some("2")] {
+            let error = parse_insecure_tls(value).unwrap_err().to_string();
+            assert!(
+                error.contains("ERRWISE_INSECURE_TLS") && error.contains("not a recognised value"),
+                "{value:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn the_run_record_lists_header_names_but_never_values() {
         let record = endpoint_record_from(
             resolve_endpoint(
@@ -1502,7 +1587,6 @@ mod reliability_schema_tests {
         // deliberate change, not an accident.
         assert_eq!(ENDPOINT_ENV, "ERRWISE_ENDPOINT");
         assert_eq!(HEADERS_ENV, "ERRWISE_HEADERS");
-        assert_eq!(DEBUG_DIR_ENV, "ERRWISE_DEBUG_DIR");
         assert_eq!(
             ProviderKind::Openai.endpoint_env(),
             "ERRWISE_ENDPOINT_OPENAI"

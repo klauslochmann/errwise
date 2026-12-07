@@ -11,8 +11,8 @@ CI-friendly exit codes. GitHub Copilot and MCP are not required.
 > **Early technical preview:** v0.2.0 is the second release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
 >
-> **Version note:** scope profiles, the gym and the tool-using review loop are
-> part of v0.2.0. `v0.1.0` predates them and its CLI and action do not accept
+> **Version note:** scope profiles, the gym, the health check and the tool-using
+> review loop are part of v0.2.0. `v0.1.0` predates them and its CLI and action do not accept
 > `--scope`; pin `v0.2.0` or build from source from a checkout of this revision.
 
 ## What a finding looks like
@@ -177,6 +177,62 @@ export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
   `2`, like any other configuration error.
 - `run.json` records the endpoint actually used, whether it was overridden, and
   the header *names*. Header values are never written: they may be credentials.
+- `ERRWISE_INSECURE_TLS` turns certificate verification off, for an internal
+  gateway with a self-signed certificate. It has to be set explicitly to `1`,
+  `true` or `on`; any other non-empty value fails as a configuration error
+  instead of guessing. A run that used it warns on stderr and records
+  `insecure_tls: true` in `run.json`: the run is weaker evidence than one over a
+  verified connection. `errwise health` gives the same flag, and its TLS advice
+  only suggests it when verification was actually on.
+
+### Health check
+
+Before a long review run, one call answers whether the configuration works at
+all:
+
+```sh
+errwise health --provider openrouter --model deepseek/deepseek-v4.1-flash
+```
+
+The call is not a reachability ping. It sends the kind of request a review
+sends — a forced tool call with a strict schema — with the smallest possible
+answer, and reports what came back:
+
+```
+errwise health: ok
+  provider      openrouter
+  model         deepseek/deepseek-v4.1-flash
+  endpoint      https://openrouter.ai/api/v1/chat/completions  (built-in default)
+  api key       OPENROUTER_API_KEY set, 73 chars, sha256:1a2b3c4d5e6f…
+  latency       812 ms
+  http          200 (2)
+  response id   gen-1730000000-AbCdEf
+  finish        tool_calls
+  usage         {"prompt_tokens":42,"completion_tokens":8,"total_tokens":50}
+  tool result   {"ok":true,"answer":"errwise"}
+```
+
+A failure is classified rather than summarised, because "the request failed" is
+not actionable at the moment a CI job is red:
+
+- `missing_api_key`, `invalid_api_key_encoding`,
+- `invalid_configuration` (bad endpoint or header list, before any request),
+- `dns_failure`, `connection_failed`, `tls_failure`, `timeout`, `transport`,
+- `http_status` (with the status, the response headers worth seeing and the
+  provider's own error object),
+- `invalid_json`, `invalid_response`, `missing_tool_call`,
+  `invalid_tool_arguments`, `truncated`.
+
+Every failure carries the error, the response body excerpt where one arrived,
+the request as it was built — endpoint, whether it was overridden, the *names*
+of the extra headers — and a short list of next steps. The API key is reported
+by variable name, whether it was set, its length and a truncated SHA-256 digest;
+its value is never printed, and neither are header values, which may be
+credentials. `--json` prints the same report as JSON for a job to assert on.
+`--timeout` (default 60, `ERRWISE_HEALTH_TIMEOUT`) sets the per-request
+deadline, well below the review deadline of 600 s.
+
+Exit code `0` when the probe answered, `2` otherwise.
 
 ### Debugging a rejected request
 

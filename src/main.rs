@@ -54,6 +54,37 @@ enum Command {
         #[command(subcommand)]
         command: GymCommand,
     },
+    /// Make one probe call to the configured model and report what happened.
+    ///
+    /// Answers the question a failing review answers badly: is the API key
+    /// usable, is the endpoint reachable, does the model accept a forced tool
+    /// call? Prints a detailed report and exits 2 on any failure.
+    Health(HealthArgs),
+}
+
+#[derive(Debug, Args)]
+struct HealthArgs {
+    /// Provider.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
+    provider: ProviderKind,
+    /// Provider model ID; may also be set with ERRWISE_MODEL.
+    #[arg(long, env = "ERRWISE_MODEL")]
+    model: String,
+    /// Sampling temperature. Omitted means the provider default.
+    #[arg(long)]
+    temperature: Option<f64>,
+    /// OpenRouter provider slug to pin the probe to (for example `cohere`).
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    /// Disable reasoning tokens for models that emit them.
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
+    /// Deadline for the probe request, in seconds.
+    #[arg(long, env = "ERRWISE_HEALTH_TIMEOUT", default_value_t = errwise::health::DEFAULT_TIMEOUT_SECS)]
+    timeout: u64,
+    /// Print the report as JSON instead of text.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -635,6 +666,26 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
+        Command::Health(args) => {
+            let sampling = SamplingOptions {
+                temperature: args.temperature,
+                provider_slug: args.provider_slug,
+                reasoning_enabled: if args.no_reasoning { Some(false) } else { None },
+            };
+            let options = errwise::health::HealthOptions {
+                kind: args.provider,
+                model: args.model,
+                sampling,
+                timeout: std::time::Duration::from_secs(args.timeout),
+            };
+            let check = errwise::health::check(&options).await;
+            if args.json {
+                println!("{}", errwise::health::render_json(&check)?);
+            } else {
+                println!("{}", errwise::health::render_text(&check));
+            }
+            Ok(if check.ok { EXIT_OK } else { EXIT_ERROR })
+        }
         Command::Baseline { command } => match command {
             BaselineCommand::Create {
                 input,

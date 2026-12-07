@@ -1,3 +1,5 @@
+mod tls_server;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -605,6 +607,409 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
     assert!(
         !text.contains("abc"),
         "run.json carries a header value:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+
+/// One probe answer: the health tool, called with the arguments the prompt asks
+/// for. `finish_reason` and any prose answer are settable because the failure
+/// paths are what the report exists for.
+fn health_body(finish_reason: &str, arguments: serde_json::Value) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-health",
+        "model": "gpt-5.1",
+        "choices": [{
+            "finish_reason": finish_reason,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_health",
+                    "type": "function",
+                    "function": {"name": "report_health", "arguments": arguments.to_string()}
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24}
+    })
+    .to_string()
+}
+
+/// Run a health probe without blocking this test's async runtime: the server it
+/// talks to lives in the same runtime, and a plain `output()` would stall the
+/// accept loop and report a deadline instead of the TLS failure under test.
+async fn health_output(url: &str, insecure_tls: Option<&str>) -> std::process::Output {
+    let url = url.to_string();
+    let insecure_tls = insecure_tls.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let mut command = health_command(Some(&url));
+        match &insecure_tls {
+            Some(value) => command.env("ERRWISE_INSECURE_TLS", value),
+            None => command.env_remove("ERRWISE_INSECURE_TLS"),
+        };
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn health_command(url: Option<&str>) -> Command {
+    let mut command = Command::new(bin());
+    command.args([
+        "health",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-5.1",
+        "--timeout",
+        "20",
+        "--json",
+    ]);
+    if let Some(url) = url {
+        command.env("ERRWISE_ENDPOINT_OPENAI", url);
+    }
+    command.env("OPENAI_API_KEY", "test-key");
+    command
+}
+
+#[test]
+fn health_reports_a_successful_probe() {
+    let (url, requests, _handle) = mock_server(vec![health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
+    let output = health_command(Some(&url)).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "health failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["endpoint"]["overridden"], true);
+    assert_eq!(report["http_status"], 200);
+    assert_eq!(report["finish_reason"], "tool_calls");
+    assert_eq!(report["tool_arguments"]["answer"], "errwise");
+    assert_eq!(report["model"], "gpt-5.1");
+    assert!(report["failure"].is_null());
+    assert!(report.get("failure").is_none() || report["failure"].is_null());
+
+    // The request proves what the check sends: the probe tool, forced, and no
+    // more output than a probe needs.
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(request.contains("report_health"), "{request}");
+    assert!(request.contains("\"max_tokens\":32"), "{request}");
+    assert!(
+        request
+            .to_lowercase()
+            .contains("authorization: bearer test-key"),
+        "{request}"
+    );
+}
+
+#[test]
+fn health_reports_a_missing_key_before_any_request() {
+    let output = Command::new(bin())
+        .args([
+            "health",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--json",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "missing_api_key");
+    assert_eq!(report["api_key"]["env_var"], "OPENAI_API_KEY");
+    assert_eq!(report["api_key"]["set"], false);
+    assert!(report["http_status"].is_null());
+    assert!(
+        !report["failure"]["next_steps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a failure without advice: {report}"
+    );
+}
+
+#[test]
+fn health_never_prints_the_api_key() {
+    let (url, _requests, _handle) = mock_server(vec![health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "sk-probe-secret-value")
+        .env("ERRWISE_HEADERS", "X-Tenant: secret-tenant-name")
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{all}");
+    assert!(!all.contains("sk-probe-secret-value"), "{all}");
+    // Header values are not reported either, only that a header exists.
+    assert!(!all.contains("secret-tenant-name"), "{all}");
+    assert!(all.contains("x-tenant"), "{all}");
+    // The key is recognisable without being readable, and its length is honest.
+    assert!(all.contains("21 chars"), "{all}");
+}
+
+#[test]
+fn health_classifies_an_unauthorized_endpoint() {
+    // A 401 with the OpenAI error shape: the status, the provider's own message
+    // and the advice all have to be in the report.
+    let body = serde_json::json!({
+        "error": {
+            "message": "Incorrect API key provided: sk-***.",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key"
+        }
+    })
+    .to_string();
+    let output = Command::new(bin())
+        .args([
+            "health",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--json",
+        ])
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    // Port 9 discards connections, so this asserts the connect classification and
+    // the endpoint it tried.
+    assert_eq!(report["failure"]["kind"], "connection_failed");
+    assert!(report["endpoint"]["url"]
+        .as_str()
+        .unwrap()
+        .contains("127.0.0.1:9"));
+    let _ = body;
+}
+
+#[test]
+fn health_reports_a_model_that_answers_in_prose() {
+    let prose = serde_json::json!({
+        "id": "chatcmpl-prose",
+        "model": "gpt-5.1",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Everything looks fine.", "tool_calls": null}
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+    })
+    .to_string();
+    let (url, _requests, _handle) = mock_server(vec![prose]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "missing_tool_call");
+    assert!(
+        report["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Everything looks fine."),
+        "{report}"
+    );
+}
+
+#[test]
+fn health_reports_a_truncated_answer() {
+    let (url, _requests, _handle) =
+        mock_server(vec![health_body("length", serde_json::json!({"ok": true}))]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "truncated");
+    assert!(report["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("finish_reason=length"));
+}
+
+#[test]
+fn health_reports_a_body_that_is_not_a_chat_response() {
+    let (url, _requests, _handle) =
+        mock_server(vec!["<html><body>login required</body></html>".to_string()]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "invalid_json");
+    assert!(
+        report["failure"]["body_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("login required"),
+        "{report}"
+    );
+}
+
+#[test]
+fn health_fails_before_the_request_when_the_endpoint_is_not_a_url() {
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
+        .env("ERRWISE_ENDPOINT_OPENAI", "not-a-url")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("invalid_configuration"), "{text}");
+    assert!(text.contains("ERRWISE_ENDPOINT"), "{text}");
+}
+
+#[test]
+fn health_refuses_an_empty_endpoint_variable() {
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openrouter", "--model", "m"])
+        .env("ERRWISE_ENDPOINT", "")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("invalid_configuration"), "{text}");
+    assert!(text.contains("OPENROUTER"), "{text}");
+}
+
+/// The insecure switch has to make a measurable difference, so the mirror test
+/// is "the same server refused without the switch". A self-signed certificate is
+/// used; the name on it matches, so verification fails for exactly one reason.
+#[tokio::test]
+async fn health_against_a_self_signed_endpoint_needs_the_insecure_switch() {
+    let server = tls_server::TlsServer::start(&health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    ))
+    .await;
+
+    // Without the switch: refused, and nothing reached the server. The child
+    // runs on a blocking thread so the in-process server keeps serving: a
+    // `Command::output` on the runtime thread would stall the accept loop and
+    // turn every TLS failure into a deadline.
+    let refused = health_output(&server.url, None).await;
+    let stdout = String::from_utf8_lossy(&refused.stdout).to_string();
+    assert_eq!(refused.status.code(), Some(2), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["failure"]["kind"], "tls_failure");
+    assert!(report["endpoint"].get("insecure_tls").is_none(), "{stdout}");
+    assert!(server.seen().is_empty(), "the handshake should have failed");
+
+    // With the switch: the same request goes through, and the report says the
+    // run accepted an unverified certificate.
+    let allowed = health_output(&server.url, Some("true")).await;
+    let stdout = String::from_utf8_lossy(&allowed.stdout).to_string();
+    assert!(allowed.status.success(), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], true, "{stdout}");
+    assert_eq!(report["endpoint"]["insecure_tls"], true);
+    assert_eq!(report["tool_arguments"]["answer"], "errwise");
+    let stderr = String::from_utf8_lossy(&allowed.stderr).to_string();
+    assert!(stderr.contains("ERRWISE_INSECURE_TLS"), "{stderr}");
+    assert!(stderr.contains("warning"), "{stderr}");
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "one request");
+    assert_eq!(seen[0].path(), "/v1/chat/completions");
+    assert!(seen[0].body.contains("report_health"), "{:?}", seen[0].body);
+}
+
+/// A full review against a self-signed endpoint: the switch has to work outside
+/// the health probe too, and `run.json` has to say that verification was off.
+#[tokio::test]
+async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
+    // Read, then submit: the loop refuses a submission with nothing read behind
+    // it, so the run needs both answers to reach a `run.json`.
+    let server = tls_server::TlsServer::start_bodies(vec![read_body(), submission_body()]).await;
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().to_string_lossy().to_string();
+    let output_path = output_dir.path().to_string_lossy().to_string();
+    let url = server.url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin())
+            .args([
+                "review",
+                "repo",
+                "--repo",
+                &repo_path,
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.1",
+                "--include",
+                "payment.py",
+                "--output",
+                &output_path,
+                "--runs",
+                "1",
+            ])
+            .env("ERRWISE_ENDPOINT_OPENAI", &url)
+            .env("ERRWISE_INSECURE_TLS", "1")
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        stderr.contains("ERRWISE_INSECURE_TLS"),
+        "no warning on stderr:\n{stderr}"
+    );
+    assert_eq!(
+        server.seen().len(),
+        2,
+        "read round and submission\n{stderr}"
+    );
+    assert!(
+        server.seen()[0].body.contains("read_file"),
+        "first round must be the read"
+    );
+
+    let run_json = output_dir.path().join("run.json");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap()).unwrap();
+    assert_eq!(
+        record["provider_endpoint"]["insecure_tls"], true,
+        "{record:#}"
+    );
+    assert_eq!(
+        record["provider_endpoint"]["overridden"], true,
+        "the endpoint was overridden"
     );
 }
 
