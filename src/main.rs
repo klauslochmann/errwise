@@ -113,7 +113,9 @@ struct ReviewArgs {
     /// Largest source file to review.
     #[arg(long, default_value_t = 200_000)]
     max_file_bytes: usize,
-    /// Approximate largest review unit in characters.
+    /// Largest review unit in characters of source. Only groups files into
+    /// units; no source text is sent, so an oversized file is reviewed rather
+    /// than refused.
     #[arg(long, default_value_t = 60_000)]
     max_unit_chars: usize,
     /// Context lines around changed lines in diff mode.
@@ -140,14 +142,10 @@ struct ReviewArgs {
     /// Verdict cache reused across invocations. Defaults to <output>/dedup-cache.jsonl.
     #[arg(long)]
     dedup_cache: Option<PathBuf>,
-    /// Let the model read the unit before submitting (agentic exploration).
-    /// Off by default; the single-shot review is the measured baseline.
-    #[arg(long, env = "ERRWISE_AGENTIC", default_value_t = false)]
-    agentic: bool,
-    /// Model rounds per unit in agentic mode. One round is one request, whether
-    /// it reads or submits.
-    #[arg(long, env = "ERRWISE_AGENTIC_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
-    agentic_max_steps: usize,
+    /// Model rounds per unit. One round is one request, whether it reads or
+    /// submits; this is the primary cost control.
+    #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
+    max_steps: usize,
 }
 
 #[derive(Debug, Args)]
@@ -303,8 +301,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 baseline_aware: args.baseline_aware,
                 max_repairs: args.max_repairs,
                 sampling,
-                agentic: args.agentic,
-                max_steps: args.agentic_max_steps,
+                max_steps: args.max_steps,
             };
 
             if args.runs <= 1 {

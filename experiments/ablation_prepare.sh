@@ -25,11 +25,16 @@ RECALL_PROMPT="${RECALL_PROMPT:-$SRC/experiments/prompts/explore-recall.md}"
 CONTROL_CAMPAIGN="${CONTROL_CAMPAIGN:-$EXPERIMENT_DIR/agentic-baseline-20261207}"
 RUNS="${RUNS:-5}"
 
+# NOTE: pinned to the revision in ERRWISE_HEAD. The recall arm is built from a
+# worktree at that revision, so the flag names and the prompt path have to match
+# that revision's CLI, not the current one. The single-shot arm that the archived
+# control campaign measured no longer exists in the current build; reproducing
+# the control requires checking out the revision the campaign was run at.
 if [[ ! -f "$RECALL_PROMPT" ]]; then
   echo "recall prompt not found: $RECALL_PROMPT" >&2
   exit 2
 fi
-if cmp -s "$RECALL_PROMPT" <(git -C "$SRC" show "$ERRWISE_HEAD:prompts/explore.md"); then
+if cmp -s "$RECALL_PROMPT" <(git -C "$SRC" show "$ERRWISE_HEAD:prompts/review.md"); then
   echo "recall prompt is identical to control; refusing to prepare a no-op" >&2
   exit 2
 fi
@@ -51,12 +56,11 @@ def blob_sha(path):
     ).hexdigest()
 
 expect = {
-    "system_prompt_sha256": blob_sha("prompts/system.md"),
-    "agentic_prompt_sha256": blob_sha("prompts/explore.md"),
+    "agentic_prompt_sha256": blob_sha("prompts/review.md"),
     "schema_sha256": blob_sha("schemas/findings.schema.json"),
     "policy_sha256": blob_sha("policies/default.yaml"),
 }
-fields = ("repo_tree", "system_prompt_sha256", "agentic_prompt_sha256",
+fields = ("repo_tree", "agentic_prompt_sha256",
           "schema_sha256", "policy_sha256", "requested_model", "provider_slug",
           "temperature", "max_unit_chars", "max_units", "max_steps",
           "repo_head", "context_lines")
@@ -76,8 +80,7 @@ if problems:
     sys.exit(3)
 print("control arm verified: same repo tree, policy, schema and prompts as HEAD")
 print(f"  repo_tree  {first.get('repo_tree')}")
-print(f"  system     {first.get('system_prompt_sha256')}")
-print(f"  explore    {first.get('agentic_prompt_sha256')}")
+print(f"  prompt     {first.get('agentic_prompt_sha256')}")
 print(f"  model/slug {first.get('requested_model')} / {first.get('provider_slug')}"
       f"  temp {first.get('temperature')}  unitcap {first.get('max_unit_chars')}"
       f"  steps {first.get('max_steps')}")
@@ -90,7 +93,7 @@ if [[ ! -d "$dir/.git" ]]; then
 else
   git -C "$dir" checkout --detach "$ERRWISE_HEAD"
 fi
-cp "$RECALL_PROMPT" "$dir/prompts/explore.md"
+cp "$RECALL_PROMPT" "$dir/prompts/review.md"
 echo "=== building recall arm at $ERRWISE_HEAD ==="
 (cd "$dir" && cargo build --locked)
 "$dir/target/debug/errwise" --version
@@ -100,8 +103,8 @@ python3 "$SRC/experiments/write_ablation_provenance.py" \
   --repo "$REPO" \
   --errwise-head "$ERRWISE_HEAD" \
   --recall-binary "$dir/target/debug/errwise" \
-  --recall-prompt "$dir/prompts/explore.md" \
-  --control-prompt "$SRC/prompts/explore.md" \
+  --recall-prompt "$dir/prompts/review.md" \
+  --control-prompt "$SRC/prompts/review.md" \
   --control-campaign "$CONTROL_CAMPAIGN" \
   --src "$SRC" \
   --runs "$RUNS" \
@@ -109,7 +112,7 @@ python3 "$SRC/experiments/write_ablation_provenance.py" \
   --provider-slug "${PROVIDER_SLUG:-cohere}" \
   --temperature "${TEMPERATURE:-0.0}" \
   --max-unit-chars "${MAX_UNIT_CHARS:-200000}" \
-  --agentic-max-steps "${AGENTIC_MAX_STEPS:-50}"
+  --max-steps "${MAX_STEPS:-50}"
 
 echo
 echo "prepared. campaign dir: $OUT_ROOT"

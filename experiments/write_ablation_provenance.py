@@ -41,7 +41,7 @@ def main() -> int:
     parser.add_argument("--provider-slug", required=True)
     parser.add_argument("--temperature", required=True, type=float)
     parser.add_argument("--max-unit-chars", required=True, type=int)
-    parser.add_argument("--agentic-max-steps", required=True, type=int)
+    parser.add_argument("--max-steps", required=True, type=int)
     args = parser.parse_args()
 
     if not args.recall_binary.is_file():
@@ -74,14 +74,14 @@ def main() -> int:
         "provider_slug": args.provider_slug,
         "temperature": args.temperature,
         "max_unit_chars": args.max_unit_chars,
-        "agentic_max_steps": args.agentic_max_steps,
+        "max_steps": args.max_steps,
         "runs_per_arm": args.runs,
         "arms": {
             "control": {
                 "kind": "archived",
                 "campaign": str(args.control_campaign),
                 "runs": len(control_runs),
-                "prompt": "prompts/explore.md (committed)",
+                "prompt": "prompts/review.md (committed)",
                 "prompt_sha256": hashlib.sha256(control_prompt).hexdigest(),
             },
             "recall": {
@@ -92,7 +92,6 @@ def main() -> int:
             },
         },
         "reference_hashes": {
-            "system_prompt_sha256": git_sha(args.src, args.errwise_head, "prompts/system.md"),
             "schema_sha256": git_sha(args.src, args.errwise_head, "schemas/findings.schema.json"),
             "policy_sha256": git_sha(args.src, args.errwise_head, "policies/default.yaml"),
         },

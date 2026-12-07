@@ -65,7 +65,7 @@ inputs:
     required: false
     default: "100"
   max-unit-chars:
-    description: Maximum review unit size in characters
+    description: Review unit size in characters of source; groups files into units
     required: false
     default: "60000"
   max-file-bytes:

@@ -33,7 +33,7 @@ ERRWISE_ENV="${ERRWISE_ENV:-/home/lochmann/.config/thegan/env}"
 INCLUDE="${INCLUDE:-src/**/*.rs}"
 MAX_UNIT_CHARS="${MAX_UNIT_CHARS:-200000}"
 TEMPERATURE="${TEMPERATURE:-0.0}"
-AGENTIC_MAX_STEPS="${AGENTIC_MAX_STEPS:-50}"
+MAX_STEPS="${MAX_STEPS:-50}"
 
 STAMP="${STAMP:-agentic-rust-src-$(date +%Y%m%d)}"
 OUT_ROOT="$EXPERIMENT_DIR/$STAMP"
@@ -76,13 +76,18 @@ record = {
                                      capture_output=True, text=True).stdout.strip()),
     "artifacts_sha256": {
         name: sha(src / name)
-        for name in ("prompts/explore.md", "prompts/system.md",
+        for name in ("prompts/review.md",
                      "schemas/read-file.schema.json", "schemas/findings.schema.json")
     },
 }
 pathlib.Path(target).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
 PY
 
+# NOTE: this script drove two arms, single-shot and agentic, to measure the
+# difference between them. The single-shot path is gone from the current build,
+# so from this revision on there is one arm and `--max-steps` is the only knob.
+# The archived campaign in ~/errwise-experiments was produced by the revision
+# that still had both arms.
 FAILED=()
 run_one() {  # $1 arm, $2 index
   local arm="$1" i="$2"
@@ -93,8 +98,7 @@ run_one() {  # $1 arm, $2 index
   fi
   rm -rf "$out"
   echo "=== $arm run $i/$RUNS -> $out ==="
-  local extra=()
-  [[ "$arm" == "agentic" ]] && extra=(--agentic --agentic-max-steps "$AGENTIC_MAX_STEPS")
+  local extra=(--max-steps "$MAX_STEPS")
   set +e
   "$BIN" review repo \
     --repo "$REPO" \

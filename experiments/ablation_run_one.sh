@@ -28,7 +28,7 @@ EXPERIMENT_DIR="${EXPERIMENT_DIR:-/home/lochmann/errwise-experiments}"
 ERRWISE_ENV="${ERRWISE_ENV:-/home/lochmann/.config/thegan/env}"
 MAX_UNIT_CHARS="${MAX_UNIT_CHARS:-200000}"
 TEMPERATURE="${TEMPERATURE:-0.0}"
-AGENTIC_MAX_STEPS="${AGENTIC_MAX_STEPS:-50}"
+MAX_STEPS="${MAX_STEPS:-50}"
 STAMP="${STAMP:-prompt-ablation-$(date +%Y%m%d)}"
 OUT_ROOT="${OUT_ROOT:-$EXPERIMENT_DIR/$STAMP}"
 BUILD_ROOT="${BUILD_ROOT:-$EXPERIMENT_DIR/$STAMP-builds}"
@@ -59,6 +59,9 @@ if [[ -z "${OPENROUTER_API_KEY:-}" ]]; then
   exit 2
 fi
 
+# NOTE: the binary this runs is the recall arm, built at ERRWISE_HEAD by
+# ablation_prepare.sh. Keep the flags in step with that revision, not with the
+# current one.
 REPO_HEAD="$(git -C "$REPO" rev-parse HEAD)"
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -76,8 +79,7 @@ set +e
   --temperature "$TEMPERATURE" \
   --max-unit-chars "$MAX_UNIT_CHARS" \
   --runs 1 \
-  --agentic \
-  --agentic-max-steps "$AGENTIC_MAX_STEPS" \
+  --max-steps "$MAX_STEPS" \
   --output "$OUT" >> "$OUT/run.log" 2>&1
 code=$?
 set -e
@@ -87,7 +89,7 @@ echo "exit code: $code"
 # Exit 1 means a blocking finding, which is the expected outcome, not an error.
 # Exit 2 is a technical error and has to be visible in the job list.
 python3 - "$OUT/job.json" "$ARM" "$INDEX" "$code" "$started" "$finished" \
-  "$REPO_HEAD" "$MODEL" "$PROVIDER_SLUG" "$MAX_UNIT_CHARS" "$AGENTIC_MAX_STEPS" <<'PY'
+  "$REPO_HEAD" "$MODEL" "$PROVIDER_SLUG" "$MAX_UNIT_CHARS" "$MAX_STEPS" <<'PY'
 import json, pathlib, sys
 out, arm, index, code, started, finished, repo_head, model, slug, unitcap, steps = sys.argv[1:]
 record = {
@@ -100,7 +102,7 @@ record = {
     "model": model,
     "provider_slug": slug,
     "max_unit_chars": int(unitcap),
-    "agentic_max_steps": int(steps),
+    "max_steps": int(steps),
     "technical_error": int(code) > 1,
 }
 pathlib.Path(out).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")

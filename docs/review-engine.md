@@ -1,8 +1,8 @@
-# The agentic exploration round
+# The review engine
 
-Errwise is a deterministic harness around a single forced tool call. This
-document describes the one optional mode that changes what the model may do
-inside a unit, why it is opt-in, and exactly where its limits are.
+Errwise is a deterministic harness around a model that reads. This document
+describes what a review unit actually is, why it is built that way, and exactly
+where its limits are.
 
 ## Why
 
@@ -18,22 +18,23 @@ independent agentic reviewer over the same 61 files at one frozen commit:
 
 The loop finds materially more and is not less repeatable. It also inflates
 severity by about one level and occasionally stops early. The conclusion taken
-from that experiment was: **the loop as a detector, Errwise as the gate.**
+from that experiment was: **the loop as a detector, Errwise as the gate** — and
+that is what Errwise now is. There is one way to review a unit: the model gets
+the task, not the source, and has to fetch what it wants to see. The
+deterministic parts — validation, priorities, exit codes — stay exactly where
+they were.
 
-`--agentic` is that conclusion as a mode: the model gets the task, not the
-source, and has to fetch what it wants to see — and the deterministic parts —
-validation, priorities, exit codes — stay exactly where they were.
+Earlier releases offered a single-shot alternative next to this one, and the
+campaigns in [agentic-vs-baseline.md](agentic-vs-baseline.md) measure it as the
+control arm. The code path is gone; the measurements are not.
 
-## What changes, and what does not
-
-Changes:
+## How a unit is reviewed
 
 - Each unit is a short conversation instead of one request. A round must call a
   tool: `tool_choice` is `required`. The submission is not forced — it stays one
-  tool of four — but the model can no longer finish by talking, which under
-  `auto` it did indefinitely. Should a provider still answer without a tool
-  call, prose is never parsed: the loop answers it once with "submit now" and
-  fails only if the model keeps talking.
+  tool of four — but the model cannot finish by talking either. Should a
+  provider still answer without a tool call, prose is never parsed: the loop
+  answers it once with "submit now" and fails only if the model keeps talking.
 - The first message is an **inventory**, not the source: the unit number, the
   files and, in diff mode, the line range under review of each. No source text.
   The model calls `read_file` for every line it wants to see, the way a coding
@@ -47,8 +48,8 @@ Changes:
   submission before the first read, or one citing a file that was named but never
   opened, is an ordinary invalid submission: it goes back through the repair
   path, so the model can still read and resubmit. The check exists because a
-  model can write a plausible quote from memory; without it the mode would be
-  single-shot with a lucky memory.
+  model can write a plausible quote from memory; without it the review would be
+  a reviewer with a lucky memory.
 - A round cut off by the output budget is a typed `Truncated` error, not a
   missing tool call. The loop reacts differently: it compacts the conversation
   and tells the model to be concise, because replaying the identical request
@@ -62,15 +63,16 @@ Does not change:
   repaired up to `--max-repairs` times and then fails the unit.
 - Scoring. Priorities still come from `Policy::score`; the model cannot assign
   one.
-- `--runs` and deduplication. Multi-run mode works the same on top.
+- `--runs` and deduplication. A multi-run review runs this loop per run and
+  merges the results as before.
 
 ## Limits
 
-These are enforced in `src/review/agentic.rs`, not requested in the prompt:
+These are enforced in `src/review/round.rs`, not requested in the prompt:
 
 | Limit | Value |
 |---|---|
-| model rounds per unit (`--agentic-max-steps`) | 50 |
+| model rounds per unit (`--max-steps`) | 50 |
 | lines per `read_file` | 400 |
 | bytes per `read_file` / `search` result | 32 KiB |
 | paths per `list_files` | 200 |
@@ -83,7 +85,7 @@ These are enforced in `src/review/agentic.rs`, not requested in the prompt:
 | conversation size that triggers compaction | ~200k tokens (chars / 4) |
 | inspection results kept verbatim across a compaction | 6 most recent |
 | soft nudges (prose round, truncation) before failing | 2 |
-| protocol retries | 1, as in single-shot mode |
+| protocol retries | 1 |
 | transport retries (connection/body, request unchanged) | 3 |
 | client deadline per provider call | 600 s |
 
@@ -112,7 +114,7 @@ Reachability:
 - Line ranges are clamped to the file; a range that starts past the end is an
   error, a range that runs past the end is truncated.
 - There is no shell, no network, no write and no repository-wide listing. The
-  unit is the whole scope of an agentic review.
+  unit is the whole scope of a review.
 
 Termination:
 
@@ -202,13 +204,13 @@ before any submission — round budget, read budget, repeat check — an attempt
 has a record of what it did. Attempts never repeat a step that an earlier
 attempt already carries.
 
-`run.json` records `agentic`, `max_steps`,
-`compact_at_tokens` and `agentic_prompt_sha256` in its environment block. The
-agentic loop sends its own system prompt, so `system_prompt_sha256` alone would
-describe a prompt this run never sent. An agentic run also gets a different
-`input_fingerprint` domain tag (`errwise-agentic-input-v3`) than a single-shot
-run with the same findings. Two runs that differ in how the model reaches the
-source must not look identical.
+`run.json` records `agentic` (always `true`, and kept so a reader of an old
+record can tell the two generations apart), `max_steps`, `compact_at_tokens` and
+`agentic_prompt_sha256` in its environment block. The digest names the system
+prompt this run actually sent, because the prompt is part of the experiment. The
+`input_fingerprint` carries the domain tag `errwise-agentic-input-v3`, so a
+finding set produced by this generation of the tool can never be mistaken for one
+an older single-shot run produced.
 
 Each unit's `status.json` carries a computed `summary` next to the raw steps:
 `rounds`, `reads`, `searches`, `lists`, `prose_rounds`, `truncated_rounds`,
@@ -224,14 +226,17 @@ zero tokens.
 ## Cost
 
 Every round is a billed call. A run that reads three times and then submits is
-four calls instead of one, so the mode is off by default and the round budget is
-the primary cost control. `--agentic-max-steps 1` is a single round: the model
-has no read behind it, the submission is refused and the unit fails, which is the
-right outcome for a budget that cannot pay for the read.
+four calls, so the round budget is the primary cost control. `--max-steps 1` is a
+single round: the model has no read behind it, the submission is refused and the
+unit fails, which is the right outcome for a budget that cannot pay for the read.
 
 ## Measuring it
 
-The honest way to judge the mode is the same campaign as the baseline: the same
-files, the same model, the same number of runs, `--agentic` on one side and off
-on the other. The tooling in [`experiments/`](../experiments/) and the analysis
-in [`docs/cross-tool-baseline.md`](cross-tool-baseline.md) apply unchanged.
+Two things are worth measuring, and they are different questions. The prompt is
+one: the loop's behaviour depends on `prompts/review.md`, so a candidate prompt
+is compared against the shipped one over the same files, model and number of
+runs — that is what `experiments/prompt-ablation` does, and the result so far is
+that the prompt, not the loop, moves recall. The other is agreement with an
+independent reviewer, which is
+[`docs/cross-tool-baseline.md`](cross-tool-baseline.md). The tooling in
+[`experiments/`](../experiments/) applies to both.

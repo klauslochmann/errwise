@@ -1,11 +1,10 @@
-//! The optional agentic exploration round.
+//! The review round: one unit, one conversation.
 //!
-//! A single-shot review hands the model the unit text and forces one
-//! `submit_findings` call. An agentic reviewer does not work that way: it gets a
-//! task, looks up the files itself and decides what it needs to read. The
-//! cross-tool baseline showed that this way of working finds materially more
-//! defects, but also that it inflates severity and occasionally wanders. This
-//! module keeps the way of working and puts the harness around it:
+//! A reviewer does not work by being handed the source and asked for a verdict
+//! in one shot: it gets a task, looks up the files itself and decides what it
+//! needs to read. The cross-tool baseline showed that this way of working finds
+//! materially more defects, but also that it inflates severity and occasionally
+//! wanders. This module keeps the way of working and puts the harness around it:
 //!
 //! - the first message is an *inventory*: which files the unit contains and
 //!   which lines are under review. No source text at all. The model has to call
@@ -19,9 +18,9 @@
 //!   cannot emit a severity.
 //!
 //! The loop never writes, never runs a command and never leaves the unit: it is a
-//! reader with a budget. Being agentic changes how the model gets to the source,
-//! never what it may report: validation, the repair path and the scoring are the
-//! same code as in single-shot mode.
+//! reader with a budget. Reading changes how the model gets to the source, never
+//! what it may report: validation, the repair path and the scoring are the
+//! same code for every unit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,11 +81,10 @@ pub(super) const MAX_TRANSPORT_RETRIES: usize = 3;
 /// unit made: the unit never reached a submission of its own.
 const ABORT_OUTCOME: &str = "agentic_abort";
 
-/// Run one unit in agentic mode.
+/// Run one unit as a conversation.
 ///
-/// The signature mirrors `Reviewer::submit_unit` so the caller does not care
-/// which mode is active. Everything after the loop — validation, repair,
-/// artifact writing — is shared with the single-shot path.
+/// The caller owns the unit, the source and the artifacts; this function owns
+/// the loop and nothing else.
 pub(super) async fn submit_unit(
     provider: &dyn ReviewProvider,
     unit: &Unit,
@@ -129,7 +127,7 @@ pub(super) async fn submit_unit(
     // The conversation starts with the inventory, not with the source. Every
     // round after that is appended as it happens.
     let mut messages = vec![
-        json!({"role": "system", "content": crate::providers::EXPLORE_SYSTEM_PROMPT}),
+        json!({"role": "system", "content": crate::providers::REVIEW_SYSTEM_PROMPT}),
         json!({"role": "user", "content": unit.inventory}),
     ];
 
@@ -429,13 +427,13 @@ async fn run_round(
 ) -> Round {
     if state.steps.len() >= state.max_steps {
         return Round::Fail(state.failure(format!(
-            "agentic review used all {} round(s) without calling {TOOL_NAME}",
+            "review used all {} round(s) without calling {TOOL_NAME}",
             state.max_steps
         )));
     }
     state.last_new_lines = 0;
 
-    let completion = match provider.explore(messages).await {
+    let completion = match provider.review_round(messages).await {
         Ok(completion) => completion,
         Err(error) => return provider_error_round(state, messages, error),
     };
@@ -531,7 +529,7 @@ async fn run_round(
             },
         );
         return Round::Fail(state.failure(format!(
-            "agentic review repeated the identical {} call {} times; the model is stuck",
+            "review repeated the identical {} call {} times; the model is stuck",
             call.name,
             repeats + 1
         )));
@@ -542,8 +540,7 @@ async fn run_round(
         Ok(value) => value,
         Err(error) => {
             // A malformed argument object is not fatal: the model is told what
-            // was wrong and gets another round, the same "repair by
-            // information" the single-shot path uses.
+            // was wrong and gets another round: repair by information.
             let note = format!("arguments are not valid JSON: {error}");
             state.record(
                 messages,
@@ -647,7 +644,7 @@ async fn run_round(
     // record shows which call exhausted it.
     if state.read_bytes > MAX_TOTAL_READ_BYTES {
         return Round::Fail(state.failure(format!(
-            "agentic review read more than {MAX_TOTAL_READ_BYTES} bytes in one unit"
+            "review read more than {MAX_TOTAL_READ_BYTES} bytes in one unit"
         )));
     }
     // Keep the conversation from growing without bound: past the context budget
@@ -938,8 +935,8 @@ fn estimate_tokens(messages: &[Value]) -> usize {
 }
 
 /// The round in which the model submitted findings: validate, accept, repair or
-/// fail. Identical in effect to the single-shot path, because the validation and
-/// repair rules are the contract, not the transport.
+/// fail. The validation and repair rules are the contract, not the transport, so
+/// this is the same code for every unit.
 #[allow(clippy::too_many_arguments)]
 fn submission_round(
     state: &mut State,
@@ -1037,7 +1034,7 @@ fn submission_round(
 /// from memory — it has seen this repository's style in thousands of training
 /// documents. Validation against the real source catches a wrong quote, but a
 /// quote that happens to be right still has to come from a file that was read;
-/// otherwise the "agentic" review is a single-shot review with a lucky memory.
+/// otherwise the review is a reviewer with a lucky memory.
 /// Every cited path must therefore be one the model read in this unit.
 fn unread_citations(payload: &Value, read_paths: &BTreeSet<String>) -> Vec<String> {
     let mut errors = Vec::new();
@@ -1118,7 +1115,7 @@ fn stall_round(state: &mut State, messages: &mut Vec<Value>) -> Option<Round> {
             },
         );
         return Some(Round::Fail(state.failure(format!(
-            "agentic review made no progress for {} round(s) ({} distinct source line(s) read); the model kept searching instead of calling {TOOL_NAME}",
+            "review made no progress for {} round(s) ({} distinct source line(s) read); the model kept searching instead of calling {TOOL_NAME}",
             state.stalled_rounds, seen
         ))));
     }
@@ -1240,7 +1237,7 @@ fn read_file(
 }
 
 /// List the unit's own files matching a glob. Never the repository: a unit is
-/// the entire scope of an agentic review.
+/// the entire scope of a review.
 fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, String> {
     let pattern = arguments
         .get("pattern")
@@ -1275,7 +1272,7 @@ fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, Str
 
 /// Search the unit's own files for a literal substring and return the matching
 /// lines with their numbers. Never the repository: a unit is the entire scope of
-/// an agentic review.
+/// a review.
 ///
 /// A plain substring, not a regex: a regex would need a more forgiving schema
 /// and invites a model to search for the defect it expects rather than the
@@ -1374,7 +1371,6 @@ mod tests {
         Unit {
             id: 1,
             files: vec!["payment.py".into()],
-            prompt: "prompt".into(),
             inventory: "review unit 1\n\npayment.py — whole file, 28 line(s)\n".into(),
         }
     }
@@ -1478,8 +1474,8 @@ mod tests {
     }
 
     #[test]
-    fn the_exploration_request_requires_a_tool_call_and_offers_the_tools() {
-        let request = crate::providers::build_exploration_request(
+    fn the_review_request_requires_a_tool_call_and_offers_the_tools() {
+        let request = crate::providers::build_review_request(
             crate::model::ProviderKind::Openrouter,
             "deepseek/test",
             &[json!({"role": "user", "content": "u"})],
@@ -1527,13 +1523,13 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_without_exploration_fails_loudly() {
-        struct OnlySubmit;
+    fn a_provider_without_the_dedup_contract_fails_loudly() {
+        struct OnlyReview;
         #[async_trait::async_trait]
-        impl ReviewProvider for OnlySubmit {
-            async fn submit(
+        impl ReviewProvider for OnlyReview {
+            async fn review_round(
                 &self,
-                _user_prompt: &str,
+                _messages: &[Value],
             ) -> std::result::Result<Completion, ProviderError> {
                 unreachable!("not called")
             }
@@ -1544,8 +1540,12 @@ mod tests {
                 "fake"
             }
         }
-        let error = futures_lite_block_on(OnlySubmit.explore(&[])).unwrap_err();
-        assert!(error.message.contains("does not support the agentic"));
+        let error = futures_lite_block_on(OnlyReview.submit_contract(
+            &crate::providers::dedup_contract().unwrap(),
+            "u",
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("does not support the"));
     }
 
     /// Minimal blocking executor for the one async call in this test module,
@@ -1578,8 +1578,8 @@ mod tests {
 
     #[test]
     fn source_line_is_reachable_for_the_repair_prompt() {
-        // The agentic path reuses the single-shot repair prompt, which needs the
-        // real source line; this guards that the helper is still exported.
+        // The repair prompt needs the real source line; this guards that the
+        // helper is still exported.
         let line = crate::review::source_line(&source(), "payment.py", 19).unwrap();
         assert_eq!(line, "        pass");
     }

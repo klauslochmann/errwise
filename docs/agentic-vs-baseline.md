@@ -1,5 +1,11 @@
 # Agentic mode vs. the baseline — design and results
 
+> **Historical.** This document compares two modes that existed side by side.
+> The single-shot mode is gone: the agentic loop is now the only way Errwise
+> reviews a unit, so the control arm below can only be reproduced from the
+> revision that still had it. The numbers stand as measurements; the *mode*
+> they were measuring against does not.
+
 The first half of this document is the **pre-registration**: hypothesis,
 metrics and decision rule, written before the agentic runs existed, so they
 could not be chosen after the numbers were in. The *Results* section at the end

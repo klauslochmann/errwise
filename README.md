@@ -85,8 +85,8 @@ In every case the runtime requirements are:
 
 - Git for `review diff` and `review repo`,
 - an OpenAI or OpenRouter API key for reviews,
-- a model that supports tool calling. Errwise forces one `submit_findings` call
-  and rejects free-form answers.
+- a model that supports tool calling. A review round must be a tool call, and
+  free-form answers are never parsed.
 
 ## Quick start
 
@@ -139,8 +139,8 @@ Artifacts are written to `.errwise/` by default:
 - `coverage.json`: reviewed and skipped files in repository mode,
 - `baseline-diff.json`: baseline comparison, when configured,
 - `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
-- `units/unit-NNN/rounds.jsonl`: one JSON object per exploration round, appended
-  live while the unit runs (agentic mode).
+- `units/unit-NNN/rounds.jsonl`: one JSON object per round, appended live while
+  the unit runs.
 
 ## What Errwise detects
 
@@ -346,43 +346,41 @@ numbers, the separate `amazon/ergo-1.0` campaign and its sampling caveat are in
 tools are in [`experiments/`](experiments/).
 
 How does a self-consistent reviewer compare to an independent one? A cross-tool
-baseline runs an agentic reviewer over the same source and reports the agreement
-between the two: roughly one anchor in five is shared, the loop finds materially
+baseline runs an independent reviewer over the same source and reports the
+agreement between the two: roughly one anchor in five is shared, the loop finds materially
 more, and it is not less repeatable — but it inherits a one-level severity bias
 and occasional empty runs. See
 [`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
 
-## Agentic exploration (opt-in)
+## How the review works
 
-The baseline's conclusion — use the loop as a detector and Errwise as the gate —
-is available as a mode. With `--agentic`, each unit becomes a short conversation
-that starts with an inventory of the unit's files and reviewed lines and no
-source text; the model calls `read_file` and `list_files` to fetch what it needs
-before it submits:
+Each review unit is a short conversation, not a single prompt. The model starts
+from an inventory of the unit's files and reviewed lines — and no source text —
+and calls `read_file`, `list_files` and `search` to fetch what it needs before it
+submits:
 
 ```sh
-errwise review repo --agentic --agentic-max-steps 50
+errwise review repo --max-steps 50
 ```
 
 A round must call a tool (`tool_choice: required`); `submit_findings` is one of
 them, so the model is never forced to submit, but it cannot finish by talking
 either. Should a provider answer in prose anyway, it is never parsed: it is
-nudged once toward `submit_findings` rather than failing outright. The model gets
-three inspection tools — `read_file`, `list_files` and `search` — and a
-submission that cites a file it never read is refused, so "agentic" cannot
-degrade into answering from memory. The finding schema, the validation, the
-repair path, the priorities and the exit codes are unchanged; scoring still
-comes from the policy. Reach and cost are bounded: reads are limited to the
-unit's own files, the round budget defaults to 50 and is the primary cost
-control, and every round is recorded per unit. A model that varies its searches
-without reading anything new is nudged after three dry rounds and stopped after
-six. Errwise sends no completion cap; a round cut off by the provider's default
-is still a typed error that triggers a compaction, not a doomed replay.
+nudged once toward `submit_findings` rather than failing outright. A submission
+that cites a file the model never read is refused, so the review cannot degrade
+into answering from memory. The finding schema, the validation, the repair path,
+the priorities and the exit codes are unchanged; scoring still comes from the
+policy. Reach and cost are bounded: reads are limited to the unit's own files,
+the round budget defaults to 50 and is the primary cost control, and every round
+is recorded per unit. A model that varies its searches without reading anything
+new is nudged after three dry rounds and stopped after six. Errwise sends no
+completion cap; a round cut off by the provider's default is still a typed error
+that triggers a compaction, not a doomed replay.
 
-The mode is off by default, and an agentic run is fingerprinted separately from a
-single-shot run with the same findings. Limits, recorded fields and how to
-measure the mode against the baseline are in
-[`docs/agentic-loop.md`](docs/agentic-loop.md).
+Why this is the only way Errwise asks a model to review, what the cross-tool
+baseline showed about it and how to measure it are in
+[`docs/review-engine.md`](docs/review-engine.md) and
+[`docs/agentic-vs-baseline.md`](docs/agentic-vs-baseline.md).
 
 ## Scientific background
 
