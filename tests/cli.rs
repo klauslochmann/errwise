@@ -610,6 +610,90 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
     );
 }
 
+#[test]
+fn the_run_record_names_the_reasoning_effort_it_used() {
+    // The effort decides whether a tool call is possible at all on the newer
+    // OpenAI models, so two runs that differ here are not the same run.
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_REASONING_EFFORT", "xhigh")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(output_dir.path().join("run.json")).unwrap();
+    assert!(text.contains("\"reasoning_effort\": \"xhigh\""), "{text}");
+}
+
+#[test]
+fn an_invented_reasoning_effort_fails_before_any_request() {
+    // Not a provider rejection in the middle of a run, but a configuration
+    // error at exit code 2, with the ladder in the message.
+    let output_dir = tempfile::tempdir().unwrap();
+    let matrix = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            ".",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_REASONING_EFFORT", "turbo")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(matrix.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&matrix.stderr);
+    assert!(stderr.contains("ERRWISE_REASONING_EFFORT"), "{stderr}");
+    assert!(stderr.contains("xhigh"), "{stderr}");
+}
+
+#[test]
+fn an_openrouter_run_with_a_reasoning_effort_stops_before_the_request() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            ".",
+            "--provider",
+            "openrouter",
+            "--model",
+            "deepseek/deepseek-v4.1-flash",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_REASONING_EFFORT", "high")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("openai"), "{stderr}");
+}
+
 // ---------------------------------------------------------------------------
 // Health check
 // ---------------------------------------------------------------------------
@@ -673,6 +757,31 @@ fn health_command(url: Option<&str>) -> Command {
     }
     command.env("OPENAI_API_KEY", "test-key");
     command
+}
+
+#[test]
+fn the_probe_carries_the_reasoning_effort_a_review_would_use() {
+    // Without this the probe answers a different question than the one that
+    // matters: an OpenAI model that reasons at its default refuses a function
+    // tool on Chat Completions, so a defaulted probe can be green while every
+    // review round comes back 400.
+    let (url, requests, _handle) = mock_server(vec![health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
+    let output = health_command(Some(&url))
+        .env("ERRWISE_REASONING_EFFORT", "none")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(body.contains("\"reasoning_effort\":\"none\""), "{body}");
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["reasoning_effort"], "none");
 }
 
 #[test]

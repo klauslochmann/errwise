@@ -206,7 +206,14 @@ attempt already carries.
 
 `run.json` records `agentic` (always `true`, and kept so a reader of an old
 record can tell the two generations apart), `max_steps`, `compact_at_tokens` and
-`agentic_prompt_sha256` in its environment block. The digest names the system
+`agentic_prompt_sha256` in its environment block. It also records the sampling
+policy the run was held to — `temperature`, `provider_slug`, `reasoning_enabled`
+and, on the OpenAI provider, `reasoning_effort` (from `ERRWISE_REASONING_EFFORT`,
+`none` when `--no-reasoning` was given). The effort belongs there for the same
+reason as the prompt digest: an OpenAI model that reasons at its default refuses
+a function tool call on Chat Completions, so a run at `effort: none` and a run at
+`effort: xhigh` are not two samples of the same experiment, and a comparison that
+cannot see the difference would report it as instability in the model. The digest names the system
 prompt this run actually sent, because the prompt is part of the experiment. The
 `input_fingerprint` carries the domain tag `errwise-agentic-input-v3`, so a
 finding set produced by this generation of the tool can never be mistaken for one

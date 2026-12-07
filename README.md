@@ -185,6 +185,45 @@ export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
   verified connection. `errwise health` gives the same flag, and its TLS advice
   only suggests it when verification was actually on.
 
+### Reasoning effort (OpenAI)
+
+Newer OpenAI models reject a function tool call while reasoning is on:
+
+```
+Function tools with reasoning_effort are not supported for gpt-6-sol in
+/v1/chat/completions. To use function tools, use /v1/responses or set
+reasoning_effort to 'none'.
+```
+
+Errwise always forces a tool call, so on those models the run has to say which
+effort to use:
+
+```sh
+export ERRWISE_REASONING_EFFORT=xhigh   # none, minimal, low, medium, high, xhigh, max
+```
+
+- Applies to the `openai` provider only, and is written flat as
+  `reasoning_effort`. The same variable with `--provider openrouter` is a
+  configuration error (exit `2`) rather than a value that is silently dropped;
+  OpenRouter keeps `--no-reasoning`, and a `_OPENROUTER` twin can follow the
+  `ERRWISE_ENDPOINT_*` pattern if a model there needs one.
+- Unset means the provider's own default, and an empty value counts as unset —
+  an exported-but-empty variable is not a configuration.
+- Any other value fails before the first request, naming the accepted ladder.
+  Which values a *model* accepts is the provider's business: `gpt-6-sol` takes
+  all of them, `gpt-6.1-sol` rejects `none` and `minimal` and needs the
+  Responses endpoint for any tool call with reasoning.
+- `--no-reasoning` means `reasoning_effort: none` on this provider. Combined
+  with the variable it is a contradiction and fails before the first request.
+- Recorded in `run.json` as `reasoning_effort` next to `temperature`: it decides
+  whether a tool call is possible at all, so two runs that differ here are not
+  comparable.
+- `errwise health` sends the same value and prints it as `effort` in the report,
+  so the probe answers the question a review would ask. Note that the probe caps
+  its answer at 32 tokens: a model that spends that budget on reasoning finishes
+  without a tool call and reports `truncated`, which is a statement about the
+  probe, not about the review.
+
 ### Health check
 
 Before a long review run, one call answers whether the configuration works at

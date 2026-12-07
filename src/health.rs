@@ -148,6 +148,12 @@ pub struct HealthCheck {
     pub endpoint: ProviderEndpoint,
     /// The API key variable and what could be said about it without printing it.
     pub api_key: ApiKeyReport,
+    /// The reasoning effort the probe sent, when it sent one. Reported because
+    /// an OpenAI model that reasons at its default refuses a function tool on
+    /// Chat Completions: without this field a passing probe does not tell the
+    /// reader whether a review would have passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Duration of the call in milliseconds, up to and including the failed ones.
     pub latency_ms: u128,
     /// The HTTP status, when a response arrived at all.
@@ -386,6 +392,11 @@ fn next_steps(kind: FailureKind, env_var: &str, endpoint: &ProviderEndpoint) -> 
                 "a reasoning model with a small output default does this; raise the provider limit"
                     .into(),
             );
+            steps.push(
+                "the probe sends max_tokens 32, so a model that spends its budget on reasoning \
+                 arrives without a tool call; a review sends no such cap"
+                    .into(),
+            );
         }
     }
     steps
@@ -431,6 +442,7 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
             length: None,
             sha256_prefix: None,
         },
+        reasoning_effort: options.sampling.reasoning_effort.clone(),
         latency_ms: 0,
         http_status: None,
         http_version: None,
@@ -512,7 +524,7 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         }
     };
 
-    let body = json!({
+    let mut body = json!({
         "model": options.model,
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -533,6 +545,14 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         // review and must not cost like one.
         "max_tokens": 32
     });
+    // The probe carries the same reasoning effort a review would. Without it the
+    // probe answers a different question than the one that matters: an OpenAI
+    // model that reasons at its default refuses a function tool on Chat
+    // Completions, so a defaulted probe can fail while a review would have
+    // succeeded, or pass while every review round returns 400.
+    if let Some(effort) = &options.sampling.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
 
     let response = match provider.post_health(body, options.timeout).await {
         Ok(response) => response,
@@ -742,6 +762,9 @@ pub fn render_text(check: &HealthCheck) -> String {
         }
     ));
     lines.push(format!("  latency       {} ms", check.latency_ms));
+    if let Some(effort) = &check.reasoning_effort {
+        lines.push(format!("  effort        {effort}"));
+    }
     if let Some(status) = check.http_status {
         lines.push(format!(
             "  http          {}{}",
@@ -822,6 +845,7 @@ mod tests {
                 length: Some(8),
                 sha256_prefix: Some("abcdef012345".into()),
             },
+            reasoning_effort: None,
             latency_ms: 42,
             http_status: Some(200),
             http_version: Some("1.1".into()),
