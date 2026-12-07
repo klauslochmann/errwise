@@ -342,6 +342,13 @@ numbers, the separate `amazon/ergo-1.0` campaign and its sampling caveat are in
 [`docs/stability-experiments.md`](docs/stability-experiments.md). The measurement
 tools are in [`experiments/`](experiments/).
 
+How does a self-consistent reviewer compare to an independent one? A cross-tool
+baseline runs an agentic reviewer over the same source and reports the agreement
+between the two: roughly one anchor in five is shared, the loop finds materially
+more, and it is not less repeatable — but it inherits a one-level severity bias
+and occasional empty runs. See
+[`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
+
 ## Scientific background
 
 Errwise's categories are informed by a study of 942 confirmed
