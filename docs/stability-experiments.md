@@ -5,8 +5,13 @@ Empirical results behind the claim *"Findings can vary. Priorities don't."*
 All runs reviewed `/home/lochmann/thegan` at a frozen `repo_head`, model
 `deepseek/deepseek-v4.1-flash`, served by a single pinned upstream (`cohere`,
 `provider.only` + `allow_fallbacks: false`), `temperature 0.0`,
-`max_output_tokens 65536`, `max_unit_chars 200000`, `context_lines 30`.
-Environment: Linux 6.12.118 x86_64, rustc 1.100.0, Python 3.13.5.
+`max_unit_chars 200000`, `context_lines 30`. Environment: Linux 6.12.118
+x86_64, rustc 1.100.0, Python 3.13.5.
+
+> **Historical note.** These runs were made while errwise still sent a
+> completion cap (`max_output_tokens 65536`). Errwise no longer sends one: the
+> provider default applies. The results below are unaffected — the cap was never
+> reached — but a rerun today would carry no `max_output_tokens` in `run.json`.
 
 > **Sampling caveat (Ergo runs only).** The temperature above was in effect for
 > these DeepSeek runs: the `cohere` endpoint advertises `temperature`, and the

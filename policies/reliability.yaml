@@ -1,0 +1,58 @@
+policy: reliability
+version: 0.1.0
+priorities: [P0, P1, P2, P3]
+unknown_rule: P2-unverified
+
+# Rules are evaluated from top to bottom. The first match wins.
+# This policy contains reliability rules only. EH-specific rules cannot
+# preempt RE13-RE16 because they are not part of this profile.
+rules:
+  - id: eh-r07
+    when:
+      all:
+        - pattern_id: [RE13]
+        - fact: data_class
+          in: [money, business_critical]
+    then: P1
+    because: A retry can repeat a material effect without idempotency protection
+    decisive_facts: [data_class, failure_effect]
+
+  - id: eh-r08
+    when:
+      all:
+        - pattern_id: [RE14]
+        - fact: failure_point
+          eq: network
+        - fact: blast_radius
+          in: [service, system]
+    then: P1
+    because: A network wait without a deadline can exhaust a shared service
+    decisive_facts: [failure_point, blast_radius]
+
+  - id: eh-r09
+    when:
+      all:
+        - pattern_id: [RE15]
+        - fact: blast_radius
+          in: [service, system]
+    then: P1
+    because: Unbounded work or resource growth can take down a shared service
+    decisive_facts: [blast_radius, failure_effect]
+
+  - id: eh-r10
+    when:
+      all:
+        - pattern_id: [RE16]
+        - fact: failure_effect
+          in: [data_loss, silent_wrong_persisted, partial_write, auth_bypass]
+        - fact: data_class
+          in: [money, business_critical]
+    then: P1
+    because: Uncoordinated access can corrupt material shared state
+    decisive_facts: [failure_effect, data_class]
+
+  - id: eh-r99
+    when:
+      any_other: true
+    then: P2
+    because: No specific rule matched; deterministic default

@@ -8,8 +8,12 @@ use serde_json::Value;
 use crate::model::{
     BaselineStatus, FactName, Finding, PatternId, Priority, ScoredFinding, ScoredReport,
 };
+use crate::scope::ReviewProfile;
 
+/// Default policy of the default `error-handling` scope.
 pub const BUILTIN_POLICY: &str = include_str!("../policies/default.yaml");
+pub const RELIABILITY_POLICY: &str = include_str!("../policies/reliability.yaml");
+pub const ALL_POLICY: &str = include_str!("../policies/all.yaml");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,13 +275,19 @@ impl Policy {
     }
 
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::load_profile(path, &crate::scope::ReviewScope::default().profile())
+    }
+
+    /// Load the policy of a review profile. An explicit path always wins; the
+    /// profile only decides which built-in policy is the default.
+    pub fn load_profile(path: Option<&Path>, profile: &ReviewProfile) -> Result<Self> {
         match path {
             Some(path) => {
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("read policy {}", path.display()))?;
                 Self::from_yaml(&text)
             }
-            None => Self::from_yaml(BUILTIN_POLICY),
+            None => Self::from_yaml(profile.policy),
         }
     }
 

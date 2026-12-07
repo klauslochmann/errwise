@@ -1,0 +1,146 @@
+policy: error-handling-and-reliability
+version: 0.2.0
+priorities: [P0, P1, P2, P3]
+unknown_rule: P2-unverified
+
+# Rules are evaluated from top to bottom. The first match wins.
+# P0/P1 matches are downgraded to P2-unverified when a listed decisive fact
+# is "unknown". The model never chooses the priority.
+#
+# Generic EH rules are explicitly bounded to EH01-EH12. Without that boundary
+# they would preempt the RE rules in the combined profile and a reliability
+# finding would be scored by an error-handling rule.
+rules:
+  - id: eh-r01
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: failure_effect
+          in: [data_loss, silent_wrong_persisted, auth_bypass]
+        - fact: exposure
+          eq: external_untrusted
+    then: P0
+    because: Externally reachable data or integrity damage
+    decisive_facts: [failure_effect, exposure]
+
+  - id: eh-r02
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: failure_effect
+          eq: partial_write
+        - fact: data_class
+          in: [money, business_critical]
+    then: P0
+    because: Material partial write
+    decisive_facts: [failure_effect, data_class]
+
+  - id: eh-r03
+    when:
+      all:
+        - pattern_id: [EH02, EH04, EH10]
+        - fact: observability
+          eq: neither
+    then: P1
+    because: The failure acts without being observed
+    decisive_facts: [observability]
+
+  - id: eh-r04
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: failure_point
+          in: [network, io, persistence]
+        - fact: failure_effect
+          in: [crash, hang]
+        - fact: blast_radius
+          in: [process, service, system]
+        - any:
+            - fact: recoverability
+              in: [recoverable_by_retry, recoverable_by_fallback]
+            - fact: recoverability
+              eq: unknown
+    then: P1
+    because: A recoverable failure escalates to a larger outage
+    decisive_facts: [failure_point, failure_effect, blast_radius, recoverability]
+
+  - id: eh-r07
+    when:
+      all:
+        - pattern_id: [RE13]
+        - fact: data_class
+          in: [money, business_critical]
+    then: P1
+    because: A retry can repeat a material effect without idempotency protection
+    decisive_facts: [data_class, failure_effect]
+
+  - id: eh-r08
+    when:
+      all:
+        - pattern_id: [RE14]
+        - fact: failure_point
+          eq: network
+        - fact: blast_radius
+          in: [service, system]
+    then: P1
+    because: A network wait without a deadline can exhaust a shared service
+    decisive_facts: [failure_point, blast_radius]
+
+  - id: eh-r09
+    when:
+      all:
+        - pattern_id: [RE15]
+        - fact: blast_radius
+          in: [service, system]
+    then: P1
+    because: Unbounded work or resource growth can take down a shared service
+    decisive_facts: [blast_radius, failure_effect]
+
+  - id: eh-r10
+    when:
+      all:
+        - pattern_id: [RE16]
+        - fact: failure_effect
+          in: [data_loss, silent_wrong_persisted, partial_write, auth_bypass]
+        - fact: data_class
+          in: [money, business_critical]
+    then: P1
+    because: Uncoordinated access can corrupt material shared state
+    decisive_facts: [failure_effect, data_class]
+
+  - id: eh-r05
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: test_covers_path
+          eq: "true"
+        - fact: observability
+          in: [logged, propagated]
+        - fact: failure_effect
+          not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
+    then: P2
+    because: The failure path is observed and covered by a test
+
+  - id: eh-r06
+    when:
+      all:
+        - pattern_id: [EH04, EH05, EH12]
+        - fact: observability
+          in: [logged, propagated]
+        - fact: failure_effect
+          eq: degraded_only
+        - fact: test_covers_path
+          eq: "true"
+    then: P3
+    because: Diagnostic or contextual finding without observed functional damage
+
+  - id: eh-r99
+    when:
+      any_other: true
+    then: P2
+    because: No specific rule matched; deterministic default
+# Reliability vocabulary and rules added in v0.2.0:
+# RE13 non-idempotent retry; RE14 missing timeout or I/O bound;
+# RE15 unbounded retry or resource growth; RE16 uncoordinated concurrent access.
+# They are evidence-bound; the prompt forbids reporting a mechanism merely
+# because it is absent. See README "Reliability categories" for sources.

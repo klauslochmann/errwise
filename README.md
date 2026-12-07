@@ -2,9 +2,9 @@
 
 **LLM observations. Deterministic priorities.**
 
-Errwise is a CI-friendly review CLI for error-handling defects. It reviews
-pull-request diffs or whole repositories using OpenAI or OpenRouter. The model
-extracts findings and evidence; a versioned policy assigns P0–P3 in
+Errwise is a CI-friendly review CLI for error-handling and reliability defects.
+It reviews pull-request diffs or whole repositories using OpenAI or OpenRouter.
+The model extracts findings and evidence; a versioned policy assigns P0–P3 in
 deterministic Rust code. Results are written as Markdown, JSON and SARIF, with
 CI-friendly exit codes. GitHub Copilot and MCP are not required.
 
@@ -85,8 +85,8 @@ In every case the runtime requirements are:
 
 - Git for `review diff` and `review repo`,
 - an OpenAI or OpenRouter API key for reviews,
-- a model that supports tool calling. Errwise forces one `submit_findings` call
-  and rejects free-form answers.
+- a model that supports tool calling. A review round must be a tool call, and
+  free-form answers are never parsed.
 
 ## Quick start
 
@@ -137,12 +137,36 @@ Artifacts are written to `.errwise/` by default:
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling and reproducibility metadata,
 - `coverage.json`: reviewed and skipped files in repository mode,
-- `baseline-diff.json`: baseline comparison, when configured.
+- `baseline-diff.json`: baseline comparison, when configured,
+- `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
+- `units/unit-NNN/rounds.jsonl`: one JSON object per round, appended live while
+  the unit runs.
+
+## Errwise gym
+
+`errwise gym` is a synthetic benchmark with a known answer key: 52 seeded
+error-handling and reliability defects and 25 deliberate benign twins. It
+measures what the model campaigns could not — whether findings are real
+(precision) and whether real defects are missed (recall) — without touching the
+reviewed project or exposing the answer key to the reviewer.
+
+```sh
+errwise gym prepare --repo-dir .errwise-gym/repo
+errwise gym run --repo-dir .errwise-gym/repo --output .errwise-gym/review \
+  --scope reliability \
+  --provider openrouter --model deepseek/deepseek-v4.1-flash --runs 1
+errwise gym score --input .errwise-gym/review/findings.scored.json
+```
+
+`gym run` grades only the cases of the selected scope, so the benchmark can be
+run per vocabulary. Scoring is offline and deterministic. See
+[docs/gym.md](docs/gym.md) for the corpus, matching rules and how to read the
+result.
 
 ## What Errwise detects
 
 The model must classify each observation as one of twelve error-handling
-patterns:
+patterns or four evidence-bound reliability patterns:
 
 | ID | Pattern | ID | Pattern |
 |---|---|---|---|
@@ -152,6 +176,32 @@ patterns:
 | EH04 | Destructive wrapping | EH10 | Log-and-continue |
 | EH05 | Generic catch or overbroad type | EH11 | Missing cleanup |
 | EH06 | Missing expected handler | EH12 | Error erasure or lost context |
+| RE13 | Non-idempotent retry | RE15 | Unbounded retry or resource growth |
+| RE14 | Missing timeout or I/O bound | RE16 | Uncoordinated concurrent access |
+
+The [reliability section](#reliability-categories-re13re16) defines the
+evidence required for each RE pattern and cites the sources.
+
+### Review scopes
+
+`--scope` selects which defects a run looks for. A scope is not an output
+filter: it picks the system prompt, the submission schema and the built-in
+policy together, so a run cannot ask for reliability findings and then validate
+or score them with the error-handling contract.
+
+- `error-handling` (default): EH01–EH12 with the historical prompt and policy
+  v0.1.0. Existing behaviour and fingerprints are unchanged.
+- `reliability`: RE13–RE16 only, with its own prompt and policy v0.1.0. The
+  EH-specific rules are not part of this profile.
+- `all`: both vocabularies in one prompt, with the combined policy v0.2.0. Its
+  generic EH rules are explicitly bounded to EH01–EH12 so they cannot preempt
+  the RE rules.
+
+`run.json` records the scope, the prompt id (`error-handling-v1`,
+`reliability-v1`, `all-v1`) and the hashes of the prompt, schema and policy that
+were actually used. `--scope` is available on `review diff`, `review repo`,
+`validate`, `score`, `baseline create`, `policy` and `gym`; `gym score`
+defaults to `all` because an existing report may contain either vocabulary.
 
 Errwise is language-independent: it reviews UTF-8 source text and does not need
 to compile the project. Diff mode limits findings to the changed scope; repo
@@ -162,7 +212,7 @@ the work. `--max-units` fails instead of silently truncating an oversized scan.
 
 The model returns only:
 
-- one of EH01–EH12,
+- one of EH01–EH12 or RE13–RE16,
 - a source location and verbatim evidence,
 - eight facts: failure point and effect, data class, blast radius, exposure,
   test coverage, observability and recoverability,
@@ -258,7 +308,10 @@ errwise policy show-builtin > policy.yaml
 errwise policy check policy.yaml
 ```
 
-Pass it to a review with `--policy policy.yaml`. Rules are ordered and use
+`show-builtin` prints the policy of the selected scope (`--scope`, default
+`error-handling`): `error-handling` v0.1.0, `reliability` v0.1.0 or the combined
+`all` v0.2.0. Pass a policy to a review with `--policy policy.yaml`; without it,
+the scope's built-in policy applies. Rules are ordered and use
 `all`, `any`, `pattern_id`, fact comparisons and `any_other`; unknown fields are
 rejected. An example is in
 [`examples/policy.yaml`](examples/policy.yaml).
@@ -266,7 +319,8 @@ rejected. An example is in
 Priorities by intent:
 
 - P0: externally reachable data/integrity damage, or material partial writes,
-- P1: silent failures or recoverable failures escalating to a larger outage,
+- P1: silent failures, recoverable failures escalating to a larger outage, or
+  material retry/timeout/boundedness/concurrency defects,
 - P2: default, unverified, or tested-and-observed paths,
 - P3: logged or propagated diagnostic findings.
 
@@ -315,7 +369,8 @@ upload to code scanning needs `security-events: write`.
   in `run-N/run.json` (or `run.json` with `--runs 1`), and dedup usage in
   `dedup-report.json`, when the provider reports it. Start with `--runs 1` and
   a narrow diff.
-- Errwise reviews error handling. It is not a general AI reviewer.
+- Errwise reviews error handling and selected reliability mechanisms. It is not a
+  general AI reviewer.
 - Findings are not proof of a defect. Review them like any other automated
   review comment.
 - Executable witness tests and automated fix verification are not currently in
@@ -343,11 +398,41 @@ numbers, the separate `amazon/ergo-1.0` campaign and its sampling caveat are in
 tools are in [`experiments/`](experiments/).
 
 How does a self-consistent reviewer compare to an independent one? A cross-tool
-baseline runs an agentic reviewer over the same source and reports the agreement
-between the two: roughly one anchor in five is shared, the loop finds materially
-more, and it is not less repeatable — but it inherits a one-level severity bias
-and occasional empty runs. See
+baseline runs an independent reviewer over the same source and reports the
+agreement between the two: roughly one anchor in five is shared, the loop finds
+materially more, and it is not less repeatable — but it inherits a one-level
+severity bias and occasional empty runs. See
 [`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
+
+## How the review works
+
+Each review unit is a short conversation, not a single prompt. The model starts
+from an inventory of the unit's files and reviewed lines — and no source text —
+and calls `read_file`, `list_files` and `search` to fetch what it needs before it
+submits:
+
+```sh
+errwise review repo --max-steps 50
+```
+
+A round must call a tool (`tool_choice: required`); `submit_findings` is one of
+them, so the model is never forced to submit, but it cannot finish by talking
+either. Should a provider answer in prose anyway, it is never parsed: it is
+nudged once toward `submit_findings` rather than failing outright. A submission
+that cites a file the model never read is refused, so the review cannot degrade
+into answering from memory. The finding schema, the validation, the repair path,
+the priorities and the exit codes are unchanged; scoring still comes from the
+policy. Reach and cost are bounded: reads are limited to the unit's own files,
+the round budget defaults to 50 and is the primary cost control, and every round
+is recorded per unit. A model that varies its searches without reading anything
+new is nudged after three dry rounds and stopped after six. Errwise sends no
+completion cap; a round cut off by the provider's default is still a typed error
+that triggers a compaction, not a doomed replay.
+
+Why this is the only way Errwise asks a model to review, what the cross-tool
+baseline showed about it and how to measure it are in
+[`docs/review-engine.md`](docs/review-engine.md) and
+[`docs/agentic-vs-baseline.md`](docs/agentic-vs-baseline.md).
 
 ## Scientific background
 
@@ -379,6 +464,115 @@ evaluation; they are not a one-to-one reproduction of that taxonomy.
   year    = {2026},
   doi     = {10.1016/j.infsof.2026.108264},
   url     = {https://doi.org/10.1016/j.infsof.2026.108264}
+}
+```
+
+</details>
+
+## Reliability categories (RE13–RE16)
+
+The error-handling vocabulary is deliberately narrow. Four reliability
+categories extend it where the source shows a concrete failure mechanism, not
+merely an architectural preference:
+
+| ID | Category | What must be visible in the reviewed code |
+|---|---|---|
+| RE13 | Non-idempotent retry | A retry or redelivery repeats a non-idempotent effect with no visible idempotency key, deduplication or conditional write |
+| RE14 | Missing timeout or I/O bound | An operation on an external resource has no visible deadline or cancellation path |
+| RE15 | Unbounded retry or resource growth | A retry loop or accumulating resource has no visible limit |
+| RE16 | Uncoordinated concurrent access | Shared state is used concurrently without the required synchronisation, or a lock spans a blocking or re-entrant call |
+
+They are intentionally evidence-bound. A missing circuit breaker, a preference
+for a different client library, or an unbounded structure whose size is already
+limited by its caller is not a finding. RE13 is for repeated effects, not
+read-only retries; RE16 needs shared mutable state, not simply the presence of
+threads or `unsafe`.
+
+The RE rules live in the `reliability` and `all` scopes. `eh-r07`–`eh-r10`
+assign P1 only when facts support material impact (for example money or
+business-critical data for a repeated charge, or service/system blast radius
+for unbounded growth). All other cases fall through to the deterministic P2
+default. The model still never assigns severity.
+
+### Sources and how they were used
+
+The reliability extension is a synthesis, not a reproduction of one taxonomy:
+
+- Weijie Shao, Yuyang Gao, Fu Song, Sen Chen, Lingling Fan and JingZhu He
+  (2023), “A Comprehensive Empirical Study of Bugs in Open-Source Federated
+  Learning Frameworks.” The study separates 12 symptoms from 12 root causes
+  and 18 fix patterns across 1,119 bugs. Its concurrency root cause and its
+  hang/memory-leak symptoms motivate looking at synchronisation and resource
+  lifetime; its symptom/root-cause separation supports keeping a classification
+  vocabulary distinct from policy rules. Most of its categories (FL privacy,
+  build/installation, framework API misuse) are out of scope for a
+  language-independent reliability review.
+  [arXiv:2308.05014v2](https://arxiv.org/abs/2308.05014v2) ·
+  [DOI](https://doi.org/10.48550/arXiv.2308.05014)
+- Xiaoxue Ma, Wanwei Zhan, Jiale Chen, Yishu Li, Jacky Keung and Federica Sarro
+  (2025), “A Comprehensive Study of Bugs in Modern Distributed Deep Learning
+  Systems.” Its 849 issues, 34 symptoms, 28 root causes and six fix patterns
+  document communication timeouts/hangs, resource exhaustion and memory
+  management as recurring failure modes. Those observations support RE14–RE16
+  as review targets, but the paper is about distributed deep-learning
+  frameworks, not general-purpose services; its environment, dependency and
+  launcher categories were not imported.
+  [arXiv:2512.20345](https://arxiv.org/abs/2512.20345) ·
+  [DOI](https://doi.org/10.48550/arXiv.2512.20345)
+- Roman Burdiuzha, “Software Reliability Engineering: SRE, DevOps, SLIs & SLOs”
+  (Gart Solutions, published 2026-05-20, modified 2026-11-25). This is
+  practitioner guidance, not an empirical bug taxonomy. It explicitly
+  recommends idempotent retries, exponential backoff with jitter and retry
+  limits, deadlines on synchronous external calls, and bounded queues/rate
+  limits. These recommendations are the direct source for RE13–RE15 and for
+  treating a fixed retry budget or explicit bound as a benign twin.
+  [gartsolutions.com/software-reliability](https://gartsolutions.com/software-reliability/)
+
+The distinction matters for interpretation: the first two sources establish
+that these failure modes occur and that symptoms should not be confused with
+root causes; the third supplies the operational design rules. None of them
+validates Errwise's precision. The gym measures only whether the model finds
+the seeded mechanisms and leaves their safe twins alone. The category-by-category
+assessment, including rejected candidates, is in
+[docs/reliability-review.md](docs/reliability-review.md).
+
+<details>
+<summary>BibTeX</summary>
+
+```bibtex
+@misc{Shao2023FederatedLearningBugs,
+  author        = {Shao, Weijie and Gao, Yuyang and Song, Fu and Chen, Sen
+                   and Fan, Lingling and He, JingZhu},
+  title         = {A Comprehensive Empirical Study of Bugs in Open-Source
+                   Federated Learning Frameworks},
+  year          = {2023},
+  eprint        = {2308.05014},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.SE},
+  doi           = {10.48550/arXiv.2308.05014},
+  url           = {https://arxiv.org/abs/2308.05014v2}
+}
+
+@misc{Ma2025DistributedDLBugs,
+  author        = {Ma, Xiaoxue and Zhan, Wanwei and Chen, Jiale and Li, Yishu
+                   and Keung, Jacky and Sarro, Federica},
+  title         = {A Comprehensive Study of Bugs in Modern Distributed Deep
+                   Learning Systems},
+  year          = {2025},
+  eprint        = {2512.20345},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.SE},
+  doi           = {10.48550/arXiv.2512.20345},
+  url           = {https://arxiv.org/abs/2512.20345}
+}
+
+@online{Burdiuzha2026SoftwareReliability,
+  author  = {Burdiuzha, Roman},
+  title   = {Software Reliability Engineering: SRE, DevOps, SLIs & SLOs},
+  year    = {2026},
+  url     = {https://gartsolutions.com/software-reliability/},
+  urldate = {2026-12-07},
+  note    = {Gart Solutions; published 2026-05-20, modified 2026-11-25}
 }
 ```
 

@@ -66,6 +66,10 @@ pub enum PatternId {
     EH10,
     EH11,
     EH12,
+    RE13,
+    RE14,
+    RE15,
+    RE16,
 }
 
 impl PatternId {
@@ -83,6 +87,10 @@ impl PatternId {
             Self::EH10 => "EH10",
             Self::EH11 => "EH11",
             Self::EH12 => "EH12",
+            Self::RE13 => "RE13",
+            Self::RE14 => "RE14",
+            Self::RE15 => "RE15",
+            Self::RE16 => "RE16",
         }
     }
 
@@ -100,6 +108,10 @@ impl PatternId {
             Self::EH10 => "Log-and-continue",
             Self::EH11 => "Missing cleanup",
             Self::EH12 => "Error erasure or lost context",
+            Self::RE13 => "Non-idempotent retry",
+            Self::RE14 => "Missing timeout or I/O bound",
+            Self::RE15 => "Unbounded retry or resource growth",
+            Self::RE16 => "Uncoordinated concurrent access",
         }
     }
 }

@@ -1,6 +1,8 @@
 mod openai;
 mod openrouter;
 
+#[cfg(test)]
+pub(crate) use openai::looks_truncated_for_test;
 pub use openai::OpenAiCompatible;
 
 use std::fmt;
@@ -11,15 +13,28 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::model::ProviderKind;
+use crate::scope::{ReviewProfile, ReviewScope};
 use crate::validate::FINDING_SCHEMA;
 
 pub const TOOL_NAME: &str = "submit_findings";
-pub const SYSTEM_PROMPT: &str = include_str!("../../prompts/system.md");
 /// The second, independent model contract: identity of two findings, never
 /// severity. Kept in its own tool so a dedup call can never submit a finding.
 pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
 pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
+/// The read-only tools of a review round. They are deliberately three separate
+/// tools with flat, required arguments: a model that
+/// has to fill a line range can be validated against a schema, while a free
+/// "query" string would need an interpreter and could not be bounded.
+pub const READ_FILE_TOOL_NAME: &str = "read_file";
+pub const LIST_FILES_TOOL_NAME: &str = "list_files";
+pub const SEARCH_TOOL_NAME: &str = "search";
+/// The default error-handling prompt. Kept under this name because older
+/// callers and tests use it; scope-specific code goes through `ReviewProfile`.
+pub const REVIEW_SYSTEM_PROMPT: &str = include_str!("../../prompts/review.md");
+pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
+pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
+pub const SEARCH_SCHEMA: &str = include_str!("../../schemas/search.schema.json");
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
 #[derive(Debug, Clone)]
@@ -105,11 +120,29 @@ impl ResponseMetadata {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderErrorKind {
     Request,
+    /// The call never produced a response: the connection failed, the body
+    /// could not be read, or the body did not decode. Unlike `Request` (a
+    /// request this program built wrong) or `InvalidJson` (a body the provider
+    /// sent wrong), this says nothing about the request: the identical request
+    /// may well succeed on the next attempt, so the loop is allowed to retry it
+    /// instead of failing a unit that may already have read twenty files.
+    Transport,
+    /// The call produced no answer within the client deadline. A reasoning
+    /// model can spend minutes on one round, so this is reported separately
+    /// from a broken connection and is deliberately *not* retried: replaying
+    /// the identical request would burn the same deadline again.
+    Timeout,
     HttpStatus,
     InvalidJson,
     InvalidResponse,
     MissingToolCall,
     InvalidToolArguments,
+    /// The provider stopped because the output budget ran out. A reasoning
+    /// model can spend every completion token on reasoning and never reach the
+    /// tool call, so the payload looks like a missing tool call but the cause is
+    /// truncation. Kept distinct so the loop can react (shrink the conversation
+    /// or raise the budget) instead of replaying the same doomed request.
+    Truncated,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +168,30 @@ impl ProviderError {
     pub fn request(message: impl Into<String>) -> Self {
         Self {
             kind: ProviderErrorKind::Request,
+            message: message.into(),
+            http_status: None,
+            response: None,
+            response_text: None,
+            usage: None,
+            metadata: None,
+        }
+    }
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderErrorKind::Transport,
+            message: message.into(),
+            http_status: None,
+            response: None,
+            response_text: None,
+            usage: None,
+            metadata: None,
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            kind: ProviderErrorKind::Timeout,
             message: message.into(),
             http_status: None,
             response: None,
@@ -209,6 +266,20 @@ impl ProviderError {
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
         }
     }
+
+    /// The response was cut off by the output budget. Carries the raw response
+    /// and its usage so a billed truncation is still recorded.
+    pub fn truncated(response: &Value, detail: impl fmt::Display) -> Self {
+        Self {
+            kind: ProviderErrorKind::Truncated,
+            message: format!("provider stopped on the output budget: {detail}"),
+            http_status: None,
+            response: Some(response.clone()),
+            response_text: None,
+            usage: response.get("usage").cloned().map(Box::new),
+            metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+        }
+    }
 }
 
 impl fmt::Display for ProviderError {
@@ -228,7 +299,27 @@ fn cap_text(value: String) -> String {
 
 #[async_trait::async_trait]
 pub trait ReviewProvider: Send + Sync {
-    async fn submit(&self, user_prompt: &str) -> Result<Completion, ProviderError>;
+    /// Run one review round: a multi-turn conversation whose tools are the three
+    /// read-only inspection tools plus the finding submission tool, with
+    /// `tool_choice: required`.
+    ///
+    /// This is the only way a unit reaches a model. The answer is not parsed
+    /// here: the caller dispatches on the tool name, because the request
+    /// legitimately offers more than one tool.
+    async fn review_round(&self, messages: &[Value]) -> Result<Completion, ProviderError>;
+
+    /// Run one review round under the selected scope. The default keeps the
+    /// historical provider contract for test doubles and external
+    /// implementations; the HTTP provider overrides it so the request carries
+    /// the scope's prompt and submission schema.
+    async fn review_round_with_profile(
+        &self,
+        messages: &[Value],
+        _profile: &ReviewProfile,
+    ) -> Result<Completion, ProviderError> {
+        self.review_round(messages).await
+    }
+
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
 
@@ -250,7 +341,11 @@ pub trait ReviewProvider: Send + Sync {
 }
 
 pub fn tool_parameters() -> Result<Value> {
-    schema_parameters(FINDING_SCHEMA)
+    tool_parameters_for(FINDING_SCHEMA)
+}
+
+pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
+    schema_parameters(schema_text)
 }
 
 /// Strip the documentation-only keys from an embedded JSON schema so it can be
@@ -280,11 +375,26 @@ pub struct ToolContract {
 }
 
 pub fn findings_contract() -> Result<ToolContract> {
+    findings_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn findings_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
+    let description = match profile.scope {
+        ReviewScope::ErrorHandling => {
+            "Submit evidence-backed error-handling findings. Never assign severity."
+        }
+        ReviewScope::Reliability => {
+            "Submit evidence-backed reliability findings. Never assign severity."
+        }
+        ReviewScope::All => {
+            "Submit evidence-backed error-handling and reliability findings. Never assign severity."
+        }
+    };
     Ok(ToolContract {
-        system_prompt: SYSTEM_PROMPT,
+        system_prompt: profile.prompt,
         tool_name: TOOL_NAME,
-        description: "Submit evidence-backed error-handling findings. Never assign severity.",
-        parameters: tool_parameters()?,
+        description,
+        parameters: tool_parameters_for(profile.schema)?,
     })
 }
 
@@ -297,8 +407,69 @@ pub fn dedup_contract() -> Result<ToolContract> {
     })
 }
 
+pub fn read_file_contract() -> Result<ToolContract> {
+    read_file_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: profile.prompt,
+        tool_name: READ_FILE_TOOL_NAME,
+        description: "Read a line range of one file that belongs to the current review unit.",
+        parameters: schema_parameters(READ_FILE_SCHEMA)?,
+    })
+}
+
+pub fn list_files_contract() -> Result<ToolContract> {
+    list_files_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: profile.prompt,
+        tool_name: LIST_FILES_TOOL_NAME,
+        description: "List the files of the current review unit that match a glob.",
+        parameters: schema_parameters(LIST_FILES_SCHEMA)?,
+    })
+}
+
+pub fn search_contract() -> Result<ToolContract> {
+    search_contract_for(&ReviewScope::default().profile())
+}
+
+pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: profile.prompt,
+        tool_name: SEARCH_TOOL_NAME,
+        description: "Search the files of the current review unit for a literal substring and \
+                      return the matching lines with their numbers.",
+        parameters: schema_parameters(SEARCH_SCHEMA)?,
+    })
+}
+
+/// The read-only tools a review round offers at once: reading, listing and
+/// searching the unit, plus the submission tool. The model chooses; nothing else
+/// is reachable from this request.
+pub fn review_tools() -> Result<Value> {
+    review_tools_for(&ReviewScope::default().profile())
+}
+
+pub fn review_tools_for(profile: &ReviewProfile) -> Result<Value> {
+    let submission = findings_contract_for(profile)?;
+    Ok(json!([
+        tool_definition(&read_file_contract_for(profile)?),
+        tool_definition(&list_files_contract_for(profile)?),
+        tool_definition(&search_contract_for(profile)?),
+        tool_definition(&submission),
+    ]))
+}
+
 fn tools_for(contract: &ToolContract) -> Value {
-    json!([{
+    json!([tool_definition(contract)])
+}
+
+fn tool_definition(contract: &ToolContract) -> Value {
+    json!({
         "type": "function",
         "function": {
             "name": contract.tool_name,
@@ -306,19 +477,50 @@ fn tools_for(contract: &ToolContract) -> Value {
             "strict": true,
             "parameters": contract.parameters.clone()
         }
-    }])
+    })
 }
 
 fn forced_tool_choice_for(contract: &ToolContract) -> Value {
     json!({"type": "function", "function": {"name": contract.tool_name}})
 }
 
-pub fn openai_tools() -> Result<Value> {
-    Ok(tools_for(&findings_contract()?))
+/// A tool call exactly as the model produced it: which tool, and its raw
+/// argument string. Kept raw so a malformed argument object can be recorded as
+/// evidence instead of being silently repaired.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
 }
 
-pub fn forced_tool_choice() -> Value {
-    json!({"type": "function", "function": {"name": TOOL_NAME}})
+/// The first tool call of a response, whatever it is.
+///
+/// This is only used by a review round, which offers more than one tool and
+/// therefore must dispatch on the name. A response with no tool
+/// call at all is the same typed error as a missing submission: free-form prose
+/// is never parsed.
+pub fn extract_any_tool_call(response: &Value) -> Result<ToolCall, ProviderError> {
+    let message = response.pointer("/choices/0/message").ok_or_else(|| {
+        ProviderError::invalid_response(response, "provider response has no choices[0].message")
+    })?;
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::missing_tool_call(response))?;
+    for call in tool_calls {
+        let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let arguments = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Ok(ToolCall {
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        });
+    }
+    Err(ProviderError::missing_tool_call(response))
 }
 
 pub fn extract_payload(response: &Value) -> Result<Value, ProviderError> {
@@ -356,23 +558,6 @@ pub fn extract_tool_payload(response: &Value, tool_name: &str) -> Result<Value, 
     Err(ProviderError::missing_tool_call_for(response, tool_name))
 }
 
-pub fn build_request(
-    kind: ProviderKind,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    max_output_tokens: u32,
-) -> Result<Value> {
-    build_request_with(
-        kind,
-        model,
-        system_prompt,
-        user_prompt,
-        max_output_tokens,
-        None,
-    )
-}
-
 /// Build a request for an explicit tool contract, so a second kind of call
 /// (dedup adjudication) can reuse the provider without inheriting the finding
 /// submission tool.
@@ -381,7 +566,6 @@ pub fn build_request_for(
     model: &str,
     contract: &ToolContract,
     user_prompt: &str,
-    max_output_tokens: u32,
     sampling: Option<&SamplingOptions>,
 ) -> Result<Value> {
     let mut request = json!({
@@ -396,13 +580,11 @@ pub fn build_request_for(
     });
     match kind {
         ProviderKind::Openai => {
-            request["max_completion_tokens"] = json!(max_output_tokens);
             if let Some(sampling) = sampling {
                 apply_sampling(&mut request, sampling, false);
             }
         }
         ProviderKind::Openrouter => {
-            request["max_tokens"] = json!(max_output_tokens);
             // `require_parameters` deliberates between a 404 and a silently
             // dropped parameter. It is set here only as the pool-wide default:
             // apply_sampling turns it off when the caller pins a single
@@ -428,48 +610,6 @@ pub struct SamplingOptions {
     /// Ask the provider to omit reasoning tokens from the answer. Unset leaves
     /// the provider default (DeepSeek reasons by default).
     pub reasoning_enabled: Option<bool>,
-}
-
-pub fn build_request_with(
-    kind: ProviderKind,
-    model: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    max_output_tokens: u32,
-    sampling: Option<&SamplingOptions>,
-) -> Result<Value> {
-    let mut request = json!({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ],
-        "tools": openai_tools()?,
-        "tool_choice": forced_tool_choice(),
-        "parallel_tool_calls": false,
-    });
-    match kind {
-        ProviderKind::Openai => {
-            // Chat Completions reasoning models require this name and may reject
-            // the deprecated max_tokens. temperature is deliberately omitted
-            // unless the caller pins it: several current models only accept
-            // their default sampling value.
-            request["max_completion_tokens"] = json!(max_output_tokens);
-            if let Some(sampling) = sampling {
-                apply_sampling(&mut request, sampling, false);
-            }
-        }
-        ProviderKind::Openrouter => {
-            // OpenRouter accepts max_tokens across its provider pool and routes
-            // to providers that declare support for the parameters we send.
-            request["max_tokens"] = json!(max_output_tokens);
-            request["provider"] = json!({"require_parameters": true});
-            if let Some(sampling) = sampling {
-                apply_sampling(&mut request, sampling, true);
-            }
-        }
-    }
-    Ok(request)
 }
 
 fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: bool) {
@@ -505,9 +645,19 @@ fn apply_sampling(request: &mut Value, sampling: &SamplingOptions, openrouter: b
     }
 }
 
+/// How long one provider call may take before the client gives up.
+///
+/// A single exploration round of a reasoning model can legitimately think for
+/// minutes before it emits its tool call: measured rounds on
+/// `deepseek/deepseek-v4.1-flash` ran 80-100 s with a few thousand tokens of
+/// context. The old 180 s deadline killed exactly those rounds and was then
+/// reported as a broken connection. The deadline stays finite so a hung
+/// provider cannot block a unit forever.
+pub const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
+
 pub fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(HTTP_TIMEOUT)
         .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(Into::into)
@@ -516,13 +666,68 @@ pub fn http_client() -> Result<reqwest::Client> {
 pub fn make_provider(
     kind: ProviderKind,
     model: String,
-    max_output_tokens: u32,
     sampling: SamplingOptions,
 ) -> Result<OpenAiCompatible> {
     match kind {
-        ProviderKind::Openai => OpenAiCompatible::new(kind, model, max_output_tokens, sampling),
-        ProviderKind::Openrouter => openrouter::make(model, max_output_tokens, sampling),
+        ProviderKind::Openai => OpenAiCompatible::new(kind, model, sampling),
+        ProviderKind::Openrouter => openrouter::make(model, sampling),
     }
+}
+
+/// Build the request for one exploration round. Same transport and sampling
+/// policy as a review call, different system prompt, four tools, and
+/// `tool_choice: required`: a round must be a tool call. Under `auto` a
+/// reasoning model could answer in prose or keep calling inspection tools
+/// forever, because nothing in the request ever required it to finish. The
+/// submission is not forced — it stays one tool of four — but the model can no
+/// longer talk its way out of the loop.
+/// Build one review round: the conversation as it stands, the inspection tools
+/// plus the submission tool, and `tool_choice: required` so a round must be a
+/// tool call. The submission is deliberately *not* forced — the model chooses
+/// which of the four tools to call.
+pub fn build_review_request(
+    kind: ProviderKind,
+    model: &str,
+    messages: &[Value],
+    sampling: Option<&SamplingOptions>,
+) -> Result<Value> {
+    build_review_request_for_profile(
+        kind,
+        model,
+        messages,
+        sampling,
+        &ReviewScope::default().profile(),
+    )
+}
+
+pub fn build_review_request_for_profile(
+    kind: ProviderKind,
+    model: &str,
+    messages: &[Value],
+    sampling: Option<&SamplingOptions>,
+    profile: &ReviewProfile,
+) -> Result<Value> {
+    let mut request = json!({
+        "model": model,
+        "messages": messages,
+        "tools": review_tools_for(profile)?,
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+    });
+    match kind {
+        ProviderKind::Openai => {
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, false);
+            }
+        }
+        ProviderKind::Openrouter => {
+            request["provider"] = json!({"require_parameters": true});
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, true);
+            }
+        }
+    }
+    Ok(request)
 }
 
 pub fn api_key(kind: ProviderKind) -> Result<String> {
@@ -539,8 +744,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn openai_request_forces_the_submission_tool_without_legacy_sampling() {
-        let request = build_request(ProviderKind::Openai, "gpt-test", "s", "u", 100).unwrap();
+    fn the_submission_contract_is_forced_and_strict() {
+        let contract = findings_contract().unwrap();
+        let request =
+            build_request_for(ProviderKind::Openai, "gpt-test", &contract, "u", None).unwrap();
         assert_eq!(request["tool_choice"]["function"]["name"], TOOL_NAME);
         assert_eq!(request["tools"][0]["function"]["strict"], true);
         assert_eq!(
@@ -550,7 +757,8 @@ mod tests {
         assert!(request["tools"][0]["function"]["parameters"]
             .get("$schema")
             .is_none());
-        assert_eq!(request["max_completion_tokens"], 100);
+        // No completion cap is sent: the provider default applies.
+        assert!(request.get("max_completion_tokens").is_none());
         assert!(request.get("max_tokens").is_none());
         assert!(request.get("temperature").is_none());
         assert_eq!(request["parallel_tool_calls"], false);
@@ -558,11 +766,20 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_uses_portable_parameters() {
-        let request =
-            build_request(ProviderKind::Openrouter, "openai/test", "s", "u", 100).unwrap();
+    fn a_dedup_contract_never_reaches_the_finding_tool() {
+        let contract = dedup_contract().unwrap();
+        let request = build_request_for(
+            ProviderKind::Openrouter,
+            "openai/test",
+            &contract,
+            "u",
+            None,
+        )
+        .unwrap();
         assert_eq!(request["provider"]["require_parameters"], true);
-        assert_eq!(request["max_tokens"], 100);
+        assert_eq!(request["tool_choice"]["function"]["name"], DEDUP_TOOL_NAME);
+        // No completion cap is sent to OpenRouter either.
+        assert!(request.get("max_tokens").is_none());
         assert!(request.get("max_completion_tokens").is_none());
         // No temperature is sent by default: the provider default applies, and
         // the run record must not claim a sampling value the request never
@@ -576,12 +793,11 @@ mod tests {
             temperature: Some(0.0),
             ..SamplingOptions::default()
         };
-        let request = build_request_with(
+        let request = build_request_for(
             ProviderKind::Openrouter,
             "openai/test",
-            "s",
+            &findings_contract().unwrap(),
             "u",
-            100,
             Some(&sampling),
         )
         .unwrap();
@@ -595,12 +811,11 @@ mod tests {
             provider_slug: Some("cohere".into()),
             reasoning_enabled: Some(false),
         };
-        let request = build_request_with(
+        let request = build_request_for(
             ProviderKind::Openrouter,
             "deepseek/test",
-            "s",
+            &findings_contract().unwrap(),
             "u",
-            100,
             Some(&sampling),
         )
         .unwrap();
@@ -614,6 +829,104 @@ mod tests {
     }
 
     #[test]
+    fn a_review_request_offers_the_inspection_tools_and_never_pins_the_submission() {
+        let request = build_review_request(
+            ProviderKind::Openai,
+            "gpt-test",
+            &[
+                serde_json::json!({"role": "system", "content": REVIEW_SYSTEM_PROMPT}),
+                serde_json::json!({"role": "user", "content": "unit"}),
+            ],
+            None,
+        )
+        .unwrap();
+        let names: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                READ_FILE_TOOL_NAME,
+                LIST_FILES_TOOL_NAME,
+                SEARCH_TOOL_NAME,
+                TOOL_NAME
+            ]
+        );
+        // `required`: a round must be a tool call, but the submission is not
+        // forced — the model may still choose which of the four tools to call.
+        assert_eq!(request["tool_choice"], "required");
+        // No completion cap: the round rides the provider default.
+        assert!(request.get("max_completion_tokens").is_none());
+        assert!(request.get("max_tokens").is_none());
+        assert_eq!(request["parallel_tool_calls"], false);
+        // The messages are handed over as-is; the caller owns the conversation.
+        assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_response_without_any_tool_call_is_not_free_form_input() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"content": "I looked at the file and it is fine."}}]
+        });
+        let error = extract_any_tool_call(&response).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MissingToolCall);
+        assert!(error.message.contains(TOOL_NAME));
+    }
+
+    #[test]
+    fn the_exploration_dispatch_reads_the_first_tool_call_whatever_it_is() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": READ_FILE_TOOL_NAME,
+                              "arguments": "{\"path\":\"a.rs\",\"line_start\":1,\"line_end\":2}"}},
+                {"function": {"name": TOOL_NAME, "arguments": "{\"findings\":[]}"}}
+            ]}}]
+        });
+        let call = extract_any_tool_call(&response).unwrap();
+        assert_eq!(call.name, READ_FILE_TOOL_NAME);
+        assert!(call.arguments.contains("line_start"));
+    }
+
+    #[test]
+    fn a_malformed_tool_argument_string_is_passed_through_untouched() {
+        // The loop records the raw string and tells the model what was
+        // wrong; it must not be silently replaced with an empty object.
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": READ_FILE_TOOL_NAME, "arguments": "not json"}}
+            ]}}]
+        });
+        let call = extract_any_tool_call(&response).unwrap();
+        assert_eq!(call.arguments, "not json");
+    }
+
+    #[test]
+    fn the_review_tools_are_the_only_reachable_ones() {
+        // A read-only round must not be able to reach the dedup verdict tool,
+        // and a dedup call must not be able to read files.
+        let exploration = review_tools().unwrap();
+        let names: Vec<&str> = exploration
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&DEDUP_TOOL_NAME));
+        let dedup = build_request_for(
+            ProviderKind::Openrouter,
+            "deepseek/test",
+            &dedup_contract().unwrap(),
+            "u",
+            None,
+        )
+        .unwrap();
+        assert_eq!(dedup["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn the_dedup_contract_replaces_the_submission_tool_entirely() {
         let contract = dedup_contract().unwrap();
         assert_eq!(contract.tool_name, DEDUP_TOOL_NAME);
@@ -623,7 +936,6 @@ mod tests {
             "deepseek/test",
             &contract,
             "u",
-            100,
             None,
         )
         .unwrap();
@@ -635,7 +947,7 @@ mod tests {
         // The system prompt is the dedup one, not the finding one.
         assert_ne!(
             request["messages"][0]["content"].as_str().unwrap(),
-            SYSTEM_PROMPT
+            REVIEW_SYSTEM_PROMPT
         );
         assert!(request["tools"][0]["function"]["parameters"]
             .get("$schema")
@@ -677,12 +989,11 @@ mod tests {
             provider_slug: Some("cohere".into()),
             reasoning_enabled: None,
         };
-        let request = build_request_with(
+        let request = build_request_for(
             ProviderKind::Openai,
             "gpt-test",
-            "s",
+            &findings_contract().unwrap(),
             "u",
-            100,
             Some(&sampling),
         )
         .unwrap();
@@ -785,5 +1096,34 @@ mod tests {
         assert_eq!(error.kind, ProviderErrorKind::HttpStatus);
         assert_eq!(error.http_status, Some(429));
         assert_eq!(error.response_text.as_deref(), Some("rate limited"));
+    }
+}
+
+#[cfg(test)]
+mod reliability_schema_tests {
+    use super::*;
+
+    #[test]
+    fn finding_schema_accepts_all_reliability_patterns() {
+        let schema = tool_parameters_for(ReviewScope::All.profile().schema).unwrap();
+        let patterns = schema
+            .pointer("/definitions/finding/properties/pattern_id/enum")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        for pattern in ["EH01", "EH12", "RE13", "RE14", "RE15", "RE16"] {
+            assert!(patterns.iter().any(|value| value == pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn review_prompt_covers_every_pattern_and_rejects_absence_only_claims() {
+        let prompt = ReviewScope::All.profile().prompt;
+        for pattern in [
+            "EH01", "EH02", "EH03", "EH04", "EH05", "EH06", "EH07", "EH08", "EH09", "EH10", "EH11",
+            "EH12", "RE13", "RE14", "RE15", "RE16",
+        ] {
+            assert!(prompt.contains(pattern), "prompt is missing {pattern}");
+        }
+        assert!(prompt.contains("do not report the mere absence"));
     }
 }

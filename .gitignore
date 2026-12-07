@@ -2,3 +2,6 @@
 /.errwise/
 *.prev-*
 __pycache__/
+
+# local gym output
+/.errwise-gym/

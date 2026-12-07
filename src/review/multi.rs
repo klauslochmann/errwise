@@ -288,7 +288,8 @@ impl<'a> MultiReviewer<'a> {
             anyhow::bail!("all {runs} run(s) failed: {detail}");
         }
 
-        let policy = Policy::load(options.review.policy_path.as_deref())?;
+        let profile = options.review.scope.unwrap_or_default().profile();
+        let policy = Policy::load_profile(options.review.policy_path.as_deref(), &profile)?;
         let runs_total = outcomes.len();
         let (union_input, dedup_report, run_runs) = self
             .build_union(options, &outcomes, runs_total, &output)
@@ -312,7 +313,15 @@ impl<'a> MultiReviewer<'a> {
         let exit_code = if blocking { 1 } else { 0 };
 
         let environment = outcomes[0].run.environment.clone();
-        let input_fingerprint = super::fingerprint_input(&union_input, &policy)?;
+        // The union fingerprint carries the same domain tag as the runs it was
+        // merged from, so a union and a single run over the same findings are
+        // never mistaken for one and the same input.
+        let input_fingerprint = super::fingerprint_input_tagged_for(
+            &union_input,
+            &policy,
+            "errwise-agentic-input-v3",
+            profile.schema,
+        )?;
         let run = MultiRunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1763,6 +1772,10 @@ mod tests {
 
     // A provider that answers the review with scripted findings and the dedup
     // call with scripted verdicts, keyed by the pair ids it was asked about.
+    //
+    // One `review` entry is one submission, not one request: a submission that
+    // cites a file the model has not read is refused, so the provider reads the
+    // file first and answers the submission on the next round.
     struct ScriptedProvider {
         review: std::sync::Mutex<std::collections::VecDeque<Value>>,
         verdicts: std::sync::Mutex<std::collections::VecDeque<Value>>,
@@ -1779,6 +1792,38 @@ mod tests {
                 dedup_prompts: std::sync::Mutex::new(Vec::new()),
             }
         }
+    }
+
+    /// One round that reads a range of a file of the unit.
+    fn read_round(path: &str, start: usize, end: usize) -> Completion {
+        Completion {
+            payload: Value::Null,
+            usage: Some(json!({"total_tokens": 7})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [{
+                "function": {
+                    "name": crate::providers::READ_FILE_TOOL_NAME,
+                    "arguments": json!({"path": path, "line_start": start, "line_end": end})
+                        .to_string()
+                }
+            }]}}]}),
+        }
+    }
+
+    /// The files a submission cites, so the provider can read them first.
+    fn cited_paths(payload: &Value) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::new();
+        if let Some(findings) = payload.get("findings").and_then(Value::as_array) {
+            for finding in findings {
+                if let Some(path) = finding.get("path").and_then(Value::as_str) {
+                    if !paths.iter().any(|known| known == path) {
+                        paths.push(path.to_string());
+                    }
+                }
+            }
+        }
+        paths
     }
 
     fn completion(payload: Value) -> Completion {
@@ -1807,17 +1852,47 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
-        async fn submit(
+        async fn review_round(
             &self,
-            user_prompt: &str,
+            messages: &[Value],
         ) -> std::result::Result<Completion, ProviderError> {
-            self.prompts.lock().unwrap().push(user_prompt.into());
-            let payload = self
+            self.prompts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .map(|message| message.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            let next = self
                 .review
                 .lock()
                 .unwrap()
-                .pop_front()
+                .front()
+                .cloned()
                 .expect("scripted review provider ran out of responses");
+            let read: Vec<String> = messages
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .filter_map(|message| message["tool_calls"].as_array().cloned())
+                .flatten()
+                .filter(|call| {
+                    call["function"]["name"].as_str() == Some(crate::providers::READ_FILE_TOOL_NAME)
+                })
+                .filter_map(|call| {
+                    let arguments: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
+                    arguments["path"].as_str().map(str::to_string)
+                })
+                .collect();
+            // Read every cited file once before submitting, so the refusal for
+            // an unread file does not turn every scripted run into a repair.
+            let missing = cited_paths(&next)
+                .into_iter()
+                .find(|path| !read.iter().any(|name| name == path));
+            if let Some(path) = missing {
+                return Ok(read_round(&path, 1, 100_000));
+            }
+            let payload = self.review.lock().unwrap().pop_front().unwrap();
             Ok(completion(payload))
         }
 
@@ -1925,6 +2000,7 @@ mod tests {
             review: ReviewOptions {
                 repo: repo.to_path_buf(),
                 mode: ReviewMode::Repo,
+                scope: None,
                 policy_path: None,
                 output_dir: output.to_path_buf(),
                 baseline_path: None,
@@ -1936,9 +2012,9 @@ mod tests {
                 max_units: 10,
                 fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
                 baseline_aware: false,
-                max_output_tokens: 16_000,
                 max_repairs: 2,
                 sampling: SamplingOptions::default(),
+                max_steps: crate::review::DEFAULT_MAX_STEPS,
             },
             runs,
             dedup: DedupOptions {
@@ -1946,6 +2022,38 @@ mod tests {
                 ..DedupOptions::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn every_run_of_a_multi_run_review_is_a_conversation() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(17, 19, "commit failure is swallowed"),
+            ],
+            vec![],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Off,
+            ))
+            .await
+            .unwrap();
+        // Dedup is off, so both runs' findings survive side by side.
+        assert_eq!(outcome.report.findings.len(), 2);
+        assert_eq!(outcome.run.runs_completed, 2);
+        // Two runs, each one read round plus one submission round.
+        assert_eq!(provider.prompts.lock().unwrap().len(), 4);
+        assert!(outcome.run.environment.agentic);
+        assert_eq!(
+            outcome.run.environment.max_steps,
+            crate::review::DEFAULT_MAX_STEPS
+        );
     }
 
     #[tokio::test]
@@ -2080,19 +2188,21 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for FlakyProvider {
-            async fn submit(
+            async fn review_round(
                 &self,
-                user_prompt: &str,
+                messages: &[Value],
             ) -> std::result::Result<Completion, ProviderError> {
                 let call = {
                     let mut calls = self.calls.lock().unwrap();
                     *calls += 1;
                     *calls
                 };
-                if call == 2 {
+                // The third round is the second run's first: one read and one
+                // submission per run, so this kills run 2.
+                if call == 3 {
                     return Err(ProviderError::http(500, "upstream exploded".into()));
                 }
-                self.inner.submit(user_prompt).await
+                self.inner.review_round(messages).await
             }
             async fn submit_contract(
                 &self,
@@ -2148,11 +2258,11 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for NoDedupProvider {
-            async fn submit(
+            async fn review_round(
                 &self,
-                user_prompt: &str,
+                messages: &[Value],
             ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.submit(user_prompt).await
+                self.inner.review_round(messages).await
             }
             async fn submit_contract(
                 &self,
@@ -2297,11 +2407,11 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for OneAnswerThenFailure {
-            async fn submit(
+            async fn review_round(
                 &self,
-                user_prompt: &str,
+                messages: &[Value],
             ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.submit(user_prompt).await
+                self.inner.review_round(messages).await
             }
             async fn submit_contract(
                 &self,

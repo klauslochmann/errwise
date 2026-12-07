@@ -1,5 +1,5 @@
 use errwise::model::{PatternId, Priority, ReviewInput, ScoredReport};
-use errwise::policy::{Policy, BUILTIN_POLICY};
+use errwise::policy::{Policy, ALL_POLICY, BUILTIN_POLICY, RELIABILITY_POLICY};
 use errwise::validate::{read_input, schema_errors, semantic_errors};
 use std::path::PathBuf;
 
@@ -160,4 +160,126 @@ fn baseline_status_transitions_are_deterministic() {
         diff.changes[0].kind,
         errwise::baseline::BaselineChangeKind::Changed
     );
+}
+
+fn reliability_input(pattern: &str, facts: serde_json::Value) -> ReviewInput {
+    let mut value =
+        serde_json::to_value(load("tests/fixtures/valid/swallowed-commit.json")).unwrap();
+    value["findings"][0]["pattern_id"] = pattern.into();
+    for (name, fact) in facts.as_object().unwrap() {
+        value["findings"][0]["facts"][name] = fact.clone();
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn reliability_rules_are_fact_bounded_and_default_to_p2() {
+    let policy = Policy::from_yaml(RELIABILITY_POLICY).unwrap();
+
+    let charge = reliability_input(
+        "RE13",
+        serde_json::json!({"data_class": "money", "failure_effect": "silent_wrong_persisted"}),
+    );
+    let report = policy.score(&charge);
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r07"));
+
+    let read_retry = reliability_input(
+        "RE13",
+        serde_json::json!({"data_class": "none", "failure_effect": "degraded_only"}),
+    );
+    let report = policy.score(&read_retry);
+    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
+
+    let deadline = reliability_input(
+        "RE14",
+        serde_json::json!({"failure_point": "network", "blast_radius": "service"}),
+    );
+    let report = policy.score(&deadline);
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r08"));
+
+    let unbounded = reliability_input(
+        "RE15",
+        serde_json::json!({"failure_point": "none_observable", "blast_radius": "service", "failure_effect": "degraded_only"}),
+    );
+    let report = policy.score(&unbounded);
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r09"));
+
+    let race = reliability_input(
+        "RE16",
+        serde_json::json!({"failure_effect": "data_loss", "data_class": "business_critical"}),
+    );
+    let report = policy.score(&race);
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r10"));
+}
+
+#[test]
+fn reliability_titles_and_sarif_rule_ids_are_stable() {
+    use errwise::model::PatternId;
+    use errwise::report::sarif::render_sarif;
+
+    for (pattern, id, title) in [
+        (PatternId::RE13, "RE13", "Non-idempotent retry"),
+        (PatternId::RE14, "RE14", "Missing timeout or I/O bound"),
+        (
+            PatternId::RE15,
+            "RE15",
+            "Unbounded retry or resource growth",
+        ),
+        (PatternId::RE16, "RE16", "Uncoordinated concurrent access"),
+    ] {
+        assert_eq!(pattern.as_str(), id);
+        assert_eq!(pattern.title(), title);
+    }
+    let input = reliability_input(
+        "RE13",
+        serde_json::json!({"data_class": "money", "failure_effect": "silent_wrong_persisted"}),
+    );
+    let report = Policy::from_yaml(RELIABILITY_POLICY).unwrap().score(&input);
+    let sarif = render_sarif(&report);
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "RE13");
+    assert_eq!(
+        sarif["runs"][0]["tool"]["driver"]["rules"][0]["name"],
+        "Non-idempotentretry"
+    );
+}
+
+#[test]
+fn all_policy_keeps_reliability_rules_behind_eh_boundaries() {
+    let policy = Policy::from_yaml(ALL_POLICY).unwrap();
+    // RE14 with network/service facts must reach eh-r08, not eh-r04.
+    let input = reliability_input(
+        "RE14",
+        serde_json::json!({
+            "failure_point": "network",
+            "failure_effect": "hang",
+            "blast_radius": "service",
+            "recoverability": "recoverable_by_retry"
+        }),
+    );
+    let report = policy.score(&input);
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r08"));
+}
+
+#[test]
+fn readme_cites_the_reliability_sources() {
+    let readme = std::fs::read_to_string("README.md").unwrap();
+    for source in [
+        "https://arxiv.org/abs/2308.05014v2",
+        "https://doi.org/10.48550/arXiv.2308.05014",
+        "https://arxiv.org/abs/2512.20345",
+        "https://doi.org/10.48550/arXiv.2512.20345",
+        "https://gartsolutions.com/software-reliability/",
+    ] {
+        assert!(readme.contains(source), "README is missing {source}");
+    }
+    assert!(readme.contains(
+        "None of them
+validates Errwise's precision"
+    ));
 }
