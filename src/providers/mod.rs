@@ -1436,6 +1436,101 @@ mod reliability_schema_tests {
         assert!(prompt.contains("do not report the mere absence"));
     }
 
+    // -- strict tool schemas -------------------------------------------------
+
+    /// Every tool this crate offers has to be acceptable to a provider that
+    /// compiles tool schemas strictly.
+    ///
+    /// OpenAI verifies a strict schema *before* it generates anything and
+    /// rejects the whole request with HTTP 400 `invalid_json_schema`. Two rules
+    /// are easy to break and cost a debugging session each: every object needs
+    /// `additionalProperties: false`, and **every key in `properties` must
+    /// appear in `required`**. An optional argument is not expressed by leaving
+    /// it out of `required`; it is expressed by adding `null` to its `type`.
+    ///
+    /// This was a real failure: `search` had `required: ["pattern"]` while
+    /// offering `path_glob` and `limit`, so every review of a unit that offered
+    /// the search tool got
+    /// "Invalid schema for function 'search': In context=(), 'required' is
+    /// required to be supplied and to be an array including every key in
+    /// properties. Missing 'limit'." — from a schema the model never saw.
+    #[test]
+    fn every_offered_tool_schema_is_strict_compilable() {
+        let profiles = [
+            ReviewScope::ErrorHandling.profile(),
+            ReviewScope::Reliability.profile(),
+            ReviewScope::All.profile(),
+        ];
+        let mut checked = 0usize;
+        for profile in profiles {
+            for tool in review_tools_for(&profile).unwrap().as_array().unwrap() {
+                let name = tool.pointer("/function/name").unwrap().as_str().unwrap();
+                assert_eq!(
+                    tool.pointer("/function/strict"),
+                    Some(&json!(true)),
+                    "{name} is offered without strict: true"
+                );
+                let parameters = tool.pointer("/function/parameters").unwrap();
+                check_strict_object(name, parameters, "parameters");
+                checked += 1;
+            }
+            for contract in [
+                read_file_contract_for(&profile).unwrap(),
+                list_files_contract_for(&profile).unwrap(),
+                search_contract_for(&profile).unwrap(),
+                findings_contract_for(&profile).unwrap(),
+                dedup_contract().unwrap(),
+            ] {
+                check_strict_object(contract.tool_name, &contract.parameters, "parameters");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no schema was checked");
+    }
+
+    /// Walks a schema the way a strict compiler does: every object needs
+    /// `additionalProperties: false`, and `required` must name every property.
+    /// Recurses into properties, items and definitions, because the finding
+    /// schema nests its evidence objects.
+    fn check_strict_object(tool: &str, node: &Value, path: &str) {
+        if let Some(object) = node.as_object() {
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                let context = format!("{tool}{path}");
+                assert_eq!(
+                    object.get("additionalProperties"),
+                    Some(&json!(false)),
+                    "{context} must set additionalProperties: false"
+                );
+                let required: Vec<&str> = object
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                for key in properties.keys() {
+                    assert!(
+                        required.contains(&key.as_str()),
+                        "{context}: '{key}' is in properties but not in required; a strict \
+                         provider rejects the whole request. Make it nullable instead: \
+                         \"type\": [\"<type>\", \"null\"]"
+                    );
+                }
+                for (key, child) in properties {
+                    check_strict_object(tool, child, &format!("{path}.properties.{key}"));
+                }
+            }
+            if let Some(items) = object.get("items") {
+                check_strict_object(tool, items, &format!("{path}.items"));
+            }
+            for keyword in ["definitions", "$defs"] {
+                if let Some(definitions) = object.get(keyword).and_then(Value::as_object) {
+                    for (key, child) in definitions {
+                        check_strict_object(tool, child, &format!("{path}.{keyword}.{key}"));
+                    }
+                }
+            }
+        }
+    }
+
     // -- endpoint and extra headers ------------------------------------------
 
     fn header_map(spec: &str) -> Vec<(String, String)> {
