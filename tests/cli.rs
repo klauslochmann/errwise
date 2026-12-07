@@ -279,13 +279,36 @@ fn mock_server(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // The listener is non-blocking so the accept loop can give
+                    // up when the run is over. On Linux an accepted socket does
+                    // *not* inherit that flag; on macOS and Windows it does, and
+                    // every read would then return WouldBlock, which the loop
+                    // below reads as end-of-input: the request arrives empty and
+                    // the header assertions fail. Say it explicitly.
+                    stream
+                        .set_nonblocking(false)
+                        .expect("the accepted socket can be made blocking");
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                         .unwrap();
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 4096];
+                    // Read the whole request: the header assertions below look at
+                    // the head *and* the recorded body, and a socket closed with
+                    // unread input is reset on Windows.
                     loop {
-                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let read = match stream.read(&mut buffer) {
+                            Ok(read) => read,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    || error.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                // The client stopped talking: answer what we have
+                                // rather than hang the run.
+                                break;
+                            }
+                            Err(error) => panic!("mock server read failed: {error}"),
+                        };
                         if read == 0 {
                             break;
                         }
@@ -319,6 +342,8 @@ fn mock_server(
                     );
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
+                    // Drain to EOF so the close is a clean FIN, not a reset.
+                    let _ = stream.read(&mut buffer);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     // Idle once the run is over: stop rather than block forever.
@@ -1197,7 +1222,16 @@ fn rejecting_server(
                     let mut request = Vec::new();
                     let mut buffer = [0u8; 4096];
                     loop {
-                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let read = match stream.read(&mut buffer) {
+                            Ok(read) => read,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    || error.kind() == std::io::ErrorKind::TimedOut =>
+                            {
+                                break;
+                            }
+                            Err(error) => panic!("rejecting server read failed: {error}"),
+                        };
                         if read == 0 {
                             break;
                         }
