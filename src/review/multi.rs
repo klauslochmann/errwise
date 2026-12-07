@@ -317,7 +317,7 @@ impl<'a> MultiReviewer<'a> {
         // single-shot review of the same union would look like one and the same
         // input.
         let input_fingerprint = if options.review.agentic {
-            super::fingerprint_input_tagged(&union_input, &policy, "errwise-agentic-input-v2")?
+            super::fingerprint_input_tagged(&union_input, &policy, "errwise-agentic-input-v3")?
         } else {
             super::fingerprint_input(&union_input, &policy)?
         };

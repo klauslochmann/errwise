@@ -8,6 +8,27 @@ use super::{
 };
 use crate::model::ProviderKind;
 
+/// Heuristic: a JSON body that does not parse and does not end like a completed
+/// object (no closing brace, or an unterminated string) is a cut-off response
+/// rather than a provider that speaks a different shape. Used only to pick
+/// between the `Truncated` and `InvalidJson` error kinds; both fail the round.
+fn looks_truncated(body: &str) -> bool {
+    let trimmed = body.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let balanced_braces = trimmed.matches('{').count() == trimmed.matches('}').count();
+    let odd_quotes = trimmed.matches('"').count() % 2 != 0;
+    !balanced_braces || odd_quotes
+}
+
+/// Test-only re-export so the truncation heuristic can be exercised from the
+/// review module without widening the public surface.
+#[cfg(test)]
+pub(crate) fn looks_truncated_for_test(body: &str) -> bool {
+    looks_truncated(body)
+}
+
 pub struct OpenAiCompatible {
     http: reqwest::Client,
     endpoint: String,
@@ -15,6 +36,10 @@ pub struct OpenAiCompatible {
     model: String,
     kind: ProviderKind,
     max_output_tokens: u32,
+    /// Budget for exploration rounds, kept separate from the finding submission
+    /// budget: a reasoning model spends the whole completion cap on reasoning,
+    /// so a round needs its own, larger ceiling.
+    explore_output_tokens: u32,
     sampling: SamplingOptions,
 }
 
@@ -32,6 +57,7 @@ impl OpenAiCompatible {
             model,
             kind,
             max_output_tokens,
+            explore_output_tokens: super::DEFAULT_EXPLORE_OUTPUT_TOKENS,
             sampling,
         })
     }
@@ -86,20 +112,54 @@ impl OpenAiCompatible {
     /// dispatches on the tool name, because this request legitimately offers
     /// more than one tool. Only the transport and the usage accounting are
     /// shared with a review call.
+    ///
+    /// Truncation is detected here. A reasoning round can exhaust its output
+    /// budget before it emits the tool call, and OpenRouter may then return a
+    /// body that is not even valid JSON. Both cases become a typed `Truncated`
+    /// error so the loop can react instead of replaying the same request.
     async fn explore_round(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
         let body = build_exploration_request(
             self.kind,
             &self.model,
             messages,
-            self.max_output_tokens,
+            self.explore_output_tokens,
             Some(&self.sampling),
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
-        let value = self.post(body).await?;
+        let (status, text) = self.post_raw(body).await?;
+        if !status.is_success() {
+            return Err(ProviderError::http(status.as_u16(), text));
+        }
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                // A cut-off response cannot be parsed. If the stream stopped at
+                // the output budget, the body is a prefix of a JSON object; if
+                // it stopped early for another reason, the buffer is short too.
+                // Either way the caller has nothing to dispatch on.
+                if looks_truncated(&text) {
+                    return Err(ProviderError::truncated(
+                        &Value::Null,
+                        format!("response body did not parse and looks cut off: {error}"),
+                    ));
+                }
+                return Err(ProviderError::invalid_json(text, error));
+            }
+        };
+        let metadata = super::ResponseMetadata::from_response(&value);
+        if metadata.truncated() {
+            return Err(ProviderError::truncated(
+                &value,
+                format!(
+                    "finish_reason={} on an exploration round",
+                    metadata.finish_reason.as_deref().unwrap_or("length")
+                ),
+            ));
+        }
         Ok(Self::completion(value, Value::Null, &self.model))
     }
 
-    async fn post(&self, body: Value) -> Result<Value, ProviderError> {
+    async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
         let response = self
             .http
             .post(&self.endpoint)
@@ -113,6 +173,11 @@ impl OpenAiCompatible {
             .text()
             .await
             .map_err(|error| ProviderError::request(format!("read provider response: {error}")))?;
+        Ok((status, text))
+    }
+
+    async fn post(&self, body: Value) -> Result<Value, ProviderError> {
+        let (status, text) = self.post_raw(body).await?;
         if !status.is_success() {
             return Err(ProviderError::http(status.as_u16(), text));
         }

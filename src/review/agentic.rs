@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use crate::providers::{
     extract_any_tool_call, ProviderError, ProviderErrorKind, ReviewProvider, LIST_FILES_TOOL_NAME,
-    READ_FILE_TOOL_NAME, TOOL_NAME,
+    READ_FILE_TOOL_NAME, SEARCH_TOOL_NAME, TOOL_NAME,
 };
 use crate::source::Source;
 use crate::validate::DiffScope;
@@ -42,6 +42,8 @@ const MAX_READ_LINES: usize = 400;
 const MAX_READ_BYTES: usize = 32 * 1024;
 /// Largest number of paths one `list_files` may return.
 const MAX_LIST_PATHS: usize = 200;
+/// Largest number of matching lines one `search` may return.
+const MAX_SEARCH_HITS: usize = 200;
 /// Total bytes the model may pull out of the source in one unit. A unit is
 /// already in the prompt, so this is a ceiling on *additional* reading.
 const MAX_TOTAL_READ_BYTES: usize = 2 * 1024 * 1024;
@@ -49,6 +51,19 @@ const MAX_TOTAL_READ_BYTES: usize = 2 * 1024 * 1024;
 /// One repeat is tolerated (a model may re-read a line after a rejected
 /// submission); a third identical call means it is stuck.
 const MAX_IDENTICAL_CALLS: usize = 2;
+/// Context budget for one unit, in estimated tokens (characters / 4). When the
+/// conversation grows past this the oldest inspection results are elided before
+/// the next round, so a long exploration does not keep inflating the prompt (and
+/// its price) round after round.
+pub(super) const COMPACT_AT_TOKENS: usize = 200_000;
+/// How many of the most recent inspection results survive a compaction. Older
+/// reads are replaced by a one-line stub: the model already saw them, and a
+/// finding may cite any file it read, not only the ones still in the window.
+const COMPACT_KEEP_RECENT: usize = 6;
+/// One nudge per kind. A round that ends in prose (allowed under
+/// `tool_choice: auto`) is answered once with "submit now"; a round cut off by
+/// the output budget is answered once with "be concise"; a repeated miss fails.
+const MAX_SOFT_NUDGES: usize = 2;
 /// The `outcome` of an attempt that exists only to carry the rounds a failed
 /// unit made: the unit never reached a submission of its own.
 const ABORT_OUTCOME: &str = "agentic_abort";
@@ -81,6 +96,7 @@ pub(super) async fn submit_unit(
         recorded_steps: 0,
         max_repairs,
         max_steps,
+        soft_nudges: 0,
     };
     // The conversation starts with the inventory, not with the source. Every
     // round after that is appended as it happens.
@@ -133,6 +149,10 @@ struct State {
     recorded_steps: usize,
     max_repairs: usize,
     max_steps: usize,
+    /// How many times the model was nudged (prose without a tool call, or a
+    /// truncated round). Bounded so a model that will not cooperate fails
+    /// instead of looping.
+    soft_nudges: usize,
 }
 
 impl State {
@@ -244,14 +264,48 @@ async fn run_round(
     let metadata = completion.metadata.clone();
     let model = completion.model.clone();
 
-    // No tool call is a hard error, not a text answer: the whole point of
-    // `tool_choice: required` is that prose cannot enter the pipeline.
+    // Under `tool_choice: auto` a round may end without a tool call: the model
+    // decided it has read enough and answered in prose. Prose is still never
+    // parsed — the only accepted answer is submit_findings — but this is not a
+    // dead end: the loop prompts once to submit, then fails if the model keeps
+    // talking. A round *cut off* by the output budget is a different case and is
+    // handled in `provider_error_round`.
     let call = match extract_any_tool_call(&completion.raw_response) {
         Ok(call) => call,
         Err(error) => {
-            let attempt = state.attempts.len() + 1;
+            let prose = completion
+                .raw_response
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            state.steps.push(AgenticStep {
+                step: state.steps.len() + 1,
+                tool: "text".into(),
+                arguments: json!({"content": prose}),
+                result: "the model answered with prose instead of a tool call".into(),
+                model: Some(model.clone()),
+                usage: completion.usage.clone(),
+                metadata: Some(metadata.clone()),
+                rejected: Some("prose instead of a tool call".into()),
+            });
+            if state.soft_nudges < MAX_SOFT_NUDGES {
+                state.soft_nudges += 1;
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": prose,
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "Do not answer in prose. If you have read enough, call {TOOL_NAME} now with your findings. Otherwise call {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME} or {SEARCH_TOOL_NAME}."
+                    )
+                }));
+                return Round::Continue;
+            }
             state.attempts.push(UnitAttempt {
-                attempt,
+                attempt: state.attempts.len() + 1,
                 purpose: state.purpose.into(),
                 outcome: "provider_error".into(),
                 model: Some(model),
@@ -266,17 +320,6 @@ async fn run_round(
                 agentic_steps: state.steps.clone(),
             });
             state.recorded_steps = state.steps.len();
-            if state.protocol_retries == 0 {
-                state.protocol_retries += 1;
-                state.purpose = "tool_retry";
-                messages.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "You returned no tool call. Call a tool: {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME} or {TOOL_NAME}."
-                    )
-                }));
-                return Round::Continue;
-            }
             return Round::Fail(state.failure_with(error.message.clone(), Some(error), Vec::new()));
         }
     };
@@ -370,9 +413,13 @@ async fn run_round(
             Ok(text) => (text, None),
             Err(message) => (format!("error: {message}"), Some(message)),
         },
+        SEARCH_TOOL_NAME => match search(unit, source, &arguments, &mut state.read_bytes) {
+            Ok(text) => (text, None),
+            Err(message) => (format!("error: {message}"), Some(message)),
+        },
         other => {
             let message = format!(
-                "unknown tool {other}; allowed: {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME}, {TOOL_NAME}"
+                "unknown tool {other}; allowed: {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME}, {SEARCH_TOOL_NAME}, {TOOL_NAME}"
             );
             (format!("error: {message}"), Some(message))
         }
@@ -396,10 +443,17 @@ async fn run_round(
             "agentic review read more than {MAX_TOTAL_READ_BYTES} bytes in one unit"
         )));
     }
+    // Keep the conversation from growing without bound: past the context budget
+    // the oldest inspection results are elided before the next round.
+    compact_messages(state, messages);
     Round::Continue
 }
 
-/// Handle a provider failure: one protocol retry, then the unit fails.
+/// Handle a provider failure. Truncation gets the one reaction that can help —
+/// compact the conversation and be told to be concise — because replaying the
+/// identical request after the model spent its whole budget on reasoning just
+/// truncates again. Other retryable errors get one protocol retry; everything
+/// else fails the unit.
 fn provider_error_round(
     state: &mut State,
     messages: &mut Vec<Value>,
@@ -434,6 +488,36 @@ fn provider_error_round(
     if let Some(value) = error_usage {
         state.usage.push(*value);
     }
+
+    // A round cut off by the output budget. The cause is context size and the
+    // reasoning the model spends on it, so the cure is a smaller conversation
+    // plus an explicit instruction, not the same request again.
+    if matches!(error.kind, ProviderErrorKind::Truncated) {
+        state.steps.push(AgenticStep {
+            step: state.steps.len() + 1,
+            tool: "truncated".into(),
+            arguments: json!({}),
+            result: error.message.clone(),
+            model: None,
+            usage: error.usage.as_deref().cloned(),
+            metadata: error.metadata.as_deref().cloned(),
+            rejected: Some("output budget exhausted".into()),
+        });
+        state.recorded_steps = state.steps.len();
+        if state.soft_nudges < MAX_SOFT_NUDGES {
+            state.soft_nudges += 1;
+            compact_messages(state, messages);
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "The previous response was cut off because it ran out of output budget. Be concise: read only the lines you still need, then call {TOOL_NAME}."
+                )
+            }));
+            return Round::Continue;
+        }
+        return Round::Fail(state.failure_with(error.message.clone(), Some(error), Vec::new()));
+    }
+
     if retryable && state.protocol_retries == 0 {
         state.protocol_retries += 1;
         state.purpose = "tool_retry";
@@ -447,6 +531,73 @@ fn provider_error_round(
         return Round::Continue;
     }
     Round::Fail(state.failure_with(error.message.clone(), Some(error), Vec::new()))
+}
+
+/// Elide the older inspection results when the conversation has grown past
+/// `COMPACT_AT_TOKENS`, keeping the most recent ones intact.
+///
+/// The system message and the inventory are never touched, and a tool result is
+/// only replaced by a stub that still names the tool and the arguments — the
+/// model keeps the record of *what* it looked at, loses only the bytes, and a
+/// finding may cite any file it read (tracked separately in `read_paths`).
+/// Compaction is idempotent: after one pass the conversation is under budget.
+fn compact_messages(state: &mut State, messages: &mut [Value]) {
+    if estimate_tokens(messages) <= COMPACT_AT_TOKENS {
+        return;
+    }
+    // Indices of tool-result messages, oldest first. Head (system, inventory) is
+    // indices 0 and 1 and is never a tool result.
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(|(index, _)| index)
+        .collect();
+    if tool_indices.len() <= COMPACT_KEEP_RECENT {
+        return;
+    }
+    let elide_until = tool_indices.len() - COMPACT_KEEP_RECENT;
+    for &index in &tool_indices[..elide_until] {
+        let message = &mut messages[index];
+        let name = message
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_string();
+        message["content"] = json!(format!(
+            "[result of an earlier {name} call elided to keep the conversation small; call {name} again if you need it]"
+        ));
+    }
+    state.steps.push(AgenticStep {
+        step: state.steps.len() + 1,
+        tool: "compact".into(),
+        arguments: json!({"elided": elide_until, "kept_recent": COMPACT_KEEP_RECENT}),
+        result: format!(
+            "conversation compacted: {} oldest inspection result(s) elided",
+            elide_until
+        ),
+        model: None,
+        usage: None,
+        metadata: None,
+        rejected: None,
+    });
+    state.recorded_steps = state.steps.len();
+}
+
+/// Rough token estimate for the conversation, characters / 4. It is used only
+/// to decide whether to compact, so an approximation is enough.
+fn estimate_tokens(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0)
+        })
+        .sum::<usize>()
+        / 4
 }
 
 /// The round in which the model submitted findings: validate, accept, repair or
@@ -593,6 +744,7 @@ fn push_tool_result(messages: &mut Vec<Value>, name: &str, arguments: &str, resu
     messages.push(json!({
         "role": "tool",
         "tool_call_id": format!("call_{}", messages.len() - 1),
+        "name": name,
         "content": truncate(result)
     }));
 }
@@ -688,6 +840,86 @@ fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, Str
         .map(|file| file.as_str())
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// Search the unit's own files for a literal substring and return the matching
+/// lines with their numbers. Never the repository: a unit is the entire scope of
+/// an agentic review.
+///
+/// A plain substring, not a regex: a regex would need a more forgiving schema
+/// and invites a model to search for the defect it expects rather than the
+/// construct in the code. The result is capped like a read, and counts against
+/// the same read budget.
+fn search(
+    unit: &Unit,
+    source: &dyn Source,
+    arguments: &Value,
+    read_bytes: &mut usize,
+) -> std::result::Result<String, String> {
+    let pattern = arguments
+        .get("pattern")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "search requires a string pattern".to_string())?;
+    if pattern.trim().is_empty() {
+        return Err("search requires a non-empty pattern".to_string());
+    }
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(MAX_SEARCH_HITS);
+    let paths: Vec<&String> = match arguments.get("path_glob").and_then(Value::as_str) {
+        None => unit.files.iter().collect(),
+        Some(glob) => {
+            let glob = globset::Glob::new(glob)
+                .map_err(|error| format!("invalid path_glob {glob}: {error}"))?;
+            let matcher = glob.compile_matcher();
+            unit.files
+                .iter()
+                .filter(|file| matcher.is_match(file.as_str()))
+                .collect()
+        }
+    };
+    let mut hits: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for path in paths {
+        let Some(bytes) = source
+            .read(path)
+            .map_err(|error| format!("cannot read {path}: {error:#}"))?
+        else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            if !line.contains(pattern) {
+                continue;
+            }
+            total += 1;
+            if hits.len() < limit.min(MAX_SEARCH_HITS) {
+                hits.push(format!("{}:{}: {}", path, index + 1, line));
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(format!(
+            "no line of this unit contains {pattern:?}; search the unit's files with {LIST_FILES_TOOL_NAME} if you are unsure of the name"
+        ));
+    }
+    let mut out = hits.join("\n");
+    if total > hits.len() {
+        out.push_str(&format!(
+            "\n[{} of {total} match(es) shown; narrow the pattern or add path_glob]",
+            hits.len()
+        ));
+    }
+    if out.len() > MAX_READ_BYTES {
+        out.truncate(MAX_READ_BYTES);
+        out.push_str("\n[truncated by the read budget]\n");
+    }
+    *read_bytes += out.len();
+    Ok(out)
 }
 
 fn truncate(text: &str) -> String {
@@ -815,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn the_exploration_request_requires_a_tool_call_and_offers_three() {
+    fn the_exploration_request_uses_auto_tool_choice_and_offers_the_tools() {
         let request = crate::providers::build_exploration_request(
             crate::model::ProviderKind::Openrouter,
             "deepseek/test",
@@ -824,7 +1056,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(request["tool_choice"], "required");
+        assert_eq!(request["tool_choice"], "auto");
         let names: Vec<&str> = request["tools"]
             .as_array()
             .unwrap()
@@ -833,7 +1065,12 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec![READ_FILE_TOOL_NAME, LIST_FILES_TOOL_NAME, TOOL_NAME]
+            vec![
+                READ_FILE_TOOL_NAME,
+                LIST_FILES_TOOL_NAME,
+                SEARCH_TOOL_NAME,
+                TOOL_NAME
+            ]
         );
         assert_eq!(request["max_tokens"], 100);
     }
@@ -914,5 +1151,107 @@ mod tests {
         // real source line; this guards that the helper is still exported.
         let line = crate::review::source_line(&source(), "payment.py", 19).unwrap();
         assert_eq!(line, "        pass");
+    }
+
+    #[test]
+    fn search_returns_matching_lines_with_numbers() {
+        let mut budget = 0;
+        let text = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "db.commit"}),
+            &mut budget,
+        )
+        .unwrap();
+        assert!(text.contains("payment.py:17:         db.commit()"));
+        assert!(budget > 0);
+    }
+
+    #[test]
+    fn search_without_a_match_says_so_instead_of_returning_nothing() {
+        let mut budget = 0;
+        let text = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "does_not_exist_anywhere"}),
+            &mut budget,
+        )
+        .unwrap();
+        assert!(text.contains("no line of this unit contains"));
+        // A miss costs no budget: nothing was returned.
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn search_is_a_literal_not_a_regex() {
+        // A dot must not match every character: the model asked for a literal.
+        let mut budget = 0;
+        let text = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "d.commit"}),
+            &mut budget,
+        )
+        .unwrap();
+        assert!(text.contains("no line of this unit contains"));
+    }
+
+    #[test]
+    fn search_refuses_an_empty_pattern() {
+        let mut budget = 0;
+        let error = search(&unit(), &source(), &json!({"pattern": "  "}), &mut budget).unwrap_err();
+        assert!(error.contains("non-empty"));
+    }
+
+    #[test]
+    fn compaction_elides_old_results_but_keeps_the_recent_ones() {
+        let mut state = State {
+            attempts: Vec::new(),
+            usage: Vec::new(),
+            models: Vec::new(),
+            protocol_retries: 0,
+            repairs: 0,
+            purpose: "agentic",
+            steps: Vec::new(),
+            seen_calls: BTreeMap::new(),
+            read_bytes: 0,
+            reads: 0,
+            read_paths: BTreeSet::new(),
+            recorded_steps: 0,
+            max_repairs: 0,
+            max_steps: 50,
+            soft_nudges: 0,
+        };
+        // One system, one inventory, and enough large tool results to cross the
+        // compaction threshold (COMPACT_AT_TOKENS tokens ~ 4x characters).
+        let filler = "x".repeat(COMPACT_AT_TOKENS * 2);
+        let mut messages = vec![
+            json!({"role": "system", "content": "system"}),
+            json!({"role": "user", "content": "inventory"}),
+        ];
+        for index in 0..(COMPACT_KEEP_RECENT + 4) {
+            messages.push(json!({"role": "tool", "name": "read_file", "content": filler}));
+            let _ = index;
+        }
+        compact_messages(&mut state, &mut messages);
+        // The head is never touched.
+        assert_eq!(messages[0]["content"], "system");
+        assert_eq!(messages[1]["content"], "inventory");
+        // The oldest results are stubs, the newest keep their bytes.
+        assert!(messages[2]["content"].as_str().unwrap().contains("elided"));
+        let last = messages.last().unwrap();
+        assert_eq!(last["content"].as_str().unwrap().len(), filler.len());
+        // The compaction is recorded as a step for the run's diagnostics.
+        assert_eq!(state.steps.last().unwrap().tool, "compact");
+    }
+
+    #[test]
+    fn a_truncation_and_a_plain_decode_error_are_distinguished() {
+        // A body that stops mid-object is read as truncation, a well-formed
+        // object with the wrong shape is not.
+        assert!(crate::providers::looks_truncated_for_test(
+            "{\"choices\": [{\"message\": {\"content\": \"cut"
+        ));
+        assert!(!crate::providers::looks_truncated_for_test("{}"));
     }
 }

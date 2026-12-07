@@ -361,13 +361,17 @@ before it submits:
 errwise review repo --agentic --agentic-max-steps 50
 ```
 
-Every round is a tool call, so free-form prose is still rejected. A submission
-that cites a file the model never read is refused, so "agentic" cannot degrade
-into answering from memory. The finding schema, the validation, the repair path,
-the priorities and the exit codes are unchanged; scoring still comes from the
-policy. Reach and cost are bounded: reads are limited to the unit's own files,
-the round budget defaults to 50 and is the primary cost control, and every round
-is recorded per unit.
+A round may call a tool or answer in prose when the model is done; prose is never
+parsed, but it is nudged once toward `submit_findings` rather than failing
+outright. The model gets three inspection tools — `read_file`, `list_files` and
+`search` — and a submission that cites a file it never read is refused, so
+"agentic" cannot degrade into answering from memory. The finding schema, the
+validation, the repair path, the priorities and the exit codes are unchanged;
+scoring still comes from the policy. Reach and cost are bounded: reads are
+limited to the unit's own files, the round budget defaults to 50 and is the
+primary cost control, and every round is recorded per unit. A round cut off by
+the output budget is a typed error that triggers a compaction, not a doomed
+replay.
 
 The mode is off by default, and an agentic run is fingerprinted separately from a
 single-shot run with the same findings. Limits, recorded fields and how to

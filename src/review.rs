@@ -134,6 +134,12 @@ pub struct RunEnvironment {
     /// Model rounds allowed per unit in agentic mode. Recorded even when the
     /// mode is off, so a rerun cannot silently pick a different cap.
     pub max_steps: usize,
+    /// Output budget for one agentic exploration round. Kept separate from
+    /// `max_output_tokens` (the finding budget) and recorded so an agentic run
+    /// states the budget it actually used.
+    pub explore_output_tokens: u32,
+    /// Conversation size in estimated tokens that triggers a compaction.
+    pub compact_at_tokens: usize,
     /// Digest of the agentic system prompt. The agentic loop sends a different
     /// prompt than the single-shot path, so a run has to record which one it
     /// used: `system_prompt_sha256` alone would describe a prompt this run
@@ -735,7 +741,7 @@ impl<'a> Reviewer<'a> {
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
         let input_fingerprint = fingerprint_input(&raw, &policy)?;
         let input_fingerprint = if options.agentic {
-            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v2")?
+            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v3")?
         } else {
             input_fingerprint
         };
@@ -785,6 +791,8 @@ impl<'a> Reviewer<'a> {
             max_repairs: options.max_repairs,
             agentic: options.agentic,
             max_steps: options.max_steps,
+            explore_output_tokens: crate::providers::DEFAULT_EXPLORE_OUTPUT_TOKENS,
+            compact_at_tokens: agentic::COMPACT_AT_TOKENS,
             policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
             schema_sha256: format!(
                 "sha256:{}",
@@ -1081,11 +1089,86 @@ fn write_unit_artifacts(
         "unit": unit.id,
         "files": unit.files,
         "chars": unit.prompt.len(),
+        "summary": agentic_summary(attempts),
         "attempts": attempts,
         "provider_error": provider_error,
         "validation_errors": validation_errors,
     });
     write_json(&dir.join("status.json"), &status_value)
+}
+
+/// A compact, computed view of what an agentic unit did, written next to the raw
+/// steps so a run can be judged without post-processing the JSON.
+///
+/// Counts are taken from the recorded steps (including the `text`, `truncated`
+/// and `compact` pseudo-steps), tokens and cost from the attempt usage. A
+/// single-shot unit has no agentic steps and reports zeroes, which keeps the
+/// field present without claiming anything happened.
+fn agentic_summary(attempts: &[UnitAttempt]) -> Value {
+    let mut rounds = 0usize;
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut lists = 0usize;
+    let mut prose = 0usize;
+    let mut truncations = 0usize;
+    let mut compactions = 0usize;
+    let mut rejected = 0usize;
+    let mut models: Vec<String> = Vec::new();
+    for attempt in attempts {
+        for step in &attempt.agentic_steps {
+            rounds += 1;
+            match step.tool.as_str() {
+                "read_file" => reads += 1,
+                "search" => searches += 1,
+                "list_files" => lists += 1,
+                "text" => prose += 1,
+                "truncated" => truncations += 1,
+                "compact" => compactions += 1,
+                _ => {}
+            }
+            if step.rejected.is_some() {
+                rejected += 1;
+            }
+            if let Some(model) = &step.model {
+                if !model.is_empty() && !models.contains(model) {
+                    models.push(model.clone());
+                }
+            }
+        }
+    }
+    let mut tokens = 0u64;
+    let mut cost = 0f64;
+    let mut has_cost = false;
+    for attempt in attempts {
+        let Some(usage) = &attempt.usage else {
+            continue;
+        };
+        if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
+            tokens += total;
+        }
+        if let Some(reported) = usage.get("cost").and_then(Value::as_f64) {
+            cost += reported;
+            has_cost = true;
+        }
+    }
+    let mut summary = json!({
+        "rounds": rounds,
+        "reads": reads,
+        "searches": searches,
+        "lists": lists,
+        "prose_rounds": prose,
+        "truncated_rounds": truncations,
+        "compactions": compactions,
+        "rejected_rounds": rejected,
+        "tokens": tokens,
+    });
+    if has_cost {
+        summary["cost"] = json!(cost);
+    }
+    if !models.is_empty() {
+        summary["models"] = json!(models);
+    }
+    summary
 }
 
 pub(crate) fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
@@ -2309,6 +2392,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agentic_summary_counts_each_round_kind() {
+        let step = |tool: &str, rejected: bool| AgenticStep {
+            step: 1,
+            tool: tool.into(),
+            arguments: json!({}),
+            result: "r".into(),
+            model: Some("m".into()),
+            usage: None,
+            metadata: None,
+            rejected: rejected.then(|| "no".to_string()),
+        };
+        let attempts = vec![UnitAttempt {
+            attempt: 1,
+            purpose: "agentic".into(),
+            outcome: "valid".into(),
+            model: Some("m".into()),
+            usage: Some(json!({"total_tokens": 100, "cost": 0.5})),
+            metadata: None,
+            response_file: None,
+            payload_file: None,
+            provider_error: None,
+            validation_errors: Vec::new(),
+            raw_response: None,
+            payload: None,
+            agentic_steps: vec![
+                step("read_file", false),
+                step("search", false),
+                step("list_files", false),
+                step("text", true),
+                step("truncated", true),
+                step("compact", false),
+                step("submit_findings", false),
+            ],
+        }];
+        let summary = agentic_summary(&attempts);
+        assert_eq!(summary["rounds"], 7);
+        assert_eq!(summary["reads"], 1);
+        assert_eq!(summary["searches"], 1);
+        assert_eq!(summary["lists"], 1);
+        assert_eq!(summary["prose_rounds"], 1);
+        assert_eq!(summary["truncated_rounds"], 1);
+        assert_eq!(summary["compactions"], 1);
+        assert_eq!(summary["rejected_rounds"], 2);
+        assert_eq!(summary["tokens"], 100);
+        assert_eq!(summary["cost"], 0.5);
+        assert_eq!(summary["models"], json!(["m"]));
+    }
+
+    #[test]
+    fn agentic_summary_of_a_single_shot_unit_is_all_zeroes() {
+        let summary = agentic_summary(&[]);
+        assert_eq!(summary["rounds"], 0);
+        assert_eq!(summary["tokens"], 0);
+        // No cost key when the provider reported none, rather than a fake 0.0.
+        assert!(summary.get("cost").is_none());
+    }
+
     #[tokio::test]
     async fn agentic_run_reads_then_submits_and_records_every_round() {
         let repo = test_repo();
@@ -2341,6 +2482,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status["status"], "ok");
+        // The computed summary separates the round kinds without post-processing.
+        assert_eq!(status["summary"]["rounds"], 2);
+        assert_eq!(status["summary"]["reads"], 1);
+        assert_eq!(status["summary"]["searches"], 0);
+        assert_eq!(status["summary"]["truncated_rounds"], 0);
+        assert_eq!(status["summary"]["compactions"], 0);
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["tool"], "read_file");
@@ -2548,7 +2695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prose_without_a_tool_call_is_retried_once_then_fails() {
+    async fn prose_without_a_tool_call_is_nudged_and_the_model_recovers() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let provider = ExploreProvider::new(vec![
@@ -2563,25 +2710,38 @@ mod tests {
             .run(&agentic_options(repo.path(), output.path(), 50))
             .await
             .unwrap();
-        assert_eq!(outcome.run.protocol_retries, 1);
+        // A prose round is not parsed and not counted as a protocol retry: it is
+        // answered once with "submit now", and the model recovers.
+        assert_eq!(outcome.run.protocol_retries, 0);
         assert_eq!(outcome.run.findings, 1);
         let status: Value = serde_json::from_str(
             &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(status["attempts"][0]["outcome"], "provider_error");
-        assert_eq!(
-            status["attempts"][0]["provider_error"]["kind"],
-            "missing_tool_call"
-        );
-        assert_eq!(status["attempts"][1]["purpose"], "tool_retry");
-        // The retry attempt carries only what happened after the error: the
-        // rounds of the error attempt are not repeated.
-        assert!(status["attempts"][0].get("agentic_steps").is_none());
-        let retry_steps = status["attempts"][1]["agentic_steps"].as_array().unwrap();
-        assert_eq!(retry_steps.len(), 2);
-        assert_eq!(retry_steps[0]["tool"], "read_file");
-        assert_eq!(retry_steps[1]["tool"], "submit_findings");
+        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
+        assert_eq!(steps[0]["tool"], "text");
+        assert_eq!(steps[0]["rejected"], "prose instead of a tool call");
+        assert_eq!(steps[1]["tool"], "read_file");
+        assert_eq!(steps[2]["tool"], "submit_findings");
+    }
+
+    #[tokio::test]
+    async fn prose_that_never_submits_fails_after_the_nudge_budget() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // Every round is prose: after MAX_SOFT_NUDGES the unit fails rather than
+        // looping until the round budget.
+        let provider = ExploreProvider::new(vec![
+            Ok(prose_round("still talking")),
+            Ok(prose_round("still talking")),
+            Ok(prose_round("still talking")),
+        ]);
+        let error = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .map(|_| ())
+            .expect_err("every round was prose");
+        assert!(format!("{error:#}").contains("did not call submit_findings"));
     }
 
     #[tokio::test]
@@ -2747,7 +2907,7 @@ mod tests {
         assert_eq!(outcome.run.findings, 1);
         let results = provider.tool_results();
         assert!(results[0].contains("unknown tool run_shell"));
-        assert!(results[0].contains("allowed: read_file, list_files, submit_findings"));
+        assert!(results[0].contains("allowed: read_file, list_files, search, submit_findings"));
     }
 
     #[tokio::test]

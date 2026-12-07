@@ -1,6 +1,8 @@
 mod openai;
 mod openrouter;
 
+#[cfg(test)]
+pub(crate) use openai::looks_truncated_for_test;
 pub use openai::OpenAiCompatible;
 
 use std::fmt;
@@ -26,9 +28,17 @@ pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
 /// "query" string would need an interpreter and could not be bounded.
 pub const READ_FILE_TOOL_NAME: &str = "read_file";
 pub const LIST_FILES_TOOL_NAME: &str = "list_files";
+pub const SEARCH_TOOL_NAME: &str = "search";
 pub const EXPLORE_SYSTEM_PROMPT: &str = include_str!("../../prompts/explore.md");
 pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
 pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
+pub const SEARCH_SCHEMA: &str = include_str!("../../schemas/search.schema.json");
+/// Output budget for an exploration round when the caller does not override it.
+/// It is deliberately far larger than a finding submission: a reasoning model
+/// can spend the whole budget of a submission call on reasoning tokens, leaving
+/// no room for the tool call itself, and the round dies as a truncated response.
+/// The value only bounds the round, not the answer, so generous is cheap.
+pub const DEFAULT_EXPLORE_OUTPUT_TOKENS: u32 = 32_768;
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
 #[derive(Debug, Clone)]
@@ -119,6 +129,12 @@ pub enum ProviderErrorKind {
     InvalidResponse,
     MissingToolCall,
     InvalidToolArguments,
+    /// The provider stopped because the output budget ran out. A reasoning
+    /// model can spend every completion token on reasoning and never reach the
+    /// tool call, so the payload looks like a missing tool call but the cause is
+    /// truncation. Kept distinct so the loop can react (shrink the conversation
+    /// or raise the budget) instead of replaying the same doomed request.
+    Truncated,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +227,20 @@ impl ProviderError {
         Self {
             kind: ProviderErrorKind::InvalidToolArguments,
             message: message.into(),
+            http_status: None,
+            response: Some(response.clone()),
+            response_text: None,
+            usage: response.get("usage").cloned().map(Box::new),
+            metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+        }
+    }
+
+    /// The response was cut off by the output budget. Carries the raw response
+    /// and its usage so a billed truncation is still recorded.
+    pub fn truncated(response: &Value, detail: impl fmt::Display) -> Self {
+        Self {
+            kind: ProviderErrorKind::Truncated,
+            message: format!("provider stopped on the output budget: {detail}"),
             http_status: None,
             response: Some(response.clone()),
             response_text: None,
@@ -339,14 +369,25 @@ pub fn list_files_contract() -> Result<ToolContract> {
     })
 }
 
-/// The three tools an exploration round offers at once: the two read-only
-/// inspection tools plus the submission tool. The model chooses; nothing else is
-/// reachable from this request.
+pub fn search_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: EXPLORE_SYSTEM_PROMPT,
+        tool_name: SEARCH_TOOL_NAME,
+        description: "Search the files of the current review unit for a literal substring and \
+                      return the matching lines with their numbers.",
+        parameters: schema_parameters(SEARCH_SCHEMA)?,
+    })
+}
+
+/// The read-only tools an exploration round offers at once: reading, listing and
+/// searching the unit, plus the submission tool. The model chooses; nothing else
+/// is reachable from this request.
 pub fn exploration_tools() -> Result<Value> {
     let submission = findings_contract()?;
     Ok(json!([
         tool_definition(&read_file_contract()?),
         tool_definition(&list_files_contract()?),
+        tool_definition(&search_contract()?),
         tool_definition(&submission),
     ]))
 }
@@ -623,8 +664,10 @@ pub fn make_provider(
 }
 
 /// Build the request for one exploration round. Same transport and sampling
-/// policy as a review call, different system prompt, three tools, and
-/// `tool_choice: required` instead of a forced submission.
+/// policy as a review call, different system prompt, four tools, and
+/// `tool_choice: auto` instead of a forced submission: a round may legitimately
+/// end without a tool call when the model is done, and the loop turns that into
+/// a single "submit now" prompt rather than a hard error.
 pub fn build_exploration_request(
     kind: ProviderKind,
     model: &str,
@@ -636,7 +679,7 @@ pub fn build_exploration_request(
         "model": model,
         "messages": messages,
         "tools": exploration_tools()?,
-        "tool_choice": "required",
+        "tool_choice": "auto",
         "parallel_tool_calls": false,
     });
     match kind {
@@ -746,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exploration_request_offers_three_tools_and_never_pins_the_submission() {
+    fn an_exploration_request_offers_the_inspection_tools_and_never_pins_the_submission() {
         let request = build_exploration_request(
             ProviderKind::Openai,
             "gpt-test",
@@ -766,11 +809,17 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec![READ_FILE_TOOL_NAME, LIST_FILES_TOOL_NAME, TOOL_NAME]
+            vec![
+                READ_FILE_TOOL_NAME,
+                LIST_FILES_TOOL_NAME,
+                SEARCH_TOOL_NAME,
+                TOOL_NAME
+            ]
         );
-        // `required`, not a forced tool: the model must call something, but the
-        // choice between reading and submitting is its own.
-        assert_eq!(request["tool_choice"], "required");
+        // `auto`, not a forced tool or `required`: the model may end a round in
+        // prose when it is done, and the loop turns that into a single submit
+        // prompt. It never gains the ability to submit free-form output.
+        assert_eq!(request["tool_choice"], "auto");
         assert_eq!(request["max_completion_tokens"], 100);
         assert!(request.get("max_tokens").is_none());
         assert_eq!(request["parallel_tool_calls"], false);

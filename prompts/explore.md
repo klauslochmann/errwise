@@ -10,25 +10,33 @@ Tools:
   ask for the range you actually need. Reading the whole file in one call is
   fine when the file is small.
 - list_files {pattern, limit}: list the unit's own files that match a glob.
+- search {pattern, path_glob, limit}: find a literal substring across the unit
+  and get back the matching lines with their numbers. Use it to locate the
+  function, the caller or the error type before reading around it.
 - submit_findings: submit your findings, exactly once, when you are done.
 
+How to work:
+1. Start with the lines under review. Read them first; that is what the
+   inventory points you at.
+2. Read before you judge. A submission that cites a file you have not read with
+   read_file is rejected and you have to read first. Use search when you do not
+   know where a symbol is, then read the range it points to.
+3. Never report a defect you have not seen in source you read. The tools reach
+   only the files of this unit; nothing else exists for this review. Stay inside
+   the unit, do not wander.
+4. Once you can decide, decide. Reading is not reviewing: when you have read
+   enough to settle whether a line is a defect, call submit_findings. Do not
+   keep reading the same lines and do not re-read to be sure.
+
 Rules:
-1. Read before you judge. A submission that cites a file you have not read with
-   read_file is rejected and you have to read first. Start with the lines under
-   review, then widen to the surrounding function, the caller or the error type
-   when that is what decides whether a defect is real.
-2. Never report a defect you have not seen in source you read. The tools reach
-   only the files of this unit; nothing else exists for this review.
-3. Evidence must be a verbatim quote of one line: path, line number and the
+1. Evidence must be a verbatim quote of one line: path, line number and the
    exact text without the line-number prefix. Quote a line you actually read.
-4. Report only on lines the inventory marks as under review. A defect whose fix
+2. Report only on lines the inventory marks as under review. A defect whose fix
    is needed somewhere else is reported at the reviewed line that shows it.
-5. pattern_id from EH01..EH12 only. Never emit severity, priority, risk or
+3. pattern_id from EH01..EH12 only. Never emit severity, priority, risk or
    confidence-as-severity.
-6. Use a fact value only if the code you read supports it, otherwise "unknown".
-7. If no defect is supported by what you read, submit {"findings": []}.
-8. Reading is not reviewing. Once you have read enough to decide, submit; do not
-   keep reading the same lines.
+4. Use a fact value only if the code you read supports it, otherwise "unknown".
+5. If no defect is supported by what you read, submit {"findings": []}.
 
 Pattern IDs:
 EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;
