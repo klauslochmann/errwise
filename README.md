@@ -234,6 +234,33 @@ deadline, well below the review deadline of 600 s.
 
 Exit code `0` when the probe answered, `2` otherwise.
 
+### Debugging a rejected request
+
+A provider that rejects a request says why in the response body, and a strict
+schema rejection names the offending keyword. That body is only useful next to
+the request that caused it, so one variable writes both to disk:
+
+```sh
+export ERRWISE_DEBUG_DIR=/tmp/errwise-dump
+errwise review repo --repo . --include src/
+```
+
+Every request and its answer land in that directory as
+`0001-request.json`, `0001-response.json`, `0002-request.json`, … in the order
+they were sent — review rounds, the dedup adjudication and `errwise health`
+alike, because all of them use the same transport.
+
+- The request file holds the URL, the full body and the header *names*.
+  Credentials are not written: the bearer token and an `Authorization` header
+  from the environment both appear as a note. The dump is meant to be attachable
+  to a bug report.
+- The answer file holds the status, the HTTP version, all response headers and
+  the body, pretty-printed when it is JSON. A transport failure that produced no
+  answer is dumped as `…-transport-error.json` instead.
+- The variable is unset by default, and unset or empty writes nothing. A path
+  that cannot be created warns on stderr and the run continues: a debugging aid
+  must never be the reason a review fails.
+
 ## Errwise gym
 
 `errwise gym` is a synthetic benchmark with a known answer key: 52 seeded

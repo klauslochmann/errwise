@@ -1,8 +1,10 @@
 use anyhow::Result;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    api_key, build_request_for, build_review_request_for_profile, extra_headers,
+    api_key, build_request_for, build_review_request_for_profile, debug_dir, extra_headers,
     extract_tool_payload, http_client_for, insecure_tls, Completion, ProviderEndpoint,
     ProviderError, ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
 };
@@ -103,6 +105,12 @@ pub struct OpenAiCompatible {
     model: String,
     kind: ProviderKind,
     sampling: SamplingOptions,
+    /// Where to dump every request and its response, or `None` for the normal
+    /// run that dumps nothing. See `ERRWISE_DEBUG_DIR`.
+    debug_dir: Option<PathBuf>,
+    /// Counter behind the dump file names, so a run's dumps are ordered and
+    /// never overwrite each other.
+    debug_seq: AtomicUsize,
 }
 
 impl OpenAiCompatible {
@@ -117,6 +125,8 @@ impl OpenAiCompatible {
             model,
             kind,
             sampling,
+            debug_dir: debug_dir()?,
+            debug_seq: AtomicUsize::new(0),
         })
     }
 
@@ -214,12 +224,46 @@ impl OpenAiCompatible {
         Ok(Self::completion(value, Value::Null, &self.model))
     }
 
+    /// The single point every request leaves through: review rounds, tool
+    /// contracts, the dedup adjudication and the health probe alike. The debug
+    /// dump sits here so no call path can miss it.
+    async fn send(
+        &self,
+        body: Value,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<RawResponse, reqwest::Error> {
+        let mut request = self.request_for(&body);
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let id = self.debug_request(&body);
+        match request.send().await {
+            Ok(response) => {
+                let status = response.status();
+                let http_version = http_version(response.version());
+                let headers = response.headers().clone();
+                let body = response.text().await?;
+                self.debug_response(id, status.as_u16(), http_version, &headers, &body);
+                Ok(RawResponse {
+                    status,
+                    headers,
+                    body,
+                    http_version,
+                })
+            }
+            Err(error) => {
+                self.debug_failure(id, &error);
+                Err(error)
+            }
+        }
+    }
+
     /// The request this client would send for `body`, without sending it. The
-    /// bearer token is the normal case; when the environment already supplies
-    /// an `Authorization` header, that one wins, because a gateway may expect a
+    /// bearer token is the normal case; when the environment already supplies an
+    /// `Authorization` header, that one wins, because a gateway may expect a
     /// different credential format than a plain bearer token.
-    fn request_for(&self, body: Value) -> reqwest::RequestBuilder {
-        let mut request = self.http.post(&self.endpoint).json(&body);
+    fn request_for(&self, body: &Value) -> reqwest::RequestBuilder {
+        let mut request = self.http.post(&self.endpoint).json(body);
         if !self
             .extra_headers
             .contains_key(reqwest::header::AUTHORIZATION)
@@ -230,16 +274,11 @@ impl OpenAiCompatible {
     }
 
     async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
-        let response =
-            self.request_for(body).send().await.map_err(|error| {
-                transport_error(format!("POST {}: {error}", self.endpoint), &error)
-            })?;
-        let status = response.status();
-        let text = response
-            .text()
+        let response = self
+            .send(body, None)
             .await
-            .map_err(|error| transport_error(format!("read provider response: {error}"), &error))?;
-        Ok((status, text))
+            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
+        Ok((response.status, response.body))
     }
 
     /// One request, returned as it arrived: status, response headers and body,
@@ -256,32 +295,93 @@ impl OpenAiCompatible {
         body: Value,
         timeout: std::time::Duration,
     ) -> Result<RawResponse, reqwest::Error> {
-        let response = self.request_for(body).timeout(timeout).send().await?;
-        let status = response.status();
-        let http_version = match response.version() {
-            reqwest::Version::HTTP_09 => Some("0.9"),
-            reqwest::Version::HTTP_10 => Some("1.0"),
-            reqwest::Version::HTTP_11 => Some("1.1"),
-            reqwest::Version::HTTP_2 => Some("2"),
-            reqwest::Version::HTTP_3 => Some("3"),
-            _ => None,
+        self.send(body, Some(timeout)).await
+    }
+
+    /// Write the request about to be sent and return its dump id, or `None`
+    /// when no dump was asked for.
+    ///
+    /// The dump carries the URL, the body and the header *names*, never a
+    /// credential: the bearer token and an `Authorization` header from the
+    /// environment are both replaced by a note. So a dump directory can be
+    /// attached to a bug report without leaking a key.
+    fn debug_request(&self, body: &Value) -> Option<usize> {
+        let dir = self.debug_dir.as_ref()?;
+        let id = self.debug_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let authorization = if self
+            .extra_headers
+            .contains_key(reqwest::header::AUTHORIZATION)
+        {
+            "<redacted: from the environment>"
+        } else {
+            "<redacted: bearer token>"
         };
-        let headers = response.headers().clone();
-        let body = response.text().await?;
-        Ok(RawResponse {
-            status,
-            headers,
-            body,
-            http_version,
-        })
+        let entry = serde_json::json!({
+            "url": self.endpoint,
+            "method": "POST",
+            "authorization": authorization,
+            "extra_header_names": header_names(&self.extra_headers),
+            "body": body,
+        });
+        write_dump(dir, &format!("{id:04}-request.json"), &pretty(&entry));
+        Some(id)
+    }
+
+    /// Write the response that arrived. A failed write is a warning to stderr:
+    /// a debugging aid must never end a run.
+    fn debug_response(
+        &self,
+        id: Option<usize>,
+        status: u16,
+        version: Option<&'static str>,
+        headers: &HeaderMap,
+        body: &str,
+    ) {
+        let (Some(dir), Some(id)) = (self.debug_dir.as_ref(), id) else {
+            return;
+        };
+        // A rejection is exactly the body that has to be readable, and those are
+        // JSON. Anything else is kept verbatim.
+        let body = match serde_json::from_str::<Value>(body) {
+            Ok(value) => value,
+            Err(_) => Value::String(body.to_string()),
+        };
+        let entry = serde_json::json!({
+            "status": status,
+            "http_version": version,
+            "headers": header_map_json(headers),
+            "body": body,
+        });
+        write_dump(dir, &format!("{id:04}-response.json"), &pretty(&entry));
+    }
+
+    /// Write why the request never got an answer: a DNS failure, a refused
+    /// connection, a timeout. Without this a dump directory would be silent
+    /// exactly when a transport failure is what needs explaining.
+    fn debug_failure(&self, id: Option<usize>, error: &reqwest::Error) {
+        let (Some(dir), Some(id)) = (self.debug_dir.as_ref(), id) else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "transport_error": format!("{error}"),
+            "debug": format!("{error:?}"),
+            "is_timeout": error.is_timeout(),
+            "is_connect": error.is_connect(),
+        });
+        write_dump(
+            dir,
+            &format!("{id:04}-transport-error.json"),
+            &pretty(&entry),
+        );
     }
 
     async fn post(&self, body: Value) -> Result<Value, ProviderError> {
-        let (status, text) = self.post_raw(body).await?;
+        let (status, text) = self.post_raw(body.clone()).await?;
         if !status.is_success() {
-            return Err(ProviderError::http(status.as_u16(), text));
+            return Err(ProviderError::http(status.as_u16(), text).with_body(&body));
         }
-        serde_json::from_str(&text).map_err(|error| ProviderError::invalid_json(text, error))
+        serde_json::from_str(&text)
+            .map_err(|error| ProviderError::invalid_json(text, error).with_body(&body))
     }
 
     fn completion(value: Value, payload: Value, fallback_model: &str) -> Completion {
@@ -332,6 +432,84 @@ impl ReviewProvider for OpenAiCompatible {
 
     fn endpoint_record(&self) -> Option<&ProviderEndpoint> {
         Some(&self.endpoint_record)
+    }
+}
+
+/// The HTTP version as a number: `1.1` or `2`. A proxy that downgrades HTTP/2 is
+/// worth seeing, and the status code does not carry it.
+fn http_version(version: reqwest::Version) -> Option<&'static str> {
+    match version {
+        reqwest::Version::HTTP_09 => Some("0.9"),
+        reqwest::Version::HTTP_10 => Some("1.0"),
+        reqwest::Version::HTTP_11 => Some("1.1"),
+        reqwest::Version::HTTP_2 => Some("2"),
+        reqwest::Version::HTTP_3 => Some("3"),
+        _ => None,
+    }
+}
+
+/// Pretty JSON with a trailing newline, so a dump file is a text file rather
+/// than one long line.
+fn pretty(value: &Value) -> String {
+    let mut text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    text.push('\n');
+    text
+}
+
+/// Sorted, lowercased header names. The shape is the one `run.json` already
+/// records for the extra headers: a dump names a header but never shows a value.
+fn header_names(headers: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = headers
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Every response header. A response header is a server's answer, not a
+/// credential the client sent, so these are kept in full — a gateway usually
+/// explains itself in one of them.
+fn header_map_json(headers: &HeaderMap) -> Value {
+    let mut object = serde_json::Map::new();
+    for (name, value) in headers {
+        let value = value.to_str().unwrap_or("<not valid UTF-8>").to_string();
+        match object.get_mut(name.as_str()) {
+            // A repeated header (a proxy chain) becomes a list rather than the
+            // last value silently winning.
+            Some(existing) => {
+                let list = match existing {
+                    Value::Array(list) => list,
+                    other => {
+                        let first = other.take();
+                        *other = Value::Array(vec![first]);
+                        other.as_array_mut().expect("just made an array")
+                    }
+                };
+                list.push(Value::String(value));
+            }
+            None => {
+                object.insert(name.as_str().to_string(), Value::String(value));
+            }
+        }
+    }
+    Value::Object(object)
+}
+
+/// Write one dump file, creating the directory on first use.
+///
+/// A dump that cannot be written warns and is otherwise ignored: the flag is a
+/// diagnostic, so a full disk or a typo in the path must not turn a review into
+/// a failed run.
+fn write_dump(dir: &Path, name: &str, text: &str) {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        eprintln!("errwise: warning: cannot create {}: {error}", dir.display());
+        return;
+    }
+    let path = dir.join(name);
+    if let Err(error) = std::fs::write(&path, text) {
+        eprintln!("errwise: warning: cannot write {}: {error}", path.display());
     }
 }
 
