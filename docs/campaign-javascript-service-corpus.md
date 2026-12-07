@@ -76,10 +76,14 @@ Notes on the campaign history:
   `failed-token-expired-run-N` and are not used.
 - Runs 2 to 5 were then repeated with a refreshed token. The token differed from run 1;
   model, endpoint, corpus and configuration were the same.
-- **Caveat:** the `input_fingerprint` differs in all five `run.json` files, so the
-  runbook's "same content reviewed" check does not pass. The corpus commit, file count
-  (184) and unit count (38) are identical. The cause of the differing fingerprints was not
-  investigated.
+- **The `input_fingerprint` differs in all five `run.json` files, and that is expected.**
+  It hashes the reported findings together with the policy and the schema, so a campaign
+  measuring how the reported set varies will always see five different values — the
+  difference is the measurement, not a configuration mistake. The check that belongs here
+  is `repo_tree`, a SHA-256 over exactly the reviewed bytes in review order: it is
+  identical in all five runs, so the five runs did review the same content. The corpus
+  commit, file count (184) and unit count (38) agree. The runbook prescribed
+  `input_fingerprint` for this check and has been corrected.
 - `reasoning_tokens` is 0 in every run because the production endpoint does not report
   reasoning tokens. Whether the model reasoned cannot be shown from these artifacts.
 

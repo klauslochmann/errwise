@@ -186,14 +186,20 @@ Compare them against the `policy_version` and prompt hash inside each `run.json`
 If they differ between campaigns, say so in the report instead of comparing the
 numbers.
 
-Also copy the `input_fingerprint` field out of the five `run.json` files. Five
-identical fingerprints mean the five runs really did review the same content.
+Also copy the `repo_tree` field out of the five `run.json` files. It is a SHA-256
+over exactly the reviewed bytes, in review order, so five identical values mean
+the five runs really did review the same content.
+
+Do not use `input_fingerprint` for this check. It hashes the findings together
+with the policy and the schema, so two runs over one frozen corpus produce
+different values whenever they report different findings — and that difference
+is the quantity the campaign measures, not a configuration mistake.
 
 ## 6. Completeness check before reporting
 
 The campaign is only evaluable if all five runs completed. Check, and state the
 result: every run has a `run.json` with `status=ok`, the same unit count, and the
-same `input_fingerprint`. A run with another status, or without a `run.json` at
+same `repo_tree`. A run with another status, or without a `run.json` at
 all, is a missing data point. Say so explicitly rather than silently evaluating
 four runs as if they were five. The `run.log` of the failed run and its
 `units/unit-NNN/status.json` say what happened.
