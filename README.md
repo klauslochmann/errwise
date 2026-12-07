@@ -587,6 +587,14 @@ materially more, and it is not less repeatable — but it inherits a one-level
 severity bias and occasional empty runs. See
 [`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
 
+Is any of this reproducible on a corpus that is not this repository? A campaign
+over 184 JavaScript files from 41 small services follows the runbook end to end:
+five runs, 38 units each, nothing skipped. The gate fired in 5 of 5 runs and
+10 of 10 three-run permutations, and the blocking decision never flipped on an
+anchor two runs shared — while the reported *set* varied by roughly a quarter,
+with 14 of 42 anchors in all five runs and 6 in only one. See
+[`docs/campaign-javascript-service-corpus.md`](docs/campaign-javascript-service-corpus.md).
+
 ## How the review works
 
 Each review unit is a short conversation, not a single prompt. The model starts
