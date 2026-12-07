@@ -134,6 +134,11 @@ pub struct RunEnvironment {
     /// Model rounds allowed per unit in agentic mode. Recorded even when the
     /// mode is off, so a rerun cannot silently pick a different cap.
     pub max_steps: usize,
+    /// Digest of the agentic system prompt. The agentic loop sends a different
+    /// prompt than the single-shot path, so a run has to record which one it
+    /// used: `system_prompt_sha256` alone would describe a prompt this run
+    /// never sent.
+    pub agentic_prompt_sha256: String,
     pub policy_sha256: String,
     pub schema_sha256: String,
     pub system_prompt_sha256: String,
@@ -301,9 +306,11 @@ struct Unit {
     /// The unit as the model sees it in a normal review: the instructions
     /// followed by the numbered source sections.
     prompt: String,
-    /// The numbered source sections alone. The agentic round reuses this as the
-    /// first user message so both modes review byte-identical source.
-    body: String,
+    /// The unit as the agentic loop sees it: a file inventory naming the lines
+    /// under review, and no source text at all. The model has to call
+    /// `read_file` for every line it wants to see, the way a coding agent works
+    /// rather than a reviewer that is handed the code.
+    inventory: String,
 }
 
 #[derive(Debug, Clone)]
@@ -728,7 +735,7 @@ impl<'a> Reviewer<'a> {
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
         let input_fingerprint = fingerprint_input(&raw, &policy)?;
         let input_fingerprint = if options.agentic {
-            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v1")?
+            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v2")?
         } else {
             input_fingerprint
         };
@@ -786,6 +793,10 @@ impl<'a> Reviewer<'a> {
             system_prompt_sha256: format!(
                 "sha256:{}",
                 sha256_hex(crate::providers::SYSTEM_PROMPT.as_bytes())
+            ),
+            agentic_prompt_sha256: format!(
+                "sha256:{}",
+                sha256_hex(crate::providers::EXPLORE_SYSTEM_PROMPT.as_bytes())
             ),
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -1238,13 +1249,16 @@ fn build_units(
     let mut units = Vec::new();
     let mut current_files = Vec::new();
     let mut current_body = String::new();
+    let mut current_lines = Vec::new();
     let mut current_chars = 0;
     for file in files {
         let path = &file.path;
         let text = std::str::from_utf8(&file.bytes)
             .with_context(|| format!("decode selected file {path} as UTF-8"))?;
-        let sections = file_sections(path, text, diff_scope, context_lines);
-        for section in sections {
+        let ranges = file_ranges(path, text, diff_scope, context_lines);
+        let total_lines = text.lines().count();
+        for (start, end) in ranges {
+            let section = render_section(path, text, start, end);
             let section_chars = section.len();
             if section_chars > max_unit_chars {
                 anyhow::bail!(
@@ -1252,25 +1266,57 @@ fn build_units(
                 );
             }
             if !current_body.is_empty() && current_chars + section_chars > max_unit_chars {
-                units.push(make_unit(units.len() + 1, &current_files, &current_body));
+                units.push(make_unit(
+                    units.len() + 1,
+                    &current_files,
+                    &current_body,
+                    &current_lines,
+                ));
                 current_files.clear();
                 current_body.clear();
+                current_lines.clear();
                 current_chars = 0;
             }
             if !current_files.contains(path) {
                 current_files.push(path.clone());
             }
             current_body.push_str(&section);
+            current_lines.push((path.clone(), start, end, total_lines));
             current_chars += section_chars;
         }
     }
     if !current_body.is_empty() {
-        units.push(make_unit(units.len() + 1, &current_files, &current_body));
+        let id = units.len() + 1;
+        units.push(make_unit(id, &current_files, &current_body, &current_lines));
     }
     Ok(units)
 }
 
-fn make_unit(id: usize, files: &[String], body: &str) -> Unit {
+/// The first user message of an agentic review: the files of the unit and the
+/// lines under review, without a single line of source. An agentic review that
+/// was handed the source would be the single-shot mode with extra steps.
+fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
+    let mut out = format!("review unit {id}\n\n");
+    for (path, start, end, total) in lines {
+        if *start == 1 && *end == *total {
+            out.push_str(&format!("{path} — whole file, {total} line(s)\n"));
+        } else {
+            out.push_str(&format!(
+                "{path} — {total} line(s); lines under review: {start}-{end}\n"
+            ));
+        }
+    }
+    out.push_str(
+        "\nNo source is included in this message. Read the lines you need with read_file; a finding may only cite a file you read.",
+    );
+    out
+}
+
+/// One inventory entry: a file, and the line range of it that the review may
+/// report on.
+type UnitInventoryLine = (String, usize, usize, usize);
+
+fn make_unit(id: usize, files: &[String], body: &str, lines: &[UnitInventoryLine]) -> Unit {
     let mut prompt = String::new();
     prompt.push_str(
         "Review the supplied source for error-handling defects. Evidence quotes must be the exact source line without the line-number prefix. Report only defects supported by this code; do not invent context.\n\n",
@@ -1280,16 +1326,31 @@ fn make_unit(id: usize, files: &[String], body: &str) -> Unit {
         id,
         files: files.to_vec(),
         prompt,
-        body: body.to_string(),
+        inventory: make_inventory(id, lines),
     }
 }
 
-fn file_sections(
+/// Render one numbered source section. The `{line:6}\t` shape is the one the
+/// model has been reading since the first version of the tool; a repair prompt
+/// quotes back from it.
+fn render_section(path: &str, text: &str, start: usize, end: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut section = format!("--- {path} lines {start}-{end} ---\n");
+    for line in start..=end {
+        section.push_str(&format!("{line:6}\t{}\n", lines[line - 1]));
+    }
+    section.push('\n');
+    section
+}
+
+/// The line ranges of one file that this review covers, with the configured
+/// context around a diff hunk. In repo mode that is the whole file.
+fn file_ranges(
     path: &str,
     text: &str,
     diff_scope: Option<&DiffScope>,
     context_lines: usize,
-) -> Vec<String> {
+) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let ranges = match diff_scope {
         None => vec![(1, lines.len())],
@@ -1314,14 +1375,23 @@ fn file_sections(
     ranges
         .into_iter()
         .filter(|(start, end)| start <= end)
-        .map(|(start, end)| {
-            let mut section = format!("--- {path} lines {start}-{end} ---\n");
-            for line in start..=end {
-                section.push_str(&format!("{line:6}\t{}\n", lines[line - 1]));
-            }
-            section.push('\n');
-            section
-        })
+        .collect()
+}
+
+/// The numbered sections of a file, as the single-shot prompt shows them. Only
+/// the tests build them straight from a file now; the real path goes through
+/// `file_ranges` + `render_section` so the ranges are also known to the
+/// inventory.
+#[cfg(test)]
+fn file_sections(
+    path: &str,
+    text: &str,
+    diff_scope: Option<&DiffScope>,
+    context_lines: usize,
+) -> Vec<String> {
+    file_ranges(path, text, diff_scope, context_lines)
+        .into_iter()
+        .map(|(start, end)| render_section(path, text, start, end))
         .collect()
 }
 
@@ -1596,9 +1666,29 @@ mod tests {
             include_str!("../tests/fixtures/source/payment.py"),
         )
         .unwrap();
-        run_git(&["add", "payment.py"]);
+        // A second file, so a test can check that a finding for a file the model
+        // never read is refused even though the file belongs to the unit.
+        std::fs::write(
+            repo.path().join("ledger.py"),
+            "def write():\n    pass\nthird line of the ledger\n",
+        )
+        .unwrap();
+        run_git(&["add", "payment.py", "ledger.py"]);
         run_git(&["commit", "-q", "-m", "fixture"]);
         repo
+    }
+
+    /// The same finding as `valid_payload`, moved to another file and line with
+    /// a verbatim quote. Used to build a submission that cites a file of the
+    /// test repo other than payment.py.
+    fn payload_for(path: &str, line: usize, quote: &str) -> Value {
+        let mut payload = valid_payload();
+        let finding = &mut payload["findings"][0];
+        finding["path"] = json!(path);
+        finding["line_start"] = json!(line);
+        finding["line_end"] = json!(line);
+        finding["evidence"] = json!([{"path": path, "line": line, "quote": quote}]);
+        payload
     }
 
     fn valid_payload() -> Value {
@@ -2267,6 +2357,13 @@ mod tests {
                 .unwrap();
         assert!(run.environment.agentic);
         assert_eq!(run.environment.max_steps, 50);
+        // The agentic loop sends a different system prompt than the single-shot
+        // path; the run has to record which one it used.
+        assert!(run.environment.agentic_prompt_sha256.starts_with("sha256:"));
+        assert_ne!(
+            run.environment.agentic_prompt_sha256,
+            run.environment.system_prompt_sha256
+        );
     }
 
     #[tokio::test]
@@ -2320,6 +2417,15 @@ mod tests {
         .unwrap();
         assert_eq!(progress.status, "error");
         assert_eq!(progress.current_unit, Some(1));
+        // The budget stop leaves the three spent rounds on the record.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        let attempts = status["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["outcome"], "agentic_abort");
+        assert_eq!(attempts[0]["agentic_steps"].as_array().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -2329,7 +2435,11 @@ mod tests {
         let provider = ExploreProvider::new(vec![
             Ok(tool_round(
                 "read_file",
-                json!({"path": "ledger.py", "line_start": 1, "line_end": 5}),
+                json!({"path": "elsewhere.py", "line_start": 1, "line_end": 5}),
+            )),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
         ]);
@@ -2344,10 +2454,12 @@ mod tests {
             &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
         )
         .unwrap();
+        // The refused read is recorded as refused, so a recovery does not hide
+        // the mistake.
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(
             steps[0]["rejected"],
-            "ledger.py is not part of this unit; readable files: payment.py"
+            "elsewhere.py is not part of this unit; readable files: ledger.py, payment.py"
         );
     }
 
@@ -2373,6 +2485,36 @@ mod tests {
             format!("{error:#}").contains("repeated the identical read_file call 3 times"),
             "{error:#}"
         );
+        // A unit that dies between two submissions must still leave a record:
+        // every read round on file, never an empty attempts list.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["status"], "error");
+        let attempts = status["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["outcome"], "agentic_abort");
+        assert_eq!(attempts[0]["purpose"], "agentic");
+        let steps = attempts[0]["agentic_steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["tool"], "read_file");
+        assert_eq!(steps[2]["result"], "repeated identical call");
+        assert_eq!(steps[2]["rejected"], "identical tool call repeated");
+        // The error report carries the same record, so a failed run is as
+        // diagnosable as a successful one.
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["attempts"][0]["outcome"], "agentic_abort");
+        assert_eq!(
+            report["attempts"][0]["agentic_steps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[tokio::test]
@@ -2382,6 +2524,10 @@ mod tests {
         let mut bad = valid_payload();
         bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
         let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
             Ok(tool_round(crate::providers::TOOL_NAME, bad)),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
         ]);
@@ -2407,6 +2553,10 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ExploreProvider::new(vec![
             Ok(prose_round("I will not use tools.")),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
         ]);
         let outcome = Reviewer::new(&provider)
@@ -2425,6 +2575,157 @@ mod tests {
             "missing_tool_call"
         );
         assert_eq!(status["attempts"][1]["purpose"], "tool_retry");
+        // The retry attempt carries only what happened after the error: the
+        // rounds of the error attempt are not repeated.
+        assert!(status["attempts"][0].get("agentic_steps").is_none());
+        let retry_steps = status["attempts"][1]["agentic_steps"].as_array().unwrap();
+        assert_eq!(retry_steps.len(), 2);
+        assert_eq!(retry_steps[0]["tool"], "read_file");
+        assert_eq!(retry_steps[1]["tool"], "submit_findings");
+    }
+
+    #[tokio::test]
+    async fn the_first_message_is_an_inventory_without_source() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+
+        let messages = provider.messages.lock().unwrap();
+        let first = &messages[0];
+        // System prompt, then the inventory as the only user message.
+        assert_eq!(first[0]["role"], "system");
+        assert!(first[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Read before you judge"));
+        assert_eq!(first[1]["role"], "user");
+        let inventory = first[1]["content"].as_str().unwrap();
+        assert!(inventory.contains("payment.py"));
+        assert!(inventory.contains("28 line(s)"));
+        // The whole point: not one line of source in the first message.
+        assert!(!inventory.contains("db.commit"));
+        assert!(!inventory.contains("\t"));
+        assert_eq!(first.len(), 2);
+    }
+
+    #[test]
+    fn the_inventory_names_the_lines_under_review_without_the_source() {
+        // Diff mode: a one-line hunk of payment.py, context 0, so exactly one
+        // line falls under review and the inventory can say so. No repository
+        // needed: the diff scope is built from the diff text alone.
+        let diff = "diff --git a/payment.py b/payment.py\n--- a/payment.py\n+++ b/payment.py\n@@ -19,1 +19,1 @@\n";
+        let scope = crate::validate::DiffScope::from_unified_diff(diff);
+        let text = include_str!("../tests/fixtures/source/payment.py");
+        let selected = vec![SelectedFile {
+            path: "payment.py".into(),
+            bytes: text.as_bytes().to_vec(),
+        }];
+        let units = build_units(&selected, Some(&scope), 0, 100_000).unwrap();
+        let inventory = &units[0].inventory;
+        assert!(inventory.contains("payment.py — 28 line(s); lines under review: 19-19"));
+        assert!(inventory.contains("No source is included in this message"));
+        assert!(!inventory.contains("pass"));
+        // The single-shot prompt for the same unit still carries the source.
+        assert!(units[0].prompt.contains("--- payment.py lines 19-19 ---"));
+        assert!(units[0].prompt.contains("19\t        pass"));
+    }
+
+    #[tokio::test]
+    async fn a_submission_without_a_read_is_refused() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            // A model that answers from memory: it cites the right line without
+            // ever having opened the file.
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        let results = provider.tool_results();
+        assert!(results[0].contains("nothing has been read yet"));
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
+        assert_eq!(steps[0]["tool"], "submit_findings");
+        assert_eq!(steps[0]["result"], "error: nothing has been read yet. Call read_file for the lines you are about to judge, then call submit_findings.");
+        assert!(steps[0]["rejected"].is_string());
+        assert_eq!(steps[1]["tool"], "read_file");
+        assert_eq!(steps[2]["result"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn a_finding_for_a_file_that_was_never_read_is_refused() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // The unit holds two files; the model reads only one of them and cites
+        // the other one with a correct quote it could not have seen.
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                payload_for("ledger.py", 3, "third line of the ledger"),
+            )),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "ledger.py", "line_start": 1, "line_end": 10}),
+            )),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                payload_for("ledger.py", 3, "third line of the ledger"),
+            )),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        assert_eq!(outcome.run.repair_attempts, 1);
+        // The refusal goes back as an ordinary repair prompt, so the model can
+        // read the file and submit again instead of losing the unit.
+        let messages = provider.messages.lock().unwrap();
+        let repair_prompt = messages[2].last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            repair_prompt.contains("ledger.py has not been read in this unit"),
+            "{repair_prompt}"
+        );
+        // And the rejection is on the record with its reason.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        let attempts = status["attempts"].as_array().unwrap();
+        assert_eq!(attempts[0]["outcome"], "invalid_submission");
+        assert!(attempts[0]["validation_errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("has not been read"));
+        assert_eq!(attempts[1]["outcome"], "valid");
     }
 
     #[tokio::test]
@@ -2433,6 +2734,10 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ExploreProvider::new(vec![
             Ok(tool_round("run_shell", json!({"cmd": "ls"}))),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
         ]);
         let outcome = Reviewer::new(&provider)
@@ -2456,10 +2761,13 @@ mod tests {
             .run(&test_options(repo.path(), single_output.path()))
             .await
             .unwrap();
-        let agentic = ExploreProvider::new(vec![Ok(tool_round(
-            crate::providers::TOOL_NAME,
-            valid_payload(),
-        ))]);
+        let agentic = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
         let agentic_outcome = Reviewer::new(&agentic)
             .run(&agentic_options(repo.path(), agentic_output.path(), 50))
             .await

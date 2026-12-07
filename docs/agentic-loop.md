@@ -20,9 +20,9 @@ The loop finds materially more and is not less repeatable. It also inflates
 severity by about one level and occasionally stops early. The conclusion taken
 from that experiment was: **the loop as a detector, Errwise as the gate.**
 
-`--agentic` is that conclusion as a mode: the model gets more reach inside the
-unit, and the deterministic parts — validation, priorities, exit codes — stay
-exactly where they were.
+`--agentic` is that conclusion as a mode: the model gets the task, not the
+source, and has to fetch what it wants to see — and the deterministic parts —
+validation, priorities, exit codes — stay exactly where they were.
 
 ## What changes, and what does not
 
@@ -31,8 +31,17 @@ Changes:
 - Each unit is a short conversation instead of one request. Every round is a
   tool call (`tool_choice: required`), so free-form prose is a typed
   `missing_tool_call` error and never enters the pipeline.
-- The model may call `read_file` and `list_files` before submitting.
-- The unit text is sent as-is, so both modes review byte-identical source.
+- The first message is an **inventory**, not the source: the unit number, the
+  files and, in diff mode, the line range under review of each. No source text.
+  The model calls `read_file` for every line it wants to see, the way a coding
+  agent works instead of a reviewer that is handed the code.
+- `list_files` lists the unit's own files.
+- A finding may only cite a file the model actually read in this unit. A
+  submission before the first read, or one citing a file that was named but never
+  opened, is an ordinary invalid submission: it goes back through the repair
+  path, so the model can still read and resubmit. The check exists because a
+  model can write a plausible quote from memory; without it the mode would be
+  single-shot with a lucky memory.
 
 Does not change:
 
@@ -56,6 +65,7 @@ These are enforced in `src/review/agentic.rs`, not requested in the prompt:
 | paths per `list_files` | 200 |
 | total bytes read per unit | 2 MiB |
 | identical repeated call before the unit fails | 3rd call |
+| reads required before a submission is accepted | 1 |
 | protocol retries | 1, as in single-shot mode |
 
 Reachability:
@@ -83,19 +93,30 @@ Each round is written to `units/unit-NNN/status.json` under
 - `step`, `tool`, `arguments`, the truncated `result` the model saw,
 - `model`, `usage` and the transport metadata of that round,
 - `rejected`, set when the call was refused (unknown tool, path outside the
-  unit, malformed arguments).
+  unit, malformed arguments, a submission that cites a file the model never
+  read).
 
-`run.json` records `agentic` and `max_steps` in its environment block, and an
-agentic run gets a different `input_fingerprint` domain tag
-(`errwise-agentic-input-v1`) than a single-shot run with the same findings. Two
-runs that let the model read different source must not look identical.
+Read rounds do not get an attempt of their own: they are carried by the next
+submission (or provider error) as the steps that preceded it. When a unit dies
+before any submission — round budget, read budget, repeat check — an attempt with
+`outcome: "agentic_abort"` carries those rounds instead, so a failed unit always
+has a record of what it did. Attempts never repeat a step that an earlier
+attempt already carries.
+
+`run.json` records `agentic`, `max_steps` and `agentic_prompt_sha256` in its
+environment block. The agentic loop sends its own system prompt, so
+`system_prompt_sha256` alone would describe a prompt this run never sent. An
+agentic run also gets a different `input_fingerprint` domain tag
+(`errwise-agentic-input-v2`) than a single-shot run with the same findings. Two
+runs that differ in how the model reaches the source must not look identical.
 
 ## Cost
 
 Every round is a billed call. A run that reads three times and then submits is
 four calls instead of one, so the mode is off by default and the round budget is
-the primary cost control. `--agentic-max-steps 1` is a single round and behaves
-like a submission-only request.
+the primary cost control. `--agentic-max-steps 1` is a single round: the model
+has no read behind it, the submission is refused and the unit fails, which is the
+right outcome for a budget that cannot pay for the read.
 
 ## Measuring it
 

@@ -353,17 +353,21 @@ and occasional empty runs. See
 
 The baseline's conclusion — use the loop as a detector and Errwise as the gate —
 is available as a mode. With `--agentic`, each unit becomes a short conversation
-in which the model may call `read_file` and `list_files` before it submits:
+that starts with an inventory of the unit's files and reviewed lines and no
+source text; the model calls `read_file` and `list_files` to fetch what it needs
+before it submits:
 
 ```sh
 errwise review repo --agentic --agentic-max-steps 50
 ```
 
-Every round is a tool call, so free-form prose is still rejected. The finding
-schema, the validation, the repair path, the priorities and the exit codes are
-unchanged; scoring still comes from the policy. Reach and cost are bounded:
-reads are limited to the unit's own files, the round budget defaults to 50 and is
-the primary cost control, and every round is recorded per unit.
+Every round is a tool call, so free-form prose is still rejected. A submission
+that cites a file the model never read is refused, so "agentic" cannot degrade
+into answering from memory. The finding schema, the validation, the repair path,
+the priorities and the exit codes are unchanged; scoring still comes from the
+policy. Reach and cost are bounded: reads are limited to the unit's own files,
+the round budget defaults to 50 and is the primary cost control, and every round
+is recorded per unit.
 
 The mode is off by default, and an agentic run is fingerprinted separately from a
 single-shot run with the same findings. Limits, recorded fields and how to

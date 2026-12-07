@@ -1,12 +1,16 @@
 //! The optional agentic exploration round.
 //!
-//! A single-shot review gives the model exactly the unit text and one forced
-//! `submit_findings` call. The cross-tool baseline showed that an independent
-//! agentic reviewer finds materially more, but also that it inflates severity and
-//! occasionally wanders. This module takes the useful half of that result and
-//! leaves the rest to the harness:
+//! A single-shot review hands the model the unit text and forces one
+//! `submit_findings` call. An agentic reviewer does not work that way: it gets a
+//! task, looks up the files itself and decides what it needs to read. The
+//! cross-tool baseline showed that this way of working finds materially more
+//! defects, but also that it inflates severity and occasionally wanders. This
+//! module keeps the way of working and puts the harness around it:
 //!
-//! - the model may *read* more of the unit before submitting, nothing else,
+//! - the first message is an *inventory*: which files the unit contains and
+//!   which lines are under review. No source text at all. The model has to call
+//!   `read_file` for every line it wants to see, and a submission that cites a
+//!   file it never read is refused,
 //! - every round is a tool call (`tool_choice: required`), so there is no
 //!   free-form text path at all,
 //! - the round budget, the read budget and the reachable files are enforced
@@ -15,9 +19,11 @@
 //!   cannot emit a severity.
 //!
 //! The loop never writes, never runs a command and never leaves the unit: it is a
-//! reader with a budget.
+//! reader with a budget. Being agentic changes how the model gets to the source,
+//! never what it may report: validation, the repair path and the scoring are the
+//! same code as in single-shot mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -43,6 +49,9 @@ const MAX_TOTAL_READ_BYTES: usize = 2 * 1024 * 1024;
 /// One repeat is tolerated (a model may re-read a line after a rejected
 /// submission); a third identical call means it is stuck.
 const MAX_IDENTICAL_CALLS: usize = 2;
+/// The `outcome` of an attempt that exists only to carry the rounds a failed
+/// unit made: the unit never reached a submission of its own.
+const ABORT_OUTCOME: &str = "agentic_abort";
 
 /// Run one unit in agentic mode.
 ///
@@ -67,15 +76,17 @@ pub(super) async fn submit_unit(
         steps: Vec::new(),
         seen_calls: BTreeMap::new(),
         read_bytes: 0,
+        reads: 0,
+        read_paths: BTreeSet::new(),
+        recorded_steps: 0,
         max_repairs,
         max_steps,
     };
-    // The conversation: the unit text, then every round appended as it happens.
-    // The unit text is the same body a single-shot review sends, so both modes
-    // review byte-identical source.
+    // The conversation starts with the inventory, not with the source. Every
+    // round after that is appended as it happens.
     let mut messages = vec![
         json!({"role": "system", "content": crate::providers::EXPLORE_SYSTEM_PROMPT}),
-        json!({"role": "user", "content": unit.body}),
+        json!({"role": "user", "content": unit.inventory}),
     ];
 
     loop {
@@ -109,15 +120,64 @@ struct State {
     steps: Vec<AgenticStep>,
     seen_calls: BTreeMap<String, usize>,
     read_bytes: usize,
+    /// Successful `read_file` calls in this unit. A submission before the first
+    /// read has no source behind it and is refused.
+    reads: usize,
+    /// Every file the model actually read in this unit. A finding may only cite
+    /// one of these: the inventory names the files, but naming is not seeing.
+    read_paths: BTreeSet<String>,
+    /// How many of `steps` the last recorded attempt already carries. A read
+    /// round is written to the conversation history but not to an attempt, so
+    /// without this a failed unit would copy the whole history into an attempt
+    /// that already holds the earlier prefix.
+    recorded_steps: usize,
     max_repairs: usize,
     max_steps: usize,
 }
 
 impl State {
+    /// Record the rounds that ran since the last attempt, so a unit that dies
+    /// between two submissions is not written without a single entry. Called on
+    /// every exit path that is not a submission; a submission records its own
+    /// attempt with the full step list.
+    fn record_orphan_rounds(&mut self) {
+        if self.steps.len() <= self.recorded_steps {
+            return;
+        }
+        let attempt = self.attempts.len() + 1;
+        self.attempts.push(UnitAttempt {
+            attempt,
+            purpose: self.purpose.into(),
+            outcome: ABORT_OUTCOME.into(),
+            model: None,
+            usage: None,
+            metadata: None,
+            response_file: None,
+            payload_file: None,
+            provider_error: None,
+            validation_errors: Vec::new(),
+            raw_response: None,
+            payload: None,
+            agentic_steps: self.steps[self.recorded_steps..].to_vec(),
+        });
+        for step in &self.steps[self.recorded_steps..] {
+            if let Some(value) = step.usage.clone() {
+                self.usage.push(value);
+            }
+            if let Some(model) = &step.model {
+                if !model.is_empty() && !self.models.contains(model) {
+                    self.models.push(model.clone());
+                }
+            }
+        }
+        self.recorded_steps = self.steps.len();
+    }
+
     /// Build a failure with everything accumulated so far. Used by every exit
     /// path that is not a successful submission, so the diagnostics are always
     /// complete.
-    fn failure(&self, message: String) -> UnitFailure {
+    fn failure(&mut self, message: String) -> UnitFailure {
+        self.record_orphan_rounds();
         UnitFailure {
             message,
             attempts: self.attempts.clone(),
@@ -129,11 +189,12 @@ impl State {
     }
 
     fn failure_with(
-        &self,
+        &mut self,
         message: String,
         provider_error: Option<ProviderError>,
         validation_errors: Vec<String>,
     ) -> UnitFailure {
+        self.record_orphan_rounds();
         UnitFailure {
             message,
             attempts: self.attempts.clone(),
@@ -204,6 +265,7 @@ async fn run_round(
                 payload: None,
                 agentic_steps: state.steps.clone(),
             });
+            state.recorded_steps = state.steps.len();
             if state.protocol_retries == 0 {
                 state.protocol_retries += 1;
                 state.purpose = "tool_retry";
@@ -266,6 +328,27 @@ async fn run_round(
     };
 
     if call.name == TOOL_NAME {
+        // A submission with nothing read behind it is not a review, it is a
+        // guess: the inventory names files, it does not contain them. Refuse it
+        // as an ordinary round so the model can still recover, and let the round
+        // budget end the unit if it will not read.
+        if state.reads == 0 {
+            let note = format!(
+                "error: nothing has been read yet. Call {READ_FILE_TOOL_NAME} for the lines you are about to judge, then call {TOOL_NAME}."
+            );
+            state.steps.push(AgenticStep {
+                step: state.steps.len() + 1,
+                tool: TOOL_NAME.into(),
+                arguments: arguments.clone(),
+                result: note.clone(),
+                model: Some(model),
+                usage: completion.usage.clone(),
+                metadata: Some(metadata),
+                rejected: Some(note.clone()),
+            });
+            push_tool_result(messages, &call.name, &call.arguments, &note);
+            return Round::Continue;
+        }
         return submission_round(state, messages, source, diff_scope, completion, arguments);
     }
 
@@ -274,7 +357,13 @@ async fn run_round(
     // correct itself without a fake success.
     let (result, rejected) = match call.name.as_str() {
         READ_FILE_TOOL_NAME => match read_file(unit, source, &arguments, &mut state.read_bytes) {
-            Ok(text) => (text, None),
+            Ok(text) => {
+                state.reads += 1;
+                if let Some(path) = arguments.get("path").and_then(Value::as_str) {
+                    state.read_paths.insert(path.to_string());
+                }
+                (text, None)
+            }
             Err(message) => (format!("error: {message}"), Some(message)),
         },
         LIST_FILES_TOOL_NAME => match list_files(unit, &arguments) {
@@ -341,6 +430,7 @@ fn provider_error_round(
         payload: None,
         agentic_steps: state.steps.clone(),
     });
+    state.recorded_steps = state.steps.len();
     if let Some(value) = error_usage {
         state.usage.push(*value);
     }
@@ -371,7 +461,8 @@ fn submission_round(
     completion: crate::providers::Completion,
     arguments: Value,
 ) -> Round {
-    let errors = validate_payload(&arguments, source, diff_scope);
+    let mut errors = unread_citations(&arguments, &state.read_paths);
+    errors.extend(validate_payload(&arguments, source, diff_scope));
     let outcome = if errors.is_empty() {
         "valid"
     } else {
@@ -407,6 +498,7 @@ fn submission_round(
         payload: Some(arguments.clone()),
         agentic_steps: state.steps.clone(),
     });
+    state.recorded_steps = state.steps.len();
     if errors.is_empty() {
         return Round::Done(UnitSuccess {
             payload: arguments,
@@ -446,6 +538,42 @@ fn submission_round(
         None,
         errors,
     ))
+}
+
+/// Findings that cite a file the model never opened.
+///
+/// The inventory only names the files, so a model can write a plausible quote
+/// from memory — it has seen this repository's style in thousands of training
+/// documents. Validation against the real source catches a wrong quote, but a
+/// quote that happens to be right still has to come from a file that was read;
+/// otherwise the "agentic" review is a single-shot review with a lucky memory.
+/// Every cited path must therefore be one the model read in this unit.
+fn unread_citations(payload: &Value, read_paths: &BTreeSet<String>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(findings) = payload.get("findings").and_then(Value::as_array) else {
+        return errors;
+    };
+    for (index, finding) in findings.iter().enumerate() {
+        let mut paths: Vec<&str> = Vec::new();
+        if let Some(path) = finding.get("path").and_then(Value::as_str) {
+            paths.push(path);
+        }
+        if let Some(evidence) = finding.get("evidence").and_then(Value::as_array) {
+            for item in evidence {
+                if let Some(path) = item.get("path").and_then(Value::as_str) {
+                    paths.push(path);
+                }
+            }
+        }
+        for path in paths {
+            if !read_paths.contains(path) {
+                errors.push(format!(
+                    "findings[{index}]: {path} has not been read in this unit; call read_file on it before citing it"
+                ));
+            }
+        }
+    }
+    errors
 }
 
 /// Append the model's tool call and the tool's answer to the conversation.
@@ -584,7 +712,7 @@ mod tests {
             id: 1,
             files: vec!["payment.py".into()],
             prompt: "prompt".into(),
-            body: "--- payment.py lines 1-4 ---\n     1\tone\n".into(),
+            inventory: "review unit 1\n\npayment.py — whole file, 28 line(s)\n".into(),
         }
     }
 
