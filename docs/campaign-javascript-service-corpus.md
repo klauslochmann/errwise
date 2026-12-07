@@ -1,12 +1,12 @@
 # Errwise reliability campaigns: two models on one JavaScript corpus
 
 Two campaigns of five independent reviews each, on one frozen revision, following the
-reliability runbook. Model A and Model B are the only difference. All repository, file,
+reliability runbook. gpt-6-sol and gpt-6-luna are the only difference. All repository, file,
 company and host names are removed.
 
 ## 1. Summary
 
-| Question | Model A | Model B |
+| Question | `gpt-6-sol` | `gpt-6-luna` |
 |---|---|---|
 | Did all five runs complete? | 5/5 ok, 38/38 units | 5/5 ok, 38/38 units |
 | Does the gate fire? | 5/5 runs, 10/10 three-run permutations | 4/5 runs, 10/10 permutations (one run exited 0) |
@@ -15,10 +15,16 @@ company and host names are removed.
 | Blocking anchors in 3+ of 5 runs | 31 (74%) | 0 |
 | Within-model run-to-run Jaccard (blocking) | 0.63 | 0.01 |
 
-**Between the models:** Jaccard of the anchor unions is 0.13 (all) and 0.18 (blocking).
-The models differ a lot. Model A reports far more and its list is mostly reproducible;
-Model B reports little and its list is mostly one-run noise. Reproducibility is not
-correctness: no finding was validated by a human.
+**Between the two models:** Jaccard of the anchor unions is 0.13 (all) and 0.18 (blocking),
+while the file-level overlap is 0.95 — they look at the same files and disagree about the
+lines. gpt-6-sol reports far more and its list is mostly reproducible; gpt-6-luna's blocking
+set is 10 singletons out of 11 anchors, so it disagrees with itself about which sites block.
+
+This does not rank the models. gpt-6-sol's lead in anchor count is largely one detector
+firing often: 145 of its 147 blocking observations are a single pattern, while
+gpt-6-luna's 12 are spread over four. Whether either list is *correct* was not measured.
+What the artifacts do support is narrower: gpt-6-sol's blocking set is usable as a gate at
+one run, gpt-6-luna's is not — one of its five runs found nothing blocking and exited 0.
 
 ## 2. Corpus
 
@@ -57,11 +63,11 @@ Both campaigns: 5/5 `status=ok`, 38/38 units ok, 184 files reviewed, 0 skipped.
   `input_fingerprint` for this check and has been corrected.
 - Reasoning tokens are 0 for both models. The production endpoint does not report them,
   so whether either model reasoned cannot be shown from the artifacts.
-- Model A: run 1 came from a first attempt; runs 2-5 of that attempt failed on an expired
-  access token and are kept aside, unused. Runs 2-5 were repeated with a new token. Model B:
+- gpt-6-sol: run 1 came from a first attempt; runs 2-5 of that attempt failed on an expired
+  access token and are kept aside, unused. Runs 2-5 were repeated with a new token. gpt-6-luna:
   all five runs in parallel with one token.
 
-## 5. Model A results
+## 5. gpt-6-sol results
 
 | Run | Total | P0 | P1 | P2 | Blocking | Duration |
 |---|---|---|---|---|---|---|
@@ -84,7 +90,7 @@ blocking observations, 145 are swallowed-error. In application code there were 6
 findings over five runs and in test code 58; 34 of 147 blocking observations (23%) are in
 tests.
 
-## 6. Model B results
+## 6. gpt-6-luna results
 
 | Run | Total | P0 | P1 | P2 | Blocking | Exit | Duration |
 |---|---|---|---|---|---|---|---|
@@ -113,13 +119,13 @@ unioned over the five runs of each model. Across models, anchors are matched wit
 script's `union_keys()` (same file, start line within 5). Exact-line matching is shown for
 reference.
 
-| Anchor union | A | B | Shared | Union | Jaccard (tolerance) | Jaccard (exact lines) |
+| Anchor union | `gpt-6-sol` | `gpt-6-luna` | Shared | Union | Jaccard (tolerance) | Jaccard (exact lines) |
 |---|---|---|---|---|---|---|
 | All priorities | 233 | 63 | 34 | 262 | **0.130** | 0.061 |
 | Blocking (P0/P1) | 42 | 11 | 8 | 45 | **0.178** | 0.074 |
 
-Within one model, mean pairwise Jaccard between its five runs: A 0.55 (all) / 0.63
-(blocking); B 0.20 / 0.01.
+Within one model, mean pairwise Jaccard between its five runs: gpt-6-sol 0.55 (all) / 0.63
+(blocking); gpt-6-luna 0.20 / 0.01.
 
 ### 7.2 Complementary measures
 
@@ -131,31 +137,31 @@ measures separate "different findings" from "fewer findings".
 | Overlap coefficient (shared / smaller union) | 0.54 | 0.73 |
 | File-level Jaccard (files with at least one anchor) | 0.45 (35 shared of 76 and 37) | 0.23 (9 shared of 37 and 11) |
 | File-level overlap coefficient | 0.95 | 0.82 |
-| B's union covers A's stable core (anchors in 3+ runs) | 0.20 (of 112) | 0.19 (of 31) |
-| Mean Jaccard of one A run vs one B run | 0.07 | 0.04 |
+| gpt-6-luna's union covers gpt-6-sol's stable core (anchors in 3+ runs) | 0.20 (of 112) | 0.19 (of 31) |
+| Mean Jaccard of one gpt-6-sol run vs one gpt-6-luna run | 0.07 | 0.04 |
 
 Chao1 estimate of how many anchors each model could produce in total (unseen anchors
 inferred from the number seen once or twice):
 
 | Model | All: observed / estimated | Blocking: observed / estimated | One run reveals (blocking) |
 |---|---|---|---|
-| A | 233 / about 307 | 42 / about 46 | about 65% |
-| B | 63 / about 177 | 11 / about 61 | about 4% |
+| `gpt-6-sol` | 233 / about 307 | 42 / about 46 | about 65% |
+| `gpt-6-luna` | 63 / about 177 | 11 / about 61 | about 4% |
 
 Reading:
 
-- Almost all of B's files are also flagged by A at file level (overlap 0.95 for all
-  anchors), but B's anchors land on different lines or ranges, so the anchor Jaccard is low.
+- Almost all of gpt-6-luna's files are also flagged by gpt-6-sol at file level (overlap 0.95 for all
+  anchors), but gpt-6-luna's anchors land on different lines or ranges, so the anchor Jaccard is low.
   The models mostly look in the same places.
-- Of B's blocking anchors, 73% are also found by A, but B finds only about a fifth of A's
-  stable core. B is a sparse sample of what A reports.
-- Model A has nearly exhausted its blocking anchors in five runs (42 of about 46). Model B
+- Of gpt-6-luna's blocking anchors, 73% are also found by gpt-6-sol, but gpt-6-luna finds only about a fifth of
+  gpt-6-sol's stable core. gpt-6-luna is a sparse sample of what gpt-6-sol reports.
+- gpt-6-sol has nearly exhausted its blocking anchors in five runs (42 of about 46). gpt-6-luna
   has not: many more blocking anchors are probably still unseen, so five runs understate
   its true variety and a single run is unreliable.
 
 ### 7.3 Further ideas, not yet done
 
-1. **Human labelling.** Sample anchors from each category (A-only, B-only, both, one-run
+1. **Human labelling.** Sample anchors from each category (gpt-6-sol-only, gpt-6-luna-only, both, one-run
    only) and have a developer mark real defect or false positive. This is the only way to
    turn overlap into quality: precision per model, and whether the stable core is right.
 2. **Seeded defects.** Inject known swallowed-error defects into a copy of the corpus and
@@ -168,14 +174,14 @@ Reading:
 
 ## 8. Caveats
 
-1. **A stable list is not a correct list.** Model A reporting more does not make it more
-   correct; some findings may be false positives, and Model B's restraint could be
+1. **A stable list is not a correct list.** gpt-6-sol reporting more does not make it more
+   correct; some findings may be false positives, and gpt-6-luna's restraint could be
    precision. No validation was done.
 2. **Stability scales with the number of anchors.** 42 versus 11 blocking anchors are not
    directly comparable as quality.
 3. **Duplicate code.** 21 files are byte-identical to another file, which inflates anchor
    counts in both campaigns.
-4. **Tests are in scope.** Roughly a quarter of Model A's blocking observations are in tests.
+4. **Tests are in scope.** Roughly a quarter of gpt-6-sol's blocking observations are in tests.
 5. **Reasoning not verifiable.** Neither endpoint reports reasoning tokens, so whether
    either model reasoned cannot be shown from the artifacts, and the two completion-token
    figures are not comparable with each other or with a model that does report them.
@@ -183,8 +189,8 @@ Reading:
    `reasoning_effort` field, so the value they ran at is in `provenance.json` only. A
    `run.json` from a build with `ERRWISE_REASONING_EFFORT` carries it next to `temperature`,
    which is where a model comparison needs it.
-7. Model A's runs used two access tokens; Model B's used one.
-8. A naive grouping by file and start line gives a larger anchor count (61 blocking for A)
+7. gpt-6-sol's runs used two access tokens; gpt-6-luna's used one.
+8. A naive grouping by file and start line gives a larger anchor count (61 blocking for gpt-6-sol)
    than the stability script (42), because neighbouring ranges for the same site are not
    merged. The script's figure is used throughout.
 
@@ -192,7 +198,7 @@ Reading:
 
 Outside any repository, not committed, under `/tmp/errwise-campaigns/`:
 
-- Model A campaign directory and Model B campaign directory: `provenance.json`,
+- gpt-6-sol campaign directory and gpt-6-luna campaign directory: `provenance.json`,
   `source-repos.tsv`, `run-1`..`run-5` (full per-run artifacts), `blocking-stability.json`.
 - `jaccard/`: `jaccard_models.py`, `jaccard.json`, `extra_metrics.py`, `extra_metrics.json`.
-- The first campaign's expired-token runs are kept in the Model A directory, unused.
+- The first campaign's expired-token runs are kept in the gpt-6-sol directory, unused.
