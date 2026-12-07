@@ -143,6 +143,14 @@ struct ReviewArgs {
     /// Verdict cache reused across invocations. Defaults to <output>/dedup-cache.jsonl.
     #[arg(long)]
     dedup_cache: Option<PathBuf>,
+    /// Let the model read the unit before submitting (agentic exploration).
+    /// Off by default; the single-shot review is the measured baseline.
+    #[arg(long, env = "ERRWISE_AGENTIC", default_value_t = false)]
+    agentic: bool,
+    /// Model rounds per unit in agentic mode. One round is one request, whether
+    /// it reads or submits.
+    #[arg(long, env = "ERRWISE_AGENTIC_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
+    agentic_max_steps: usize,
 }
 
 #[derive(Debug, Args)]
@@ -300,6 +308,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 max_output_tokens: args.max_output_tokens,
                 max_repairs: args.max_repairs,
                 sampling,
+                agentic: args.agentic,
+                max_steps: args.agentic_max_steps,
             };
 
             if args.runs <= 1 {

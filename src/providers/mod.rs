@@ -20,6 +20,15 @@ pub const SYSTEM_PROMPT: &str = include_str!("../../prompts/system.md");
 pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
 pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
+/// The read-only tools of the optional agentic exploration round. They are
+/// deliberately two separate tools with flat, required arguments: a model that
+/// has to fill a line range can be validated against a schema, while a free
+/// "query" string would need an interpreter and could not be bounded.
+pub const READ_FILE_TOOL_NAME: &str = "read_file";
+pub const LIST_FILES_TOOL_NAME: &str = "list_files";
+pub const EXPLORE_SYSTEM_PROMPT: &str = include_str!("../../prompts/explore.md");
+pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
+pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
 #[derive(Debug, Clone)]
@@ -247,6 +256,21 @@ pub trait ReviewProvider: Send + Sync {
             contract.tool_name
         )))
     }
+
+    /// Run one exploration round: a multi-turn conversation whose tools are the
+    /// two read-only inspection tools plus the finding submission tool, with
+    /// `tool_choice: required`.
+    ///
+    /// Providers that cannot express this keep the default and fail loudly, so
+    /// the agentic mode is unavailable rather than quietly degraded to a
+    /// single-shot review.
+    async fn explore(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
+        let _ = messages;
+        Err(ProviderError::request(format!(
+            "provider {} does not support the agentic exploration round",
+            self.name()
+        )))
+    }
 }
 
 pub fn tool_parameters() -> Result<Value> {
@@ -297,8 +321,42 @@ pub fn dedup_contract() -> Result<ToolContract> {
     })
 }
 
+pub fn read_file_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: EXPLORE_SYSTEM_PROMPT,
+        tool_name: READ_FILE_TOOL_NAME,
+        description: "Read a line range of one file that belongs to the current review unit.",
+        parameters: schema_parameters(READ_FILE_SCHEMA)?,
+    })
+}
+
+pub fn list_files_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: EXPLORE_SYSTEM_PROMPT,
+        tool_name: LIST_FILES_TOOL_NAME,
+        description: "List the files of the current review unit that match a glob.",
+        parameters: schema_parameters(LIST_FILES_SCHEMA)?,
+    })
+}
+
+/// The three tools an exploration round offers at once: the two read-only
+/// inspection tools plus the submission tool. The model chooses; nothing else is
+/// reachable from this request.
+pub fn exploration_tools() -> Result<Value> {
+    let submission = findings_contract()?;
+    Ok(json!([
+        tool_definition(&read_file_contract()?),
+        tool_definition(&list_files_contract()?),
+        tool_definition(&submission),
+    ]))
+}
+
 fn tools_for(contract: &ToolContract) -> Value {
-    json!([{
+    json!([tool_definition(contract)])
+}
+
+fn tool_definition(contract: &ToolContract) -> Value {
+    json!({
         "type": "function",
         "function": {
             "name": contract.tool_name,
@@ -306,7 +364,7 @@ fn tools_for(contract: &ToolContract) -> Value {
             "strict": true,
             "parameters": contract.parameters.clone()
         }
-    }])
+    })
 }
 
 fn forced_tool_choice_for(contract: &ToolContract) -> Value {
@@ -319,6 +377,45 @@ pub fn openai_tools() -> Result<Value> {
 
 pub fn forced_tool_choice() -> Value {
     json!({"type": "function", "function": {"name": TOOL_NAME}})
+}
+
+/// A tool call exactly as the model produced it: which tool, and its raw
+/// argument string. Kept raw so a malformed argument object can be recorded as
+/// evidence instead of being silently repaired.
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// The first tool call of a response, whatever it is.
+///
+/// This is only used by the agentic exploration round, which offers more than
+/// one tool and therefore must dispatch on the name. A response with no tool
+/// call at all is the same typed error as a missing submission: free-form prose
+/// is never parsed.
+pub fn extract_any_tool_call(response: &Value) -> Result<ToolCall, ProviderError> {
+    let message = response.pointer("/choices/0/message").ok_or_else(|| {
+        ProviderError::invalid_response(response, "provider response has no choices[0].message")
+    })?;
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::missing_tool_call(response))?;
+    for call in tool_calls {
+        let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let arguments = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return Ok(ToolCall {
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        });
+    }
+    Err(ProviderError::missing_tool_call(response))
 }
 
 pub fn extract_payload(response: &Value) -> Result<Value, ProviderError> {
@@ -525,6 +622,41 @@ pub fn make_provider(
     }
 }
 
+/// Build the request for one exploration round. Same transport and sampling
+/// policy as a review call, different system prompt, three tools, and
+/// `tool_choice: required` instead of a forced submission.
+pub fn build_exploration_request(
+    kind: ProviderKind,
+    model: &str,
+    messages: &[Value],
+    max_output_tokens: u32,
+    sampling: Option<&SamplingOptions>,
+) -> Result<Value> {
+    let mut request = json!({
+        "model": model,
+        "messages": messages,
+        "tools": exploration_tools()?,
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+    });
+    match kind {
+        ProviderKind::Openai => {
+            request["max_completion_tokens"] = json!(max_output_tokens);
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, false);
+            }
+        }
+        ProviderKind::Openrouter => {
+            request["max_tokens"] = json!(max_output_tokens);
+            request["provider"] = json!({"require_parameters": true});
+            if let Some(sampling) = sampling {
+                apply_sampling(&mut request, sampling, true);
+            }
+        }
+    }
+    Ok(request)
+}
+
 pub fn api_key(kind: ProviderKind) -> Result<String> {
     let var = kind.api_key_env();
     std::env::var(var).map_err(|_| anyhow::anyhow!("{var} is not set"))
@@ -611,6 +743,100 @@ mod tests {
         // parameter we do not need.
         assert_eq!(request["provider"]["require_parameters"], false);
         assert_eq!(request["reasoning"]["enabled"], false);
+    }
+
+    #[test]
+    fn an_exploration_request_offers_three_tools_and_never_pins_the_submission() {
+        let request = build_exploration_request(
+            ProviderKind::Openai,
+            "gpt-test",
+            &[
+                serde_json::json!({"role": "system", "content": EXPLORE_SYSTEM_PROMPT}),
+                serde_json::json!({"role": "user", "content": "unit"}),
+            ],
+            100,
+            None,
+        )
+        .unwrap();
+        let names: Vec<&str> = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![READ_FILE_TOOL_NAME, LIST_FILES_TOOL_NAME, TOOL_NAME]
+        );
+        // `required`, not a forced tool: the model must call something, but the
+        // choice between reading and submitting is its own.
+        assert_eq!(request["tool_choice"], "required");
+        assert_eq!(request["max_completion_tokens"], 100);
+        assert!(request.get("max_tokens").is_none());
+        assert_eq!(request["parallel_tool_calls"], false);
+        // The messages are handed over as-is; the caller owns the conversation.
+        assert_eq!(request["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_response_without_any_tool_call_is_not_free_form_input() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"content": "I looked at the file and it is fine."}}]
+        });
+        let error = extract_any_tool_call(&response).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::MissingToolCall);
+        assert!(error.message.contains(TOOL_NAME));
+    }
+
+    #[test]
+    fn the_exploration_dispatch_reads_the_first_tool_call_whatever_it_is() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": READ_FILE_TOOL_NAME,
+                              "arguments": "{\"path\":\"a.rs\",\"line_start\":1,\"line_end\":2}"}},
+                {"function": {"name": TOOL_NAME, "arguments": "{\"findings\":[]}"}}
+            ]}}]
+        });
+        let call = extract_any_tool_call(&response).unwrap();
+        assert_eq!(call.name, READ_FILE_TOOL_NAME);
+        assert!(call.arguments.contains("line_start"));
+    }
+
+    #[test]
+    fn a_malformed_tool_argument_string_is_passed_through_untouched() {
+        // The agentic loop records the raw string and tells the model what was
+        // wrong; it must not be silently replaced with an empty object.
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": READ_FILE_TOOL_NAME, "arguments": "not json"}}
+            ]}}]
+        });
+        let call = extract_any_tool_call(&response).unwrap();
+        assert_eq!(call.arguments, "not json");
+    }
+
+    #[test]
+    fn the_exploration_tools_are_the_only_reachable_ones() {
+        // A read-only round must not be able to reach the dedup verdict tool,
+        // and a dedup call must not be able to read files.
+        let exploration = exploration_tools().unwrap();
+        let names: Vec<&str> = exploration
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&DEDUP_TOOL_NAME));
+        let dedup = build_request_for(
+            ProviderKind::Openrouter,
+            "deepseek/test",
+            &dedup_contract().unwrap(),
+            "u",
+            100,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dedup["tools"].as_array().unwrap().len(), 1);
     }
 
     #[test]

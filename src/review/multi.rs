@@ -312,7 +312,15 @@ impl<'a> MultiReviewer<'a> {
         let exit_code = if blocking { 1 } else { 0 };
 
         let environment = outcomes[0].run.environment.clone();
-        let input_fingerprint = super::fingerprint_input(&union_input, &policy)?;
+        // The union fingerprint must carry the same domain tag as the runs it
+        // was merged from, otherwise a multi-run agentic review and a
+        // single-shot review of the same union would look like one and the same
+        // input.
+        let input_fingerprint = if options.review.agentic {
+            super::fingerprint_input_tagged(&union_input, &policy, "errwise-agentic-input-v1")?
+        } else {
+            super::fingerprint_input(&union_input, &policy)?
+        };
         let run = MultiRunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -1939,6 +1947,8 @@ mod tests {
                 max_output_tokens: 16_000,
                 max_repairs: 2,
                 sampling: SamplingOptions::default(),
+                agentic: false,
+                max_steps: crate::review::DEFAULT_MAX_STEPS,
             },
             runs,
             dedup: DedupOptions {
@@ -1946,6 +1956,133 @@ mod tests {
                 ..DedupOptions::default()
             },
         }
+    }
+
+    /// Two runs, each one exploration round that submits: enough to prove that
+    /// the multi-run path threads agentic mode through without a real transport.
+    struct AgenticScriptedProvider {
+        payloads: std::sync::Mutex<std::collections::VecDeque<Value>>,
+        explores: std::sync::atomic::AtomicUsize,
+        submits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AgenticScriptedProvider {
+        fn new(review: Vec<Value>) -> Self {
+            Self {
+                payloads: std::sync::Mutex::new(review.into()),
+                explores: std::sync::atomic::AtomicUsize::new(0),
+                submits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn explores(&self) -> usize {
+            self.explores.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn submits(&self) -> usize {
+            self.submits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewProvider for AgenticScriptedProvider {
+        async fn submit(
+            &self,
+            _user_prompt: &str,
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.submits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let payload = self
+                .payloads
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("agentic scripted provider ran out of responses");
+            Ok(completion(payload))
+        }
+
+        async fn explore(
+            &self,
+            messages: &[Value],
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.explores
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // First round of every unit reads, second round submits. The count of
+            // tool messages tells the rounds apart.
+            let read_rounds = messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count();
+            let call = if read_rounds == 0 {
+                json!({"function": {"name": "read_file", "arguments": json!({
+                    "path": "payment.py", "line_start": 14, "line_end": 20
+                }).to_string()}})
+            } else {
+                let payload = self
+                    .payloads
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("agentic scripted provider ran out of responses");
+                json!({"function": {"name": "submit_findings", "arguments": payload.to_string()}})
+            };
+            Ok(Completion {
+                payload: Value::Null,
+                usage: Some(json!({"total_tokens": 9})),
+                model: "deepseek/deepseek-v4.1-flash".into(),
+                metadata: Default::default(),
+                raw_response: json!({"choices": [{"message": {"tool_calls": [call]}}]}),
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agentic_multi_run_carries_the_tag_into_the_union_report() {
+        let repo = test_repo();
+        let agentic_output = tempfile::tempdir().unwrap();
+        let single_output = tempfile::tempdir().unwrap();
+        let review = || {
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(17, 19, "commit failure is swallowed"),
+            ]
+        };
+
+        let agentic = AgenticScriptedProvider::new(review());
+        let mut options = multi_options(repo.path(), agentic_output.path(), 2, DedupMode::Off);
+        options.review.agentic = true;
+        let outcome = MultiReviewer::new(&agentic).run(&options).await.unwrap();
+        assert_eq!(agentic.explores(), 4, "2 runs x (read + submit)");
+        assert_eq!(agentic.submits(), 0, "the agentic path must not fall back");
+        assert!(outcome.run.environment.agentic);
+        assert_eq!(
+            outcome.run.environment.max_steps,
+            crate::review::DEFAULT_MAX_STEPS
+        );
+
+        // The union report must carry the agentic tag, not the single-shot one.
+        // The two must differ from the same source reviewed without the mode.
+        let single = AgenticScriptedProvider::new(review());
+        let single_options = multi_options(repo.path(), single_output.path(), 2, DedupMode::Off);
+        let single_outcome = MultiReviewer::new(&single)
+            .run(&single_options)
+            .await
+            .unwrap();
+        assert!(!single_outcome.run.environment.agentic);
+        assert_ne!(
+            single_outcome.run.input_fingerprint,
+            outcome.run.input_fingerprint
+        );
+        assert_eq!(single.submits(), 2, "one single-shot call per run");
+        assert_eq!(single.explores(), 0);
     }
 
     #[tokio::test]

@@ -19,6 +19,16 @@ use crate::validate::{schema_errors, semantic_errors_with_source, DiffScope};
 
 pub mod multi;
 
+/// The optional agentic exploration round. Kept in its own module so the
+/// deterministic harness in this file stays readable: only `submit_unit` is
+/// replaced, everything around it (units, validation, scoring, artifacts) is
+/// shared.
+pub(crate) mod agentic;
+
+/// Model rounds per unit in agentic mode when the caller does not ask for
+/// another cap.
+pub const DEFAULT_MAX_STEPS: usize = 50;
+
 pub use multi::{
     DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,
     RunSummary,
@@ -46,6 +56,14 @@ pub struct ReviewOptions {
     pub max_repairs: usize,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
+    /// Run the agentic exploration round instead of the single-shot submission.
+    /// Off by default: the single-shot path is the measured baseline, and a mode
+    /// that changes what the model may do must not change a run that did not ask
+    /// for it.
+    pub agentic: bool,
+    /// Hard cap on model rounds per unit in agentic mode. A round is one
+    /// request, whether it reads or submits.
+    pub max_steps: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +129,11 @@ pub struct RunEnvironment {
     pub repo_tree: Option<String>,
     /// Repair rounds offered per unit. Recorded so a run can be repeated.
     pub max_repairs: usize,
+    /// Whether the agentic exploration round was used for this run.
+    pub agentic: bool,
+    /// Model rounds allowed per unit in agentic mode. Recorded even when the
+    /// mode is off, so a rerun cannot silently pick a different cap.
+    pub max_steps: usize,
     pub policy_sha256: String,
     pub schema_sha256: String,
     pub system_prompt_sha256: String,
@@ -185,6 +208,35 @@ struct UnitAttempt {
     raw_response: Option<Value>,
     #[serde(skip)]
     payload: Option<Value>,
+    /// Exploration rounds that preceded this submission, in order. Empty on the
+    /// single-shot path, so the field is skipped there and `status.json` stays
+    /// byte-comparable with an older run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    agentic_steps: Vec<AgenticStep>,
+}
+
+/// One exploration round, recorded for diagnosis. The point of the mode is that
+/// the model could look further than the unit text, so what it looked at is part
+/// of the run record, not debug output.
+#[derive(Debug, Clone, Serialize)]
+struct AgenticStep {
+    step: usize,
+    /// `read_file`, `list_files`, `submit_findings` or `unknown`.
+    tool: String,
+    arguments: Value,
+    /// What the tool returned, or why it was rejected. Truncated for the record.
+    result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<crate::providers::ResponseMetadata>,
+    /// Set when the model called a tool that is not part of the exploration
+    /// round, or when its arguments were rejected. The round still counts
+    /// against the budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rejected: Option<String>,
 }
 
 /// Where a finding came from: which review unit submitted it and through which
@@ -246,7 +298,12 @@ pub struct ReviewOutcome {
 struct Unit {
     id: usize,
     files: Vec<String>,
+    /// The unit as the model sees it in a normal review: the instructions
+    /// followed by the numbered source sections.
     prompt: String,
+    /// The numbered source sections alone. The agentic round reuses this as the
+    /// first user message so both modes review byte-identical source.
+    body: String,
 }
 
 #[derive(Debug, Clone)]
@@ -497,12 +554,7 @@ impl<'a> Reviewer<'a> {
                 unit.prompt.len()
             );
             let result = self
-                .submit_unit(
-                    unit,
-                    source.as_ref(),
-                    diff_scope.as_ref(),
-                    options.max_repairs,
-                )
+                .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options)
                 .await;
             let (mut attempts, unit_usage, unit_models) = match &result {
                 Ok(success) => (
@@ -675,6 +727,11 @@ impl<'a> Reviewer<'a> {
         let skipped_files = skipped.len();
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
         let input_fingerprint = fingerprint_input(&raw, &policy)?;
+        let input_fingerprint = if options.agentic {
+            fingerprint_input_tagged(&raw, &policy, "errwise-agentic-input-v1")?
+        } else {
+            input_fingerprint
+        };
         let baseline_diff = match &options.baseline_path {
             Some(path) if path.is_file() => {
                 let baseline = Baseline::load(path)?;
@@ -719,6 +776,8 @@ impl<'a> Reviewer<'a> {
             repo_head,
             repo_tree,
             max_repairs: options.max_repairs,
+            agentic: options.agentic,
+            max_steps: options.max_steps,
             policy_sha256: policy_source_sha256(options.policy_path.as_deref())?,
             schema_sha256: format!(
                 "sha256:{}",
@@ -798,8 +857,20 @@ impl<'a> Reviewer<'a> {
         unit: &Unit,
         source: &dyn Source,
         diff_scope: Option<&DiffScope>,
-        max_repairs: usize,
+        options: &ReviewOptions,
     ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
+        if options.agentic {
+            return agentic::submit_unit(
+                self.provider,
+                unit,
+                source,
+                diff_scope,
+                options.max_repairs,
+                options.max_steps,
+            )
+            .await;
+        }
+        let max_repairs = options.max_repairs;
         let mut attempts = Vec::new();
         let mut usage = Vec::new();
         let mut models = Vec::new();
@@ -834,6 +905,7 @@ impl<'a> Reviewer<'a> {
                         validation_errors: Vec::new(),
                         raw_response,
                         payload: None,
+                        agentic_steps: Vec::new(),
                     });
                     if let Some(value) = error_usage {
                         usage.push(*value);
@@ -882,6 +954,7 @@ impl<'a> Reviewer<'a> {
                         validation_errors: errors.clone(),
                         raw_response: Some(completion.raw_response.clone()),
                         payload: Some(completion.payload.clone()),
+                        agentic_steps: Vec::new(),
                     });
                     if errors.is_empty() {
                         return Ok(UnitSuccess {
@@ -1005,8 +1078,20 @@ fn write_unit_artifacts(
 }
 
 pub(crate) fn fingerprint_input(raw: &ReviewInput, policy: &Policy) -> Result<String> {
+    fingerprint_input_tagged(raw, policy, "errwise-input-v1")
+}
+
+/// The input fingerprint under an explicit domain tag. Agentic mode tags its
+/// runs separately so a run that let the model read extra source can never
+/// collide with a single-shot run that reviewed the same findings.
+pub(crate) fn fingerprint_input_tagged(
+    raw: &ReviewInput,
+    policy: &Policy,
+    tag: &str,
+) -> Result<String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"errwise-input-v1\0");
+    hasher.update(tag.as_bytes());
+    hasher.update(b"\0");
     hasher.update(serde_json::to_vec(raw)?);
     hasher.update(b"\0policy\0");
     hasher.update(serde_json::to_vec(policy)?);
@@ -1195,6 +1280,7 @@ fn make_unit(id: usize, files: &[String], body: &str) -> Unit {
         id,
         files: files.to_vec(),
         prompt,
+        body: body.to_string(),
     }
 }
 
@@ -1486,6 +1572,8 @@ mod tests {
             max_output_tokens: 16_000,
             max_repairs: 2,
             sampling: SamplingOptions::default(),
+            agentic: false,
+            max_steps: DEFAULT_MAX_STEPS,
         }
     }
 
@@ -1997,6 +2085,8 @@ mod tests {
             max_output_tokens: 16_000,
             max_repairs: 2,
             sampling: SamplingOptions::default(),
+            agentic: false,
+            max_steps: DEFAULT_MAX_STEPS,
         };
         let outcome = Reviewer::new(&FakeProvider).run(&options).await.unwrap();
         assert_eq!(outcome.run.model, "gpt-5.1-2025-11-13");
@@ -2006,5 +2096,403 @@ mod tests {
                 .unwrap();
         assert_eq!(on_disk.model, "gpt-5.1-2025-11-13");
         assert_eq!(on_disk.findings, 1);
+    }
+    // --- agentic exploration -------------------------------------------------
+
+    /// A provider whose exploration rounds are scripted: each entry is one
+    /// `explore` response. Records the messages it was handed, so a test can
+    /// check that a tool result was actually fed back into the conversation.
+    struct ExploreProvider {
+        rounds: std::sync::Mutex<
+            std::collections::VecDeque<
+                std::result::Result<crate::providers::Completion, ProviderError>,
+            >,
+        >,
+        messages: std::sync::Mutex<Vec<Vec<Value>>>,
+        explores: std::sync::atomic::AtomicUsize,
+        submits: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ExploreProvider {
+        fn new(
+            rounds: Vec<std::result::Result<crate::providers::Completion, ProviderError>>,
+        ) -> Self {
+            Self {
+                rounds: std::sync::Mutex::new(rounds.into()),
+                messages: std::sync::Mutex::new(Vec::new()),
+                explores: std::sync::atomic::AtomicUsize::new(0),
+                submits: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn explore_count(&self) -> usize {
+            self.explores.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// How often the single-shot path was used. The agentic path must never
+        /// reach it: a review that silently degrades to one call would look
+        /// green while doing something else.
+        fn submit_count(&self) -> usize {
+            self.submits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The tool results the model was shown, in order.
+        fn tool_results(&self) -> Vec<String> {
+            self.messages
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .filter(|message| message["role"] == "tool")
+                .map(|message| message["content"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewProvider for ExploreProvider {
+        async fn submit(
+            &self,
+            _user_prompt: &str,
+        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
+            self.submits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(completion(valid_payload()))
+        }
+
+        async fn explore(
+            &self,
+            messages: &[Value],
+        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
+            self.explores
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.messages.lock().unwrap().push(messages.to_vec());
+            self.rounds
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("explore provider has no round left")
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    /// One exploration round that calls `name` with `arguments`.
+    fn tool_round(name: &str, arguments: Value) -> crate::providers::Completion {
+        crate::providers::Completion {
+            payload: Value::Null,
+            usage: Some(json!({"total_tokens": 7})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [{
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]}}]}),
+        }
+    }
+
+    /// One exploration round that answers with prose and no tool call.
+    fn prose_round(text: &str) -> crate::providers::Completion {
+        crate::providers::Completion {
+            payload: Value::Null,
+            usage: Some(json!({"total_tokens": 3})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({
+                "id": "gen-prose",
+                "model": "deepseek/deepseek-v4.1-flash",
+                "choices": [{"message": {"content": text}}]
+            }),
+        }
+    }
+
+    fn agentic_options(repo: &Path, output: &Path, max_steps: usize) -> ReviewOptions {
+        ReviewOptions {
+            agentic: true,
+            max_steps,
+            ..test_options(repo, output)
+        }
+    }
+
+    #[tokio::test]
+    async fn agentic_run_reads_then_submits_and_records_every_round() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.run.findings, 1);
+        assert_eq!(provider.explore_count(), 2);
+        assert_eq!(provider.submit_count(), 0);
+        // The read result must have reached the model, otherwise the round was
+        // decorative.
+        let results = provider.tool_results();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("db.commit()"));
+        assert!(results[0].contains("--- payment.py lines 14-20 ---"));
+
+        // Both rounds are on the record, with their tool and arguments.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["status"], "ok");
+        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["tool"], "read_file");
+        assert_eq!(steps[0]["arguments"]["line_start"], 14);
+        assert_eq!(steps[1]["tool"], "submit_findings");
+        assert_eq!(steps[1]["result"], "accepted");
+        // The submission attempt keeps its own usage and transport facts.
+        assert_eq!(status["attempts"][0]["outcome"], "valid");
+        assert_eq!(status["attempts"][0]["purpose"], "agentic");
+
+        // The mode is part of the run record, and the round budget is visible.
+        let run: RunReport =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert!(run.environment.agentic);
+        assert_eq!(run.environment.max_steps, 50);
+    }
+
+    #[tokio::test]
+    async fn a_single_shot_run_never_touches_the_exploration_round() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(Vec::new());
+        let mut options = test_options(repo.path(), output.path());
+        options.agentic = false;
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        // Without `agentic`, the run must use exactly the single-shot path.
+        assert_eq!(provider.explore_count(), 0);
+        assert_eq!(provider.submit_count(), 1);
+        assert!(!outcome.run.environment.agentic);
+    }
+
+    #[tokio::test]
+    async fn the_round_budget_is_a_hard_stop() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // Three rounds that all read, budget 3: the model never submits.
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 1, "line_end": 2}),
+            )),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 3, "line_end": 4}),
+            )),
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 5, "line_end": 6}),
+            )),
+        ]);
+        let result = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 3))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected the round budget to fail the unit"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("used all 3 round(s)"),
+            "{error:#}"
+        );
+        let progress: ProgressReport = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.status, "error");
+        assert_eq!(progress.current_unit, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_read_outside_the_unit_is_refused_and_the_model_can_recover() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "ledger.py", "line_start": 1, "line_end": 5}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        let results = provider.tool_results();
+        assert!(results[0].contains("not part of this unit"));
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
+        assert_eq!(
+            steps[0]["rejected"],
+            "ledger.py is not part of this unit; readable files: payment.py"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_model_is_stopped_by_the_repeat_check() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let read = || {
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 1, "line_end": 5}),
+            ))
+        };
+        let provider = ExploreProvider::new(vec![read(), read(), read()]);
+        let result = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected the repeat check to fail the unit"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("repeated the identical read_file call 3 times"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_agentic_submission_uses_the_same_repair_path() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut bad = valid_payload();
+        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(crate::providers::TOOL_NAME, bad)),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.repair_attempts, 1);
+        assert_eq!(outcome.run.protocol_retries, 0);
+        assert_eq!(outcome.run.findings, 1);
+        assert_eq!(provider.submit_count(), 0);
+        // The repair prompt must carry the real source line, exactly as in the
+        // single-shot path.
+        let last = provider.messages.lock().unwrap().last().cloned().unwrap();
+        let repair_prompt = last.last().unwrap()["content"].as_str().unwrap();
+        assert!(repair_prompt.contains("payment.py:19 is exactly"));
+        assert!(repair_prompt.contains("quote does not match"));
+    }
+
+    #[tokio::test]
+    async fn prose_without_a_tool_call_is_retried_once_then_fails() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(prose_round("I will not use tools.")),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.protocol_retries, 1);
+        assert_eq!(outcome.run.findings, 1);
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["attempts"][0]["outcome"], "provider_error");
+        assert_eq!(
+            status["attempts"][0]["provider_error"]["kind"],
+            "missing_tool_call"
+        );
+        assert_eq!(status["attempts"][1]["purpose"], "tool_retry");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_is_reported_and_the_model_can_still_submit() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round("run_shell", json!({"cmd": "ls"}))),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        let results = provider.tool_results();
+        assert!(results[0].contains("unknown tool run_shell"));
+        assert!(results[0].contains("allowed: read_file, list_files, submit_findings"));
+    }
+
+    #[tokio::test]
+    async fn an_agentic_run_is_fingerprinted_separately() {
+        let repo = test_repo();
+        let single_output = tempfile::tempdir().unwrap();
+        let agentic_output = tempfile::tempdir().unwrap();
+        // The same findings, reached two different ways.
+        let single = ScriptedProvider::new(vec![Ok(completion(valid_payload()))]);
+        let single_outcome = Reviewer::new(&single)
+            .run(&test_options(repo.path(), single_output.path()))
+            .await
+            .unwrap();
+        let agentic = ExploreProvider::new(vec![Ok(tool_round(
+            crate::providers::TOOL_NAME,
+            valid_payload(),
+        ))]);
+        let agentic_outcome = Reviewer::new(&agentic)
+            .run(&agentic_options(repo.path(), agentic_output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(single_outcome.run.findings, agentic_outcome.run.findings);
+        assert_ne!(
+            single_outcome.run.input_fingerprint,
+            agentic_outcome.run.input_fingerprint
+        );
+        assert!(single_outcome.run.input_fingerprint.starts_with("sha256:"));
+        assert!(agentic_outcome.run.input_fingerprint.starts_with("sha256:"));
+    }
+
+    #[tokio::test]
+    async fn agentic_reads_are_capped_and_reported_back() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // A range far beyond the file is clamped, not an error: the model still
+        // gets the real lines instead of a dead end.
+        let provider = ExploreProvider::new(vec![
+            Ok(tool_round(
+                "read_file",
+                json!({"path": "payment.py", "line_start": 23, "line_end": 9999}),
+            )),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&agentic_options(repo.path(), output.path(), 50))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.findings, 1);
+        let results = provider.tool_results();
+        assert!(results[0].contains("lines 23-28"));
+        assert!(results[0].contains("return 1000"));
     }
 }

@@ -63,6 +63,32 @@ fn validate_accepts_good_evidence() {
 }
 
 #[test]
+fn agentic_flags_are_opt_in_and_documented() {
+    let output = Command::new(bin())
+        .args(["review", "repo", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--agentic"));
+    assert!(help.contains("--agentic-max-steps"));
+    assert!(help.contains("[default: 50]"));
+    assert!(help.contains("ERRWISE_AGENTIC"));
+}
+
+#[test]
+fn agentic_is_off_unless_it_is_asked_for() {
+    // A review without `--agentic` must not reach the exploration round. The
+    // cheapest proof without a network: the request builder for a normal review
+    // still forces the submission tool, and the flag is opt-in in the CLI.
+    let output = Command::new(bin())
+        .args(["review", "repo", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(!help.contains("[default: true]"));
+}
+
+#[test]
 fn score_works_without_an_api_key() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(bin())

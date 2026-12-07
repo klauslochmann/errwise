@@ -2,9 +2,9 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, build_request_for, build_request_with, endpoint, extract_payload,
-    extract_tool_payload, http_client, Completion, ProviderError, ReviewProvider, SamplingOptions,
-    ToolContract, SYSTEM_PROMPT,
+    api_key, build_exploration_request, build_request_for, build_request_with, endpoint,
+    extract_payload, extract_tool_payload, http_client, Completion, ProviderError, ReviewProvider,
+    SamplingOptions, ToolContract, SYSTEM_PROMPT,
 };
 use crate::model::ProviderKind;
 
@@ -82,6 +82,23 @@ impl OpenAiCompatible {
         Ok(Self::completion(value, payload, &self.model))
     }
 
+    /// One exploration round. The response is *not* parsed here: the caller
+    /// dispatches on the tool name, because this request legitimately offers
+    /// more than one tool. Only the transport and the usage accounting are
+    /// shared with a review call.
+    async fn explore_round(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
+        let body = build_exploration_request(
+            self.kind,
+            &self.model,
+            messages,
+            self.max_output_tokens,
+            Some(&self.sampling),
+        )
+        .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        let value = self.post(body).await?;
+        Ok(Self::completion(value, Value::Null, &self.model))
+    }
+
     async fn post(&self, body: Value) -> Result<Value, ProviderError> {
         let response = self
             .http
@@ -129,6 +146,10 @@ impl ReviewProvider for OpenAiCompatible {
         user_prompt: &str,
     ) -> Result<Completion, ProviderError> {
         self.submit_via_contract(contract, user_prompt).await
+    }
+
+    async fn explore(&self, messages: &[Value]) -> Result<Completion, ProviderError> {
+        self.explore_round(messages).await
     }
 
     fn name(&self) -> &'static str {
