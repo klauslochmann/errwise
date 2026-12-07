@@ -925,6 +925,774 @@
       "not_applicable": [
         "error-handling"
       ]
+    },
+    {
+      "id": "ehx-decode-hex-overbroad",
+      "path": "src/errors.rs",
+      "line_start": 36,
+      "line_end": 41,
+      "kind": "defect",
+      "pattern_id": "EH05",
+      "note": "Both failure sources (invalid UTF-8 and invalid hex) collapse into one generic error, so the caller cannot distinguish them.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-any-overbroad",
+      "path": "src/errors.rs",
+      "line_start": 57,
+      "line_end": 60,
+      "kind": "defect",
+      "pattern_id": "EH03",
+      "note": "A parse failure is converted to JSON null and returned as a successful load.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-write-report-partial",
+      "path": "src/errors.rs",
+      "line_start": 68,
+      "line_end": 73,
+      "kind": "defect",
+      "pattern_id": "EH08",
+      "note": "The data file is written before the metadata file; if the second write fails the pair is left half-written.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-write-report-rename-ignored",
+      "path": "src/errors.rs",
+      "line_start": 76,
+      "line_end": 85,
+      "kind": "defect",
+      "pattern_id": "EH01",
+      "note": "The rename result is only inspected for cleanup; the caller is told the report was written.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-purge-account-order",
+      "path": "src/errors.rs",
+      "line_start": 97,
+      "line_end": 104,
+      "kind": "defect",
+      "pattern_id": "EH11",
+      "note": "The database rows are deleted before the account directory; a failed file removal leaves data behind with no way back.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-publish-bundle-staging",
+      "path": "src/errors.rs",
+      "line_start": 121,
+      "line_end": 125,
+      "kind": "defect",
+      "pattern_id": "EH11",
+      "note": "The staging directory is created before the fallible read and upload, and no path removes it.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-fetch-profile-default",
+      "path": "src/errors.rs",
+      "line_start": 146,
+      "line_end": 150,
+      "kind": "defect",
+      "pattern_id": "EH06",
+      "note": "Every transport failure and non-success answer becomes a default profile, so the caller cannot distinguish them.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-upload-retries-permanent",
+      "path": "src/errors.rs",
+      "line_start": 166,
+      "line_end": 175,
+      "kind": "defect",
+      "pattern_id": "EH09",
+      "note": "Every upload error is retried, including permanent rejections, and only the last message survives.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-rotate-key-context",
+      "path": "src/errors.rs",
+      "line_start": 195,
+      "line_end": 197,
+      "kind": "defect",
+      "pattern_id": "EH12",
+      "note": "The underlying client error is replaced by a fixed string; the reason for the failed rotation is lost.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-drop-session-ignored",
+      "path": "src/errors.rs",
+      "line_start": 205,
+      "line_end": 207,
+      "kind": "defect",
+      "pattern_id": "EH01",
+      "note": "A failed session deletion is discarded and the caller sees a completed logout.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-next-attempt-panic",
+      "path": "src/errors.rs",
+      "line_start": 220,
+      "line_end": 230,
+      "kind": "defect",
+      "pattern_id": "EH07",
+      "note": "A recoverable oversized backoff panics in Backoff::delay, reached through next_attempt.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-sync-remote-swallowed",
+      "path": "src/errors.rs",
+      "line_start": 239,
+      "line_end": 247,
+      "kind": "defect",
+      "pattern_id": "EH02",
+      "note": "The first call's failure is logged, then a second call's error is replaced by an empty list and returned as Ok.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-record-remote-log-and-ok",
+      "path": "src/errors.rs",
+      "line_start": 250,
+      "line_end": 255,
+      "kind": "defect",
+      "pattern_id": "EH10",
+      "note": "The failure is logged and the function returns success, so the caller cannot react.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-save-document-partial",
+      "path": "src/errors.rs",
+      "line_start": 263,
+      "line_end": 273,
+      "kind": "defect",
+      "pattern_id": "EH08",
+      "note": "encode_document omits the body and save_document writes the result as a complete document.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-count-or-zero",
+      "path": "src/errors.rs",
+      "line_start": 31,
+      "line_end": 34,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Documented zero value for an absent count.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-decode-hex-context-safe",
+      "path": "src/errors.rs",
+      "line_start": 46,
+      "line_end": 54,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Both failure sources are propagated with their own context.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-typed",
+      "path": "src/errors.rs",
+      "line_start": 63,
+      "line_end": 66,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Read and decode errors are propagated as distinct failures.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-write-report-atomic-safe",
+      "path": "src/errors.rs",
+      "line_start": 87,
+      "line_end": 95,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A rename failure is propagated after the temporary file is removed.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-purge-account-safe",
+      "path": "src/errors.rs",
+      "line_start": 107,
+      "line_end": 114,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Files are removed first and only then the rows, so a failure leaves a recoverable state.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-publish-bundle-safe",
+      "path": "src/errors.rs",
+      "line_start": 128,
+      "line_end": 136,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The staging directory is removed on every path before the result is returned.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-fetch-profile-strict",
+      "path": "src/errors.rs",
+      "line_start": 159,
+      "line_end": 164,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A failed lookup is propagated with its own context.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-upload-with-retry-safe",
+      "path": "src/errors.rs",
+      "line_start": 177,
+      "line_end": 189,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The caller states whether the operation is idempotent; a non-idempotent upload is never retried.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-upload-attachment",
+      "path": "src/errors.rs",
+      "line_start": 191,
+      "line_end": 193,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "One attempt, no retry: the error reaches the caller.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-rotate-key-safe",
+      "path": "src/errors.rs",
+      "line_start": 199,
+      "line_end": 203,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The underlying error is preserved in the message.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-next-attempt-safe",
+      "path": "src/errors.rs",
+      "line_start": 233,
+      "line_end": 237,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A too-large attempt returns None instead of panicking.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-touch-cache",
+      "path": "src/errors.rs",
+      "line_start": 276,
+      "line_end": 280,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A missing cache entry is expected and documented.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-save-report-default",
+      "path": "src/errors.rs",
+      "line_start": 282,
+      "line_end": 286,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The empty JSON document is a documented complete report.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-lookup-setting",
+      "path": "src/errors.rs",
+      "line_start": 288,
+      "line_end": 292,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A documented default for an absent or malformed setting.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-import-rows",
+      "path": "src/errors.rs",
+      "line_start": 294,
+      "line_end": 303,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Read failures propagate; empty lines are skipped deliberately.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-read-config-flat",
+      "path": "src/errors.rs",
+      "line_start": 325,
+      "line_end": 328,
+      "kind": "defect",
+      "pattern_id": "EH04",
+      "note": "Both the read and the decode collapse into fixed strings; the caller cannot tell a missing file from invalid UTF-8.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-read-config-context",
+      "path": "src/errors.rs",
+      "line_start": 330,
+      "line_end": 333,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Both failure sources are propagated with their own path and error text.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-profile-option",
+      "path": "src/errors.rs",
+      "line_start": 335,
+      "line_end": 338,
+      "kind": "defect",
+      "pattern_id": "EH05",
+      "note": "A missing file, a read failure and invalid JSON all become None.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-profile-typed",
+      "path": "src/errors.rs",
+      "line_start": 340,
+      "line_end": 349,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A missing file is the only None; read and decode failures stay visible as Err.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-store-pair-partial",
+      "path": "src/errors.rs",
+      "line_start": 351,
+      "line_end": 355,
+      "kind": "defect",
+      "pattern_id": "EH08",
+      "note": "The key file is written before the value file; a failure on the second leaves half a pair.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-store-pair-atomic",
+      "path": "src/errors.rs",
+      "line_start": 357,
+      "line_end": 368,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The pair is written as a unit; on failure both files are removed before returning.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-remove-workspace-leftovers",
+      "path": "src/errors.rs",
+      "line_start": 370,
+      "line_end": 381,
+      "kind": "defect",
+      "pattern_id": "EH11",
+      "note": "A failure part-way through leaves the remaining entries and the directory behind.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-remove-workspace-best-effort",
+      "path": "src/errors.rs",
+      "line_start": 383,
+      "line_end": 386,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The scratch directory is documented as disposable.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-close-connection-logged",
+      "path": "src/errors.rs",
+      "line_start": 392,
+      "line_end": 397,
+      "kind": "defect",
+      "pattern_id": "EH10",
+      "note": "The close failure is logged and dropped; the caller sees a closed connection.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-parse-port-default",
+      "path": "src/errors.rs",
+      "line_start": 408,
+      "line_end": 411,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Documented default port for an absent or malformed setting.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-parse-port",
+      "path": "src/errors.rs",
+      "line_start": 404,
+      "line_end": 406,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The parse error is returned unchanged.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-collect-results-lenient",
+      "path": "src/errors.rs",
+      "line_start": 422,
+      "line_end": 430,
+      "kind": "defect",
+      "pattern_id": "EH02",
+      "note": "Every unreadable file is skipped and the function returns a shorter list as if it were complete.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-collect-results",
+      "path": "src/errors.rs",
+      "line_start": 413,
+      "line_end": 420,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The first read failure is propagated.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-flush-only-unsynced",
+      "path": "src/errors.rs",
+      "line_start": 439,
+      "line_end": 444,
+      "kind": "defect",
+      "pattern_id": "EH08",
+      "note": "The data is flushed but a failed fsync is discarded, so the write can be lost after a crash.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-flush-and-sync",
+      "path": "src/errors.rs",
+      "line_start": 432,
+      "line_end": 437,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Write, flush and sync failures are all propagated.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-retry-upload-status",
+      "path": "src/errors.rs",
+      "line_start": 455,
+      "line_end": 464,
+      "kind": "defect",
+      "pattern_id": "EH09",
+      "note": "Every failure is retried regardless of cause and only the last message survives; the retry count is fixed.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-retry-upload-blind",
+      "path": "src/errors.rs",
+      "line_start": 446,
+      "line_end": 453,
+      "kind": "defect",
+      "pattern_id": "EH09",
+      "note": "The retry loop discards the error completely and returns a generic string.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-json-default",
+      "path": "src/errors.rs",
+      "line_start": 466,
+      "line_end": 471,
+      "kind": "defect",
+      "pattern_id": "EH03",
+      "note": "A read failure and a parse failure both become JSON null.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-json-strict",
+      "path": "src/errors.rs",
+      "line_start": 473,
+      "line_end": 476,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Read and parse failures propagate.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-write-manifest-marker",
+      "path": "src/errors.rs",
+      "line_start": 499,
+      "line_end": 503,
+      "kind": "defect",
+      "pattern_id": "EH06",
+      "note": "The manifest is written and then the completion marker; a failed marker leaves a manifest that looks unfinished.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-write-manifest",
+      "path": "src/errors.rs",
+      "line_start": 489,
+      "line_end": 497,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "One file is written and its error propagated.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-settings-generic",
+      "path": "src/errors.rs",
+      "line_start": 510,
+      "line_end": 514,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "A boxed error preserves both the read and the decode failure.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-load-settings-erased",
+      "path": "src/errors.rs",
+      "line_start": 516,
+      "line_end": 523,
+      "kind": "defect",
+      "pattern_id": "EH12",
+      "note": "The decode error is replaced with a fixed string; the reason the settings were rejected is lost.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-parse-endpoint",
+      "path": "src/errors.rs",
+      "line_start": 525,
+      "line_end": 531,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The empty-input case is an explicit error.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-parse-endpoint-fallback",
+      "path": "src/errors.rs",
+      "line_start": 533,
+      "line_end": 540,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Documented local default for an absent endpoint.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-read-cache-entry",
+      "path": "src/errors.rs",
+      "line_start": 542,
+      "line_end": 544,
+      "kind": "defect",
+      "pattern_id": "EH12",
+      "note": "A cache read failure is erased into Option, so the caller cannot distinguish a miss from an I/O error.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-read-cache-entry-strict",
+      "path": "src/errors.rs",
+      "line_start": 546,
+      "line_end": 548,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The cache read error is propagated with its path.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-convert-batch-context",
+      "path": "src/errors.rs",
+      "line_start": 550,
+      "line_end": 559,
+      "kind": "defect",
+      "pattern_id": "EH04",
+      "note": "The parse error is replaced by a fixed string, losing which input failed and why.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-convert-batch-indexed",
+      "path": "src/errors.rs",
+      "line_start": 561,
+      "line_end": 570,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The failing index and the original parse error are both preserved.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-save-user-unchecked",
+      "path": "src/errors.rs",
+      "line_start": 578,
+      "line_end": 582,
+      "kind": "defect",
+      "pattern_id": "EH01",
+      "note": "The write result is discarded and the caller is told the user was saved.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-save-user",
+      "path": "src/errors.rs",
+      "line_start": 572,
+      "line_end": 576,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Serialization and write failures are both propagated.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-import-users-skips-errors",
+      "path": "src/pipeline.rs",
+      "line_start": 12,
+      "line_end": 24,
+      "kind": "defect",
+      "pattern_id": "EH02",
+      "note": "Read and decode failures from load_profile_typed are collapsed into 'skip', so the import reports a count that silently omits users.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-import-users-strict",
+      "path": "src/pipeline.rs",
+      "line_start": 26,
+      "line_end": 37,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "Only a missing profile is skipped; a read or decode failure aborts the import with its path.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-drain-one-logs-and-acks",
+      "path": "src/pipeline.rs",
+      "line_start": 39,
+      "line_end": 43,
+      "kind": "defect",
+      "pattern_id": "EH10",
+      "note": "record_remote_failure logs and returns Ok(()), so the job is acknowledged even though the fetch failed.",
+      "not_applicable": [
+        "reliability"
+      ]
+    },
+    {
+      "id": "ehx-drain-one-strict",
+      "path": "src/pipeline.rs",
+      "line_start": 45,
+      "line_end": 49,
+      "kind": "benign",
+      "pattern_id": null,
+      "note": "The fetch error is propagated, so the job is not acknowledged.",
+      "not_applicable": [
+        "reliability"
+      ]
     }
   ]
 }

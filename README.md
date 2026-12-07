@@ -307,8 +307,8 @@ alike, because all of them use the same transport.
 
 ## Errwise gym
 
-`errwise gym` is a synthetic benchmark with a known answer key: 52 seeded
-error-handling and reliability defects and 25 deliberate benign twins. It
+`errwise gym` is a synthetic benchmark with a known answer key: 83 seeded
+error-handling and reliability defects and 58 deliberate benign twins. It
 measures what the model campaigns could not — whether findings are real
 (precision) and whether real defects are missed (recall) — without touching the
 reviewed project or exposing the answer key to the reviewer.
@@ -328,10 +328,12 @@ vocabulary. Raw findings are validated against the selected scope's schema, so
 a mixed raw report cannot be re-graded through a narrower scope — feed it
 `findings.scored.json`, or use `--scope all`. Scoring is offline and
 deterministic. See [docs/gym.md](docs/gym.md) for the corpus, matching rules
-and how to read the result. A first two-model run on the bundled corpus —
-`gpt-6-sol` and `gpt-6-luna`, one run each, with the cost, token and miss data —
-is written up in
-[docs/gym-sol-luna.md](docs/gym-sol-luna.md).
+and how to read the result. The corpus covers every EH pattern, including
+multi-line, cross-function and cross-file cases; when comparing models, read the
+per-pattern results first — a pooled recall is dominated by whichever pattern
+has the most cases. A first two-model run on the bundled corpus — `gpt-6-sol`
+and `gpt-6-luna`, one run each, with the cost, token and miss data — is written
+up in [docs/gym-sol-luna.md](docs/gym-sol-luna.md).
 
 ## What Errwise detects
 

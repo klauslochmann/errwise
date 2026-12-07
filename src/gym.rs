@@ -32,12 +32,20 @@ const FIXTURE_FILES: &[(&str, &str)] = &[
         include_str!("../tests/fixtures/gym/src/config_loader.rs"),
     ),
     (
+        "src/errors.rs",
+        include_str!("../tests/fixtures/gym/src/errors.rs"),
+    ),
+    (
         "src/http_gateway.rs",
         include_str!("../tests/fixtures/gym/src/http_gateway.rs"),
     ),
     (
         "src/parse_utils.rs",
         include_str!("../tests/fixtures/gym/src/parse_utils.rs"),
+    ),
+    (
+        "src/pipeline.rs",
+        include_str!("../tests/fixtures/gym/src/pipeline.rs"),
     ),
     (
         "src/reliability.rs",
@@ -246,13 +254,19 @@ pub struct GymMetrics {
     pub true_negative_cases: usize,
     /// Findings that overlapped at least one case of the right kind.
     pub valid_findings: usize,
-    /// Findings that did not overlap any case.
+    /// Findings that did not overlap any case of the selected scope.
     pub unscored_findings: usize,
-    /// Findings that overlapped at least one seeded defect (case-level TP).
+    /// Findings that overlapped at least one seeded defect.
     pub defect_findings: usize,
     /// Findings that overlapped at least one benign case.
     pub benign_findings: usize,
     pub pattern_hits: usize,
+    /// Share of the graded findings that overlap a seeded defect.
+    ///
+    /// A finding on a case of another scope is out of scope, not wrong. A
+    /// finding that overlaps no known case at all is unknown and counts against
+    /// precision, so a review cannot look better just because the answer key is
+    /// incomplete.
     pub precision: f64,
     pub recall: f64,
     pub f1: f64,
@@ -311,7 +325,8 @@ pub fn score_report(cases: &Cases, report: &ScoredReport) -> GymReport {
 
 /// Grade only the cases that apply to the selected scope. A finding on a case
 /// marked `not_applicable` is reported as unscored, never as a true or false
-/// positive: the scope was not asked to find it.
+/// positive: the scope was not asked to find it. It does not count against
+/// precision either. A finding that overlaps no known case at all does.
 pub fn score_report_for_scope(
     cases: &Cases,
     report: &ScoredReport,
@@ -327,12 +342,17 @@ pub fn score_report_for_scope(
             .cloned()
             .collect(),
     };
-    let mut graded = score_report_inner(&applicable, report);
+    let mut graded = score_report_inner(&applicable, report, Some(cases), Some(scope));
     graded.scope = scope.as_str().into();
     graded
 }
 
-fn score_report_inner(cases: &Cases, report: &ScoredReport) -> GymReport {
+fn score_report_inner(
+    cases: &Cases,
+    report: &ScoredReport,
+    all_cases: Option<&Cases>,
+    scope: Option<ReviewScope>,
+) -> GymReport {
     let mut outcomes = Vec::with_capacity(cases.cases.len());
     let mut false_positives = Vec::new();
     let mut false_negatives = Vec::new();
@@ -409,6 +429,32 @@ fn score_report_inner(cases: &Cases, report: &ScoredReport) -> GymReport {
         .count();
     let valid_findings = matched_finding.iter().filter(|matched| **matched).count();
     let unscored_findings = report.findings.len() - valid_findings;
+    // A finding on a case the selected scope was not asked about is neither
+    // correct nor incorrect: it is out of scope. Only findings that overlap no
+    // known case at all are unknown and count against precision.
+    let out_of_scope_findings = match (all_cases, scope) {
+        (Some(all), Some(scope)) => report
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(index, finding)| {
+                !matched_finding[*index]
+                    && all.cases.iter().any(|case| {
+                        !case.applies_to(scope)
+                            && overlaps(
+                                &case.path,
+                                case.line_start,
+                                case.line_end,
+                                &finding.path,
+                                finding.line_start,
+                                finding.line_end,
+                            )
+                    })
+            })
+            .count(),
+        _ => 0,
+    };
+    let unknown_findings = unscored_findings - out_of_scope_findings;
     let mut defect_findings = 0;
     let mut benign_findings = 0;
     for finding in &report.findings {
@@ -436,7 +482,10 @@ fn score_report_inner(cases: &Cases, report: &ScoredReport) -> GymReport {
             benign_findings += 1;
         }
     }
-    let precision = ratio(defect_findings, defect_findings + benign_findings);
+    let precision = ratio(
+        defect_findings,
+        defect_findings + benign_findings + unknown_findings,
+    );
     let recall = ratio(
         true_positive_cases,
         true_positive_cases + false_negative_cases,
@@ -692,9 +741,9 @@ mod tests {
     fn bundled_cases_are_valid_and_balanced() {
         let cases = Cases::parse(DEFAULT_CASES).unwrap();
         let (defects, benign) = cases.counts();
-        assert_eq!(defects, 52);
-        assert_eq!(benign, 25);
-        assert_eq!(defects + benign, 77);
+        assert_eq!(defects, 83);
+        assert_eq!(benign, 58);
+        assert_eq!(defects + benign, 141);
     }
 
     #[test]
@@ -715,36 +764,44 @@ mod tests {
                 lines.len()
             );
             let selected = lines[case.line_start - 1..case.line_end].join("\n");
-            let suspicious = [
-                "unwrap",
-                "unwrap_or",
-                "let _",
-                ".send(",
-                "?",
-                ".ok()",
-                "Err(_)",
-                "filter_map(Result::ok)",
-                "if let Err",
-                "is_ok()",
-                "from_utf8_lossy",
-                "saturating_add",
-                "log::",
-                "Err(error)",
-                "Err(_) =>",
-                "for _attempt",
-                "loop {",
-                "reqwest::get",
-                ".lock()",
-                "Vec::new()",
-                "counter.value",
-                ".is_ok()",
-                "idempotency_key",
-                ".timeout(",
-                "unsafe",
-                "fetch_add",
-            ]
-            .iter()
-            .any(|needle| selected.contains(needle));
+            // A benign twin is allowed to look harmless; that is the point of
+            // the negative cases. A defect must sit on a construct that can
+            // actually fail, otherwise the label would be wrong.
+            let suspicious = case.kind == CaseKind::Benign
+                || [
+                    "unwrap",
+                    "unwrap_or",
+                    "let _",
+                    ".send(",
+                    ".upload(",
+                    "?",
+                    ".ok()",
+                    "Err(_)",
+                    "filter_map(Result::ok)",
+                    "if let Err",
+                    "map_err(|_|",
+                    "else {",
+                    "panic!(",
+                    "is_ok()",
+                    "from_utf8_lossy",
+                    "saturating_add",
+                    "log::",
+                    "Err(error)",
+                    "Err(_) =>",
+                    "for _attempt",
+                    "loop {",
+                    "reqwest::get",
+                    ".lock()",
+                    "Vec::new()",
+                    "counter.value",
+                    ".is_ok()",
+                    "idempotency_key",
+                    ".timeout(",
+                    "unsafe",
+                    "fetch_add",
+                ]
+                .iter()
+                .any(|needle| selected.contains(needle));
             assert!(
                 suspicious,
                 "{} has no reviewable failure or reliability shape",
@@ -791,9 +848,38 @@ mod tests {
         assert_eq!(scored.metrics.benign_findings, 1);
         assert_eq!(scored.metrics.unscored_findings, 1);
         assert_eq!(scored.metrics.pattern_hits, 1);
-        assert!((scored.metrics.precision - 2.0 / 3.0).abs() < 1e-9);
+        // The finding outside every known case now counts against precision.
+        assert!((scored.metrics.precision - 2.0 / 4.0).abs() < 1e-9);
         assert_eq!(scored.metrics.recall, 1.0);
         assert_eq!(scored.false_positives[0].id, "b1");
+    }
+
+    #[test]
+    fn another_scopes_cases_are_out_of_scope_not_unknown() {
+        let cases = Cases::parse(
+            r#"{
+              "version": 1,
+              "cases": [
+                {"id":"eh","path":"src/a.rs","line_start":2,"line_end":2,"kind":"defect","pattern_id":"EH02","not_applicable":["reliability"]},
+                {"id":"re","path":"src/a.rs","line_start":9,"line_end":9,"kind":"defect","pattern_id":"RE13","not_applicable":["error-handling"]}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let report = scored(vec![
+            finding("src/a.rs", 2, 2, crate::PatternId::EH02),
+            // A real reliability defect, but this run asked for error-handling.
+            finding("src/a.rs", 9, 9, crate::PatternId::RE13),
+            // A finding in code no case labels at all.
+            finding("src/other.rs", 1, 1, crate::PatternId::EH12),
+        ]);
+        let scored = score_report_for_scope(&cases, &report, ReviewScope::ErrorHandling);
+        assert_eq!(scored.cases_total, 1);
+        assert_eq!(scored.metrics.unscored_findings, 2);
+        assert_eq!(scored.metrics.defect_findings, 1);
+        // Only the unknown finding counts against precision, not the RE case.
+        assert!((scored.metrics.precision - 1.0 / 2.0).abs() < 1e-9);
+        assert_eq!(scored.metrics.recall, 1.0);
     }
 
     #[test]

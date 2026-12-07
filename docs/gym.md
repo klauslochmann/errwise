@@ -7,16 +7,31 @@ can defend in writing is easy to praise and hard to measure without labels.
 
 ## What is in it
 
-`tests/fixtures/gym/` contains seven Rust files (they are data, not compiled) and
+`tests/fixtures/gym/` contains nine Rust files (they are data, not compiled) and
 `cases.json`:
 
-- 52 seeded defects: 47 error-handling defects covering EH01, EH02, EH03, EH06,
-  EH07, EH09 and EH10, plus five reliability defects covering RE13–RE16,
-- 25 benign twins: documented defaults, best-effort diagnostics and cleanup,
+- 83 seeded defects: 78 error-handling defects covering EH01–EH12 and five
+  reliability defects covering RE13–RE16,
+- 58 benign twins: documented defaults, best-effort diagnostics and cleanup,
   intentional lossy display, cache misses, a `filter_map` over a series of
   expected outcomes, a deadline, an idempotency key, explicit bounds, a retry
   budget, atomic and mutex-protected access, and similar code a conservative
   reviewer should leave alone.
+
+`src/errors.rs` is the second generation of the corpus. The first seven files
+are one-line defect shapes; it exists because a review of the older corpus
+showed four things the gym could not measure: EH04, EH05, EH08 and EH11 had no
+cases at all, most defects were one line, every benign twin was documented in a
+comment that gave the answer away, and findings outside the answer key did not
+affect precision. The new file adds multi-line and cross-function cases
+(`Backoff::delay` reached through `next_attempt`, a two-file write, a helper
+that drops a body field), twins that look worse than the defects next to them,
+and at least two cases per previously missing pattern. `src/pipeline.rs` adds
+the cross-file cases: it calls `load_profile_typed` and `record_remote_failure`
+from `errors.rs`, so the verdict depends on reading both files and understanding
+the callee's error contract. `errors.rs` is deliberately kept separate from the
+first generation so the old cases keep their exact line ranges and the
+historical artifacts stay re-scorable against the old corpus.
 
 Every case names an exact line range, a kind, and (for defects) the pattern a
 reasonable reviewer should use. The labels are intentionally not a severity
@@ -26,11 +41,18 @@ there is a defect and what class it is.
 The two vocabularies are graded separately. Each case carries a
 `not_applicable` list, and a scope ignores the cases listed there: the five
 reliability defects and their six twins are `not_applicable` for
-`error-handling`, the 47 EH defects and 19 EH twins are `not_applicable` for
+`error-handling`, the 78 EH defects and 52 EH twins are `not_applicable` for
 `reliability`. `all` grades everything. A finding on a case that the selected
-scope does not cover is reported but not counted, exactly like a finding outside
-the known cases. That keeps the counts honest: `error-handling` scores
-47/19, `reliability` scores 5/6, `all` scores 52/25.
+scope does not cover is reported as unscored, exactly like a finding outside the
+known cases. That keeps the counts honest: `error-handling` scores
+78/52, `reliability` scores 5/6, `all` scores 83/58.
+
+Coverage is not uniform, and the rare classes are deliberately small. EH01 has
+12 cases, EH02 10, EH03 18, EH07 10 and EH10 6; the classes that had no case at
+all in the first generation now have EH04 2, EH05 2, EH06 3, EH08 4, EH09 4,
+EH11 3 and EH12 4. EH03 is still the largest single group, so a pooled recall
+number is still dominated by it. Report per-pattern results when comparing
+models; the totals are a smoke signal, not a ranking.
 
 A raw findings file is validated against the selected scope's schema, so a
 mixed raw report cannot be re-graded with a narrower scope. Grade the already
@@ -85,14 +107,24 @@ multi-line chain gets credit for the whole chain.
 | `false_negative_cases` | seeded defects that were missed |
 | `false_positive_cases` | benign cases that were flagged |
 | `true_negative_cases` | benign cases that were correctly left alone |
-| `precision` | findings on seeded defects / (findings on seeded defects + findings on benign cases) |
+| `precision` | findings on seeded defects / graded findings |
 | `recall` | found defect cases / all defect cases |
 | `pattern agreement` | found defect cases whose finding also used the expected EH/RE pattern |
 
-A finding on a seeded defect counts as a true positive for precision, even when
-the pattern differs; `pattern agreement` is the stricter classification metric.
-Findings outside the known cases are reported but not counted for or against
-the reviewer, because the synthetic corpus does not prove they are wrong.
+Findings fall into three groups. A finding on a seeded defect counts for
+precision even when the pattern differs; `pattern agreement` is the stricter
+classification metric. A finding on a case the selected scope was not asked
+about is out of scope — reported, but neither rewarded nor punished, because an
+`error-handling` run has no business being graded on a reliability case. A
+finding that overlaps no known case at all is unknown and **counts against
+precision**, so a review cannot look better just because the answer key is
+incomplete. Recall is unaffected: only labelled defects are in its denominator.
+
+This changed on 2026-12-08. Before that, precision divided only by findings on
+seeded defects plus benign cases, so every unscored finding was free — including
+one on code no case labels at all. The old numbers in this file are historical
+records. Re-score the artifacts with the current binary before comparing them
+with a new run.
 
 ## How to use this responsibly
 
