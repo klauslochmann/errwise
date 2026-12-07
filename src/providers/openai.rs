@@ -2,9 +2,9 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, build_request_for, build_review_request_for_profile, endpoint_record, extra_headers,
-    extract_tool_payload, http_client_for, Completion, ProviderEndpoint, ProviderError,
-    ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
+    api_key, build_request_for, build_review_request_for_profile, extra_headers,
+    extract_tool_payload, http_client_for, insecure_tls, Completion, ProviderEndpoint,
+    ProviderError, ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
 };
 use crate::model::ProviderKind;
 use reqwest::header::HeaderMap;
@@ -107,9 +107,9 @@ pub struct OpenAiCompatible {
 
 impl OpenAiCompatible {
     pub fn new(kind: ProviderKind, model: String, sampling: SamplingOptions) -> Result<Self> {
-        let endpoint_record = endpoint_record(kind)?;
+        let (http, endpoint_record) = http_client_for(kind, insecure_tls()?)?;
         Ok(Self {
-            http: http_client_for(kind)?,
+            http,
             endpoint: endpoint_record.url.clone(),
             endpoint_record,
             extra_headers: extra_headers(kind)?,

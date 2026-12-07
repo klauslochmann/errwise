@@ -177,6 +177,13 @@ export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
   `2`, like any other configuration error.
 - `run.json` records the endpoint actually used, whether it was overridden, and
   the header *names*. Header values are never written: they may be credentials.
+- `ERRWISE_INSECURE_TLS` turns certificate verification off, for an internal
+  gateway with a self-signed certificate. It has to be set explicitly to `1`,
+  `true` or `on`; any other non-empty value fails as a configuration error
+  instead of guessing. A run that used it warns on stderr and records
+  `insecure_tls: true` in `run.json`: the run is weaker evidence than one over a
+  verified connection. `errwise health` gives the same flag, and its TLS advice
+  only suggests it when verification was actually on.
 
 ### Health check
 

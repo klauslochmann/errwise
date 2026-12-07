@@ -28,7 +28,8 @@ use serde_json::{json, Value};
 use crate::hash::sha256_hex;
 use crate::model::ProviderKind;
 use crate::providers::{
-    endpoint_record, extra_headers, make_provider, ProviderEndpoint, SamplingOptions,
+    endpoint_record, extra_headers, insecure_tls, make_provider, ProviderEndpoint, SamplingOptions,
+    INSECURE_TLS_ENV,
 };
 
 /// The default deadline for the health call. Far below the review deadline of
@@ -332,6 +333,18 @@ fn next_steps(kind: FailureKind, env_var: &str, endpoint: &ProviderEndpoint) -> 
         FailureKind::TlsFailure => {
             steps.push("a TLS-intercepting proxy needs its CA in the trust store".into());
             steps.push("check that the host name matches the certificate".into());
+            // Only mention the escape hatch once verification actually ran, so
+            // the advice never invites a reader to switch off the check that is
+            // currently reporting the problem for them.
+            if endpoint.insecure_tls {
+                steps.push(format!(
+                    "{INSECURE_TLS_ENV} is on, so an untrusted certificate is not the cause"
+                ));
+            } else {
+                steps.push(format!(
+                    "for a self-signed internal endpoint, {INSECURE_TLS_ENV}=true skips the check"
+                ));
+            }
         }
         FailureKind::Timeout => {
             steps.push("raise --timeout or retry: a cold gateway or a slow reasoning model can exceed the deadline".into());
@@ -410,6 +423,7 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
             url: options.kind.default_endpoint().to_string(),
             overridden: false,
             extra_header_names: Vec::new(),
+            insecure_tls: false,
         },
         api_key: ApiKeyReport {
             env_var: env_var.clone(),
@@ -432,9 +446,17 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
 
     // Configuration first: an endpoint or header mistake must be reported as
     // such, not as a transport failure to a half-configured URL.
-    let endpoint = match (endpoint_record(options.kind), extra_headers(options.kind)) {
-        (Ok(endpoint), Ok(_headers)) => endpoint,
-        (Err(error), _) | (_, Err(error)) => {
+    let endpoint = match (
+        endpoint_record(options.kind),
+        extra_headers(options.kind),
+        insecure_tls(),
+    ) {
+        (Ok(endpoint), Ok(_headers), Ok(insecure_tls)) => {
+            let mut endpoint = endpoint;
+            endpoint.insecure_tls = insecure_tls;
+            endpoint
+        }
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
             record.latency_ms = started.elapsed().as_millis();
             record.failure = Some(Failure {
                 kind: FailureKind::InvalidConfiguration,
@@ -699,6 +721,11 @@ pub fn render_text(check: &HealthCheck) -> String {
             "  (built-in default)"
         }
     ));
+    if check.endpoint.insecure_tls {
+        lines.push(format!(
+            "  tls           NOT VERIFIED ({INSECURE_TLS_ENV} is set)"
+        ));
+    }
     if !check.endpoint.extra_header_names.is_empty() {
         lines.push(format!(
             "  extra headers {}",
@@ -787,6 +814,7 @@ mod tests {
                 url: "https://api.openai.com/v1/chat/completions".into(),
                 overridden: false,
                 extra_header_names: Vec::new(),
+                insecure_tls: false,
             },
             api_key: ApiKeyReport {
                 env_var: "OPENAI_API_KEY".into(),
@@ -841,11 +869,49 @@ mod tests {
     }
 
     #[test]
+    fn the_text_report_says_when_tls_verification_was_off() {
+        let mut check = healthy();
+        assert!(!render_text(&check).contains("NOT VERIFIED"));
+        check.endpoint.insecure_tls = true;
+        let text = render_text(&check);
+        assert!(text.contains("NOT VERIFIED"), "{text}");
+        assert!(text.contains(INSECURE_TLS_ENV), "{text}");
+    }
+
+    #[test]
+    fn tls_advice_does_not_invite_switching_off_what_is_already_off() {
+        let mut endpoint = ProviderEndpoint {
+            url: "https://self-signed.example/v1".into(),
+            overridden: true,
+            extra_header_names: Vec::new(),
+            insecure_tls: false,
+        };
+        let verifying = next_steps(FailureKind::TlsFailure, "OPENAI_API_KEY", &endpoint);
+        assert!(
+            verifying.iter().any(|step| step.contains(INSECURE_TLS_ENV)),
+            "{verifying:?}"
+        );
+        // With the switch already on, the same advice would be noise: the
+        // certificate cannot be the reason for the failure any more.
+        endpoint.insecure_tls = true;
+        let skipped = next_steps(FailureKind::TlsFailure, "OPENAI_API_KEY", &endpoint);
+        assert!(
+            !skipped.iter().any(|step| step.contains("skips the check")),
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.iter().any(|step| step.contains("is on")),
+            "{skipped:?}"
+        );
+    }
+
+    #[test]
     fn every_failure_kind_has_a_next_step() {
         let endpoint = ProviderEndpoint {
             url: "https://example.invalid/v1".into(),
             overridden: true,
             extra_header_names: Vec::new(),
+            insecure_tls: false,
         };
         for kind in [
             FailureKind::MissingApiKey,

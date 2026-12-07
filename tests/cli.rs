@@ -1,3 +1,5 @@
+mod tls_server;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -636,6 +638,24 @@ fn health_body(finish_reason: &str, arguments: serde_json::Value) -> String {
     .to_string()
 }
 
+/// Run a health probe without blocking this test's async runtime: the server it
+/// talks to lives in the same runtime, and a plain `output()` would stall the
+/// accept loop and report a deadline instead of the TLS failure under test.
+async fn health_output(url: &str, insecure_tls: Option<&str>) -> std::process::Output {
+    let url = url.to_string();
+    let insecure_tls = insecure_tls.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let mut command = health_command(Some(&url));
+        match &insecure_tls {
+            Some(value) => command.env("ERRWISE_INSECURE_TLS", value),
+            None => command.env_remove("ERRWISE_INSECURE_TLS"),
+        };
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 fn health_command(url: Option<&str>) -> Command {
     let mut command = Command::new(bin());
     command.args([
@@ -881,4 +901,114 @@ fn health_refuses_an_empty_endpoint_variable() {
     let text = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(text.contains("invalid_configuration"), "{text}");
     assert!(text.contains("OPENROUTER"), "{text}");
+}
+
+/// The insecure switch has to make a measurable difference, so the mirror test
+/// is "the same server refused without the switch". A self-signed certificate is
+/// used; the name on it matches, so verification fails for exactly one reason.
+#[tokio::test]
+async fn health_against_a_self_signed_endpoint_needs_the_insecure_switch() {
+    let server = tls_server::TlsServer::start(&health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    ))
+    .await;
+
+    // Without the switch: refused, and nothing reached the server. The child
+    // runs on a blocking thread so the in-process server keeps serving: a
+    // `Command::output` on the runtime thread would stall the accept loop and
+    // turn every TLS failure into a deadline.
+    let refused = health_output(&server.url, None).await;
+    let stdout = String::from_utf8_lossy(&refused.stdout).to_string();
+    assert_eq!(refused.status.code(), Some(2), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["failure"]["kind"], "tls_failure");
+    assert!(report["endpoint"].get("insecure_tls").is_none(), "{stdout}");
+    assert!(server.seen().is_empty(), "the handshake should have failed");
+
+    // With the switch: the same request goes through, and the report says the
+    // run accepted an unverified certificate.
+    let allowed = health_output(&server.url, Some("true")).await;
+    let stdout = String::from_utf8_lossy(&allowed.stdout).to_string();
+    assert!(allowed.status.success(), "{stdout}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], true, "{stdout}");
+    assert_eq!(report["endpoint"]["insecure_tls"], true);
+    assert_eq!(report["tool_arguments"]["answer"], "errwise");
+    let stderr = String::from_utf8_lossy(&allowed.stderr).to_string();
+    assert!(stderr.contains("ERRWISE_INSECURE_TLS"), "{stderr}");
+    assert!(stderr.contains("warning"), "{stderr}");
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "one request");
+    assert_eq!(seen[0].path(), "/v1/chat/completions");
+    assert!(seen[0].body.contains("report_health"), "{:?}", seen[0].body);
+}
+
+/// A full review against a self-signed endpoint: the switch has to work outside
+/// the health probe too, and `run.json` has to say that verification was off.
+#[tokio::test]
+async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
+    // Read, then submit: the loop refuses a submission with nothing read behind
+    // it, so the run needs both answers to reach a `run.json`.
+    let server = tls_server::TlsServer::start_bodies(vec![read_body(), submission_body()]).await;
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().to_string_lossy().to_string();
+    let output_path = output_dir.path().to_string_lossy().to_string();
+    let url = server.url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(bin())
+            .args([
+                "review",
+                "repo",
+                "--repo",
+                &repo_path,
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.1",
+                "--include",
+                "payment.py",
+                "--output",
+                &output_path,
+                "--runs",
+                "1",
+            ])
+            .env("ERRWISE_ENDPOINT_OPENAI", &url)
+            .env("ERRWISE_INSECURE_TLS", "1")
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        stderr.contains("ERRWISE_INSECURE_TLS"),
+        "no warning on stderr:\n{stderr}"
+    );
+    assert_eq!(
+        server.seen().len(),
+        2,
+        "read round and submission\n{stderr}"
+    );
+    assert!(
+        server.seen()[0].body.contains("read_file"),
+        "first round must be the read"
+    );
+
+    let run_json = output_dir.path().join("run.json");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap()).unwrap();
+    assert_eq!(
+        record["provider_endpoint"]["insecure_tls"], true,
+        "{record:#}"
+    );
+    assert_eq!(
+        record["provider_endpoint"]["overridden"], true,
+        "the endpoint was overridden"
+    );
 }
