@@ -17,12 +17,12 @@ BIN="${BIN:-/home/lochmann/errwise/target/debug/errwise}"
 ERRWISE_ENV="${ERRWISE_ENV:-/home/lochmann/.config/thegan/env}"
 MAX_UNIT_CHARS="${MAX_UNIT_CHARS:-200000}"
 TEMPERATURE="${TEMPERATURE:-0.0}"
-# DeepSeek reasons at effort "high" and its reasoning tokens come out of this
-# same budget. At 16000 the reasoning alone consumed the whole allowance on the
-# larger units, so the model never reached the submit_findings call and the run
-# died with a technical error. The budget only costs anything if it is used, so
-# it is set far above the observed need rather than just above it.
-MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-65536}"
+# Errwise sends no completion cap: the provider default applies. DeepSeek
+# reasons at effort "high" and its reasoning tokens come out of that budget, so
+# a cap of our own used to be consumed by reasoning alone on the larger units;
+# the model never reached the submit_findings call and the run died with a
+# technical error. Letting the provider decide removes the failure mode without
+# costing anything: the budget only costs when it is used.
 
 RUNS_DIR="$EXPERIMENT_DIR/runs"
 mkdir -p "$RUNS_DIR"
@@ -44,7 +44,7 @@ fi
 
 REPO_HEAD="$(git -C "$REPO" rev-parse HEAD)"
 echo "frozen revision: $REPO_HEAD"
-echo "runs: $RUNS  model: $MODEL  provider: $PROVIDER_SLUG  max_unit_chars: $MAX_UNIT_CHARS  max_output_tokens: $MAX_OUTPUT_TOKENS"
+echo "runs: $RUNS  model: $MODEL  provider: $PROVIDER_SLUG  max_unit_chars: $MAX_UNIT_CHARS"
 FAILED_RUNS=()
 
 for i in $(seq 1 "$RUNS"); do
@@ -58,7 +58,6 @@ for i in $(seq 1 "$RUNS"); do
     --model "$MODEL" \
     --provider-slug "$PROVIDER_SLUG" \
     --temperature "$TEMPERATURE" \
-    --max-output-tokens "$MAX_OUTPUT_TOKENS" \
     --max-unit-chars "$MAX_UNIT_CHARS" \
     --output "$out"
   code=$?

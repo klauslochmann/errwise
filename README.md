@@ -137,7 +137,10 @@ Artifacts are written to `.errwise/` by default:
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling and reproducibility metadata,
 - `coverage.json`: reviewed and skipped files in repository mode,
-- `baseline-diff.json`: baseline comparison, when configured.
+- `baseline-diff.json`: baseline comparison, when configured,
+- `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
+- `units/unit-NNN/rounds.jsonl`: one JSON object per exploration round, appended
+  live while the unit runs (agentic mode).
 
 ## What Errwise detects
 
@@ -361,17 +364,20 @@ before it submits:
 errwise review repo --agentic --agentic-max-steps 50
 ```
 
-A round may call a tool or answer in prose when the model is done; prose is never
-parsed, but it is nudged once toward `submit_findings` rather than failing
-outright. The model gets three inspection tools — `read_file`, `list_files` and
-`search` — and a submission that cites a file it never read is refused, so
-"agentic" cannot degrade into answering from memory. The finding schema, the
-validation, the repair path, the priorities and the exit codes are unchanged;
-scoring still comes from the policy. Reach and cost are bounded: reads are
-limited to the unit's own files, the round budget defaults to 50 and is the
-primary cost control, and every round is recorded per unit. A round cut off by
-the output budget is a typed error that triggers a compaction, not a doomed
-replay.
+A round must call a tool (`tool_choice: required`); `submit_findings` is one of
+them, so the model is never forced to submit, but it cannot finish by talking
+either. Should a provider answer in prose anyway, it is never parsed: it is
+nudged once toward `submit_findings` rather than failing outright. The model gets
+three inspection tools — `read_file`, `list_files` and `search` — and a
+submission that cites a file it never read is refused, so "agentic" cannot
+degrade into answering from memory. The finding schema, the validation, the
+repair path, the priorities and the exit codes are unchanged; scoring still
+comes from the policy. Reach and cost are bounded: reads are limited to the
+unit's own files, the round budget defaults to 50 and is the primary cost
+control, and every round is recorded per unit. A model that varies its searches
+without reading anything new is nudged after three dry rounds and stopped after
+six. Errwise sends no completion cap; a round cut off by the provider's default
+is still a typed error that triggers a compaction, not a doomed replay.
 
 The mode is off by default, and an agentic run is fingerprinted separately from a
 single-shot run with the same findings. Limits, recorded fields and how to

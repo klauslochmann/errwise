@@ -28,11 +28,12 @@ validation, priorities, exit codes — stay exactly where they were.
 
 Changes:
 
-- Each unit is a short conversation instead of one request. A round may call a
-  tool or, when the model is done, answer in prose. Prose is never parsed — the
-  only accepted answer is `submit_findings` — but a prose round is not a dead
-  end either: the loop answers it once with "submit now" and fails only if the
-  model keeps talking. `tool_choice` is `auto`, not `required`.
+- Each unit is a short conversation instead of one request. A round must call a
+  tool: `tool_choice` is `required`. The submission is not forced — it stays one
+  tool of four — but the model can no longer finish by talking, which under
+  `auto` it did indefinitely. Should a provider still answer without a tool
+  call, prose is never parsed: the loop answers it once with "submit now" and
+  fails only if the model keeps talking.
 - The first message is an **inventory**, not the source: the unit number, the
   files and, in diff mode, the line range under review of each. No source text.
   The model calls `read_file` for every line it wants to see, the way a coding
@@ -76,16 +77,30 @@ These are enforced in `src/review/agentic.rs`, not requested in the prompt:
 | lines per `search` | 200 |
 | total bytes read per unit | 2 MiB |
 | identical repeated call before the unit fails | 3rd call |
+| rounds without a new source line before the submit nudge | 3 |
+| rounds without a new source line before the unit fails | 6 |
 | reads required before a submission is accepted | 1 |
 | conversation size that triggers compaction | ~200k tokens (chars / 4) |
 | inspection results kept verbatim across a compaction | 6 most recent |
 | soft nudges (prose round, truncation) before failing | 2 |
 | protocol retries | 1, as in single-shot mode |
+| transport retries (connection/body, request unchanged) | 3 |
+| client deadline per provider call | 600 s |
 
-Output budget for a round is separate from the finding budget: a reasoning model
-can spend the whole completion cap on reasoning tokens and never reach the tool
-call, so exploration rounds use `DEFAULT_EXPLORE_OUTPUT_TOKENS` (32 768) rather
-than `--max-output-tokens`, which bounds a submission.
+Repetition is measured in two ways, because one is not enough. The identical
+call check catches a model that repeats the exact same tool and arguments. The
+stall check catches the model that varies them: only a `read_file` that returns
+a line the model has not already seen counts as progress, so a run through
+`unwrap`, `let _`, `unwrap_or`, `.ok()`, `?`, … is recognised as the same spot
+standing still. Three dry rounds spend the one nudge, six fail the unit. The
+line memory is per path and clamped to what the result actually contained, so a
+re-read of a known range counts zero even when the arguments differ.
+
+No completion cap is sent: the provider default applies. A reasoning model can
+spend an entire cap on reasoning tokens and never reach the tool call, so
+errwise sends neither `max_tokens` nor `max_completion_tokens` and lets the
+provider decide. A round cut off by that default is still a typed `Truncated`
+error, so the loop degrades instead of dying.
 
 Reachability:
 
@@ -124,10 +139,61 @@ Each round is written to `units/unit-NNN/status.json` under
   unit, malformed arguments, a submission that cites a file the model never
   read, a prose round).
 
-`tool` also carries three diagnostic pseudo-steps that are not model calls:
-`text` (a prose round), `truncated` (a round cut off by the output budget) and
-`compact` (a conversation compaction). They make the failure modes visible in the
-run record instead of hiding them behind a generic provider error.
+`tool` also carries diagnostic pseudo-steps that are not model calls: `text` (a
+prose round), `truncated` (a round cut off by the output budget), `transport` (a
+round replayed after the connection failed), `compact` (a conversation
+compaction) and `stall` (a round that returned no source line the model had not
+seen — first the nudge, then the abort). They make the failure modes visible in
+the run record instead of hiding them behind a generic provider error.
+
+## Watching a run live
+
+`status.json` is written when a unit ends, which is no help while it is still
+running: a unit that reads for sixteen minutes and then loses its transport
+looks like nothing happened until it fails. Two streams fill that gap.
+
+Every round is mirrored to stderr as one line, as it happens:
+
+```
+errwise: round 7/50 search "commit(" in src/**/*.rs 4726B finish=tool_calls
+  tokens=812340 (+40210 cum) cost=$0.1043 ctx=188912 read=195471B/2097152B 8412ms
+  model=deepseek-v4.1-flash
+```
+
+`tool` and the argument summary say what was asked, `finish` is the provider's
+finish reason, the token and cost figures are cumulative for the unit, `ctx` is
+the estimated conversation size that drives compaction, `read` is the read budget
+consumed so far, and the trailing `ms` is what the round took. A rejected round
+adds `rejected=<reason>`.
+
+The same round is appended to `units/unit-NNN/rounds.jsonl` as one JSON object,
+for the analysis afterwards: the full arguments, `result_bytes`,
+`finish_reason`, `serving_provider`, `prompt_tokens`, `completion_tokens`,
+`reasoning_tokens`, `total_tokens`, `cost`, the cumulative `tokens_cumulative`
+and `cost_cumulative`, `context_tokens`, `read_bytes`, `read_paths`, `reads`,
+`duration_ms`, `purpose` and `transport_retries`. The human line is for watching,
+this one is for measuring; nothing is truncated in either.
+
+## Provider failures
+
+A round can fail in ways that are not the model's fault. The loop distinguishes
+them:
+
+- a **transport** failure (connection dropped, body never arrived or did not
+  decode) is retried up to `MAX_TRANSPORT_RETRIES` times without changing the
+  request, because the request was not wrong. A unit that has already paid for
+  twenty reads must not be thrown away over one dropped connection. The retries
+  count against the round budget and appear in the summary as
+  `transport_retries`,
+- a **timeout** is a distinct typed failure and is *not* retried: a reasoning
+  model can legitimately think for minutes, and replaying the identical request
+  would burn the same deadline again. The client deadline is 600 s,
+- a **truncated** round (the output budget ran out) compacts the conversation
+  and asks the model to be concise,
+- a **protocol** miss (missing tool call, invalid arguments) nudges the model
+  once,
+- everything else fails the unit, and the failure is reported with its kind and
+  HTTP status next to the summary of what the unit did before it died.
 
 Read rounds do not get an attempt of their own: they are carried by the next
 submission (or provider error) as the steps that preceded it. When a unit dies
@@ -136,7 +202,7 @@ before any submission — round budget, read budget, repeat check — an attempt
 has a record of what it did. Attempts never repeat a step that an earlier
 attempt already carries.
 
-`run.json` records `agentic`, `max_steps`, `explore_output_tokens`,
+`run.json` records `agentic`, `max_steps`,
 `compact_at_tokens` and `agentic_prompt_sha256` in its environment block. The
 agentic loop sends its own system prompt, so `system_prompt_sha256` alone would
 describe a prompt this run never sent. An agentic run also gets a different
@@ -146,9 +212,14 @@ source must not look identical.
 
 Each unit's `status.json` carries a computed `summary` next to the raw steps:
 `rounds`, `reads`, `searches`, `lists`, `prose_rounds`, `truncated_rounds`,
-`compactions`, `rejected_rounds`, `tokens` and — when the provider reported it —
-`cost` and `models`. It is what a run should be judged by, so a stability
-experiment does not have to post-process the step list.
+`compactions`, `transport_retries`, `stalls`, `rejected_rounds`, `tokens` and —
+when the provider reported it — `cost` and `models`. It is what a run should be judged by,
+so a stability experiment does not have to post-process the step list. The
+summary folds the steps by step number first: an attempt carries every step up to
+the point it was written, so the same round appears in several attempts, and the
+token and cost figures live on the rounds rather than on the attempt. Summing the
+attempts directly would count early rounds again and report a paid-for run as
+zero tokens.
 
 ## Cost
 
