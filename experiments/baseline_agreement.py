@@ -8,13 +8,13 @@ ceiling, not a target: it bounds what any non-deterministic reviewer could
 reach, which is exactly the claim a stability table implicitly makes.
 
 Raters are pooled: k Errwise runs plus k pi runs. Because the two tools find
-different anchors, the rating matrix is ragged, so two coefficients are
-reported:
-
-  - Fleiss' kappa on the anchors seen by *every* rater (the subset where the
-    classic formula applies), and
-  - Krippendorff's alpha on all shared anchors, which tolerates missing values
-    and is therefore the fair number for a cross-tool comparison.
+different anchors, the rating matrix is ragged. The headline number is
+therefore **Krippendorff's alpha over every anchor that at least two raters
+flagged** — the anchors the tools actually disagree about. Fleiss' kappa is
+reported only on the anchors seen by *every* rater, which here is a handful of
+anchors; that subset is small, biased towards the easiest findings, and a high
+kappa on it says almost nothing. It is printed for completeness and labelled
+as such, not used for any claim.
 
 Priorities (P0..P3) are the category, not Errwise's EH ids: an independent
 reviewer does not share that vocabulary, so kappa over EH ids would measure
@@ -32,6 +32,7 @@ import sys
 from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
+import random
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze_stability import anchors, fleiss_kappa, jaccard, union_keys  # noqa: E402
@@ -115,6 +116,27 @@ def mean_pairwise(sets: list[set], indices: list[int]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def sum_mean(values: list[float]) -> float:
+    return sum(values) / len(values)
+
+
+def bootstrap_ci(
+    values: list[float],
+    statistic=sum_mean,
+    iterations: int = 5000,
+    seed: int = 7,
+) -> tuple[float, float, float] | None:
+    """Percentile bootstrap over the units of analysis (pairs or anchors)."""
+    if not values:
+        return None
+    rng = random.Random(seed)
+    point = statistic(values)
+    draws = sorted(statistic(rng.choices(values, k=len(values))) for _ in range(iterations))
+    lo = draws[int(0.025 * iterations)]
+    hi = draws[min(int(0.975 * iterations), iterations - 1)]
+    return point, lo, hi
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--errwise", nargs="+", type=Path, required=True)
@@ -147,16 +169,21 @@ def main() -> int:
     err_idx = [i for i, r in enumerate(raters) if r["kind"] == "errwise"]
     pi_idx = [i for i, r in enumerate(raters) if r["kind"] == "pi"]
 
-    print("\n== Mean pairwise Jaccard over canonical anchors ==")
+    print("\n== Mean pairwise Jaccard over canonical anchors (bootstrap CI) ==")
+    report["jaccard"] = {}
     for label, idx in (("errwise x errwise", err_idx), ("pi x pi", pi_idx), ("errwise x pi", err_idx + pi_idx)):
         if label == "errwise x pi":
             values = [jaccard(sets[i], sets[j]) for i in err_idx for j in pi_idx]
-            value = sum(values) / len(values) if values else None
         else:
-            value = mean_pairwise(sets, idx)
-        shown = f"{value:.3f}" if value is not None else "n/a"
-        print(f"  {label:18} {shown}")
-        report[f"jaccard_{label.replace(' ', '_').replace('x', 'x')}"] = value
+            values = [jaccard(sets[i], sets[j]) for i, j in combinations(idx, 2)]
+        ci = bootstrap_ci(values)
+        if ci is None:
+            print(f"  {label:18} n/a")
+            continue
+        value, lo, hi = ci
+        print(f"  {label:18} {value:.3f}  95% CI [{lo:.3f}, {hi:.3f}]  (n={len(values)} pairs)")
+        key = label.replace(" ", "_")
+        report["jaccard"][key] = {"mean": value, "ci_low": lo, "ci_high": hi, "n_pairs": len(values)}
 
     # --- Classifications on shared anchors -----------------------------------
     membership: dict[tuple, list] = defaultdict(dict)
@@ -183,14 +210,21 @@ def main() -> int:
           + (f" ({unanimous/len(full)*100:.0f}%)" if full else ""))
     kappa = fleiss_kappa(full, PRIORITIES)
     alpha = krippendorff_alpha(ragged, PRIORITIES)
-    print(f"  Fleiss' kappa (all raters, {len(full)} anchors): "
+    print(f"  Fleiss' kappa (all raters, {len(full)} anchors; small, easiest-"
+          f"anchor subset - not used for any claim): "
           + (f"{kappa:.3f}" if kappa is not None else "undefined"))
-    print(f"  Krippendorff alpha (>=2 raters, {len(ragged)} anchors): "
-          + (f"{alpha:.3f}" if alpha is not None else "undefined"))
+    alpha_ci = bootstrap_ci(
+        ragged, statistic=lambda rows: krippendorff_alpha(rows, PRIORITIES) or 0.0
+    )
+    print(f"  Krippendorff alpha (>=2 raters, {len(ragged)} anchors, all pairs): "
+          + (f"{alpha:.3f}" if alpha is not None else "undefined")
+          + (f"  95% CI [{alpha_ci[1]:.3f}, {alpha_ci[2]:.3f}]" if alpha_ci else ""))
     report["shared_all_raters"] = len(full)
     report["unanimous_priority"] = unanimous
     report["fleiss_kappa_priority"] = kappa
     report["krippendorff_alpha_priority"] = alpha
+    if alpha_ci:
+        report["krippendorff_alpha_priority_ci"] = [alpha_ci[1], alpha_ci[2]]
 
     # Per-tool, over the anchors each tool flagged at all.
     for label, idx in (("errwise", err_idx), ("pi", pi_idx)):
