@@ -9,6 +9,54 @@ use super::{
 use crate::model::ProviderKind;
 use reqwest::header::HeaderMap;
 
+/// One response as it arrived, before any interpretation. `reqwest::StatusCode`
+/// keeps the numeric code, the reason phrase and the HTTP version available
+/// without a second parse of the raw bytes.
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    pub status: reqwest::StatusCode,
+    pub headers: HeaderMap,
+    pub body: String,
+    /// HTTP version as a number: 1.1 or 2. A proxy that downgrades HTTP/2 is
+    /// worth seeing in a health report, and the status code does not carry it.
+    pub http_version: Option<&'static str>,
+}
+
+impl RawResponse {
+    /// The first value of a response header, if present. Used for the
+    /// diagnostics a gateway attaches: `x-request-id`, `retry-after`, `cf-ray`.
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// The response headers that are worth reporting: request ids and rate-limit
+    /// state. Everything else is noise in an error message.
+    pub fn notable_headers(&self) -> Vec<(String, String)> {
+        const NAMES: [&str; 10] = [
+            "x-request-id",
+            "request-id",
+            "x-amzn-requestid",
+            "cf-ray",
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            "retry-after",
+            "www-authenticate",
+            "server",
+        ];
+        let mut found: Vec<(String, String)> = Vec::new();
+        for name in NAMES {
+            if let Some(value) = self.header(name) {
+                found.push((name.to_string(), value));
+            }
+        }
+        found
+    }
+}
+
 /// Heuristic: a JSON body that does not parse and does not end like a completed
 /// object (no closing brace, or an unterminated string) is a cut-off response
 /// rather than a provider that speaks a different shape. Used only to pick
@@ -166,27 +214,66 @@ impl OpenAiCompatible {
         Ok(Self::completion(value, Value::Null, &self.model))
     }
 
-    async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
+    /// The request this client would send for `body`, without sending it. The
+    /// bearer token is the normal case; when the environment already supplies
+    /// an `Authorization` header, that one wins, because a gateway may expect a
+    /// different credential format than a plain bearer token.
+    fn request_for(&self, body: Value) -> reqwest::RequestBuilder {
         let mut request = self.http.post(&self.endpoint).json(&body);
-        // The bearer token is the normal case. When the environment already
-        // supplies an `Authorization` header, that one wins: a gateway may
-        // expect a different credential format than a plain bearer token.
         if !self
             .extra_headers
             .contains_key(reqwest::header::AUTHORIZATION)
         {
             request = request.bearer_auth(&self.api_key);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
+        request
+    }
+
+    async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
+        let response =
+            self.request_for(body).send().await.map_err(|error| {
+                transport_error(format!("POST {}: {error}", self.endpoint), &error)
+            })?;
         let status = response.status();
         let text = response
             .text()
             .await
             .map_err(|error| transport_error(format!("read provider response: {error}"), &error))?;
         Ok((status, text))
+    }
+
+    /// One request, returned as it arrived: status, response headers and body,
+    /// with nothing interpreted.
+    ///
+    /// This is what the health check needs. `post_raw` folds a transport failure
+    /// into a typed `ProviderError`, which loses the `reqwest` error that
+    /// distinguishes a DNS failure from a refused connection from a TLS
+    /// problem; the health report has to name that difference. The timeout is
+    /// per request and deliberately shorter than the review deadline: a health
+    /// check that hangs for ten minutes is not a health check.
+    pub async fn post_health(
+        &self,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<RawResponse, reqwest::Error> {
+        let response = self.request_for(body).timeout(timeout).send().await?;
+        let status = response.status();
+        let http_version = match response.version() {
+            reqwest::Version::HTTP_09 => Some("0.9"),
+            reqwest::Version::HTTP_10 => Some("1.0"),
+            reqwest::Version::HTTP_11 => Some("1.1"),
+            reqwest::Version::HTTP_2 => Some("2"),
+            reqwest::Version::HTTP_3 => Some("3"),
+            _ => None,
+        };
+        let headers = response.headers().clone();
+        let body = response.text().await?;
+        Ok(RawResponse {
+            status,
+            headers,
+            body,
+            http_version,
+        })
     }
 
     async fn post(&self, body: Value) -> Result<Value, ProviderError> {

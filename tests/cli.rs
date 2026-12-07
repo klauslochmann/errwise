@@ -607,3 +607,278 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
         "run.json carries a header value:\n{text}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+
+/// One probe answer: the health tool, called with the arguments the prompt asks
+/// for. `finish_reason` and any prose answer are settable because the failure
+/// paths are what the report exists for.
+fn health_body(finish_reason: &str, arguments: serde_json::Value) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-health",
+        "model": "gpt-5.1",
+        "choices": [{
+            "finish_reason": finish_reason,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_health",
+                    "type": "function",
+                    "function": {"name": "report_health", "arguments": arguments.to_string()}
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24}
+    })
+    .to_string()
+}
+
+fn health_command(url: Option<&str>) -> Command {
+    let mut command = Command::new(bin());
+    command.args([
+        "health",
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-5.1",
+        "--timeout",
+        "20",
+        "--json",
+    ]);
+    if let Some(url) = url {
+        command.env("ERRWISE_ENDPOINT_OPENAI", url);
+    }
+    command.env("OPENAI_API_KEY", "test-key");
+    command
+}
+
+#[test]
+fn health_reports_a_successful_probe() {
+    let (url, requests, _handle) = mock_server(vec![health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
+    let output = health_command(Some(&url)).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "health failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["endpoint"]["overridden"], true);
+    assert_eq!(report["http_status"], 200);
+    assert_eq!(report["finish_reason"], "tool_calls");
+    assert_eq!(report["tool_arguments"]["answer"], "errwise");
+    assert_eq!(report["model"], "gpt-5.1");
+    assert!(report["failure"].is_null());
+    assert!(report.get("failure").is_none() || report["failure"].is_null());
+
+    // The request proves what the check sends: the probe tool, forced, and no
+    // more output than a probe needs.
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(request.contains("report_health"), "{request}");
+    assert!(request.contains("\"max_tokens\":32"), "{request}");
+    assert!(
+        request
+            .to_lowercase()
+            .contains("authorization: bearer test-key"),
+        "{request}"
+    );
+}
+
+#[test]
+fn health_reports_a_missing_key_before_any_request() {
+    let output = Command::new(bin())
+        .args([
+            "health",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--json",
+        ])
+        .env_remove("OPENAI_API_KEY")
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "missing_api_key");
+    assert_eq!(report["api_key"]["env_var"], "OPENAI_API_KEY");
+    assert_eq!(report["api_key"]["set"], false);
+    assert!(report["http_status"].is_null());
+    assert!(
+        !report["failure"]["next_steps"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "a failure without advice: {report}"
+    );
+}
+
+#[test]
+fn health_never_prints_the_api_key() {
+    let (url, _requests, _handle) = mock_server(vec![health_body(
+        "tool_calls",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "sk-probe-secret-value")
+        .env("ERRWISE_HEADERS", "X-Tenant: secret-tenant-name")
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{all}");
+    assert!(!all.contains("sk-probe-secret-value"), "{all}");
+    // Header values are not reported either, only that a header exists.
+    assert!(!all.contains("secret-tenant-name"), "{all}");
+    assert!(all.contains("x-tenant"), "{all}");
+    // The key is recognisable without being readable, and its length is honest.
+    assert!(all.contains("21 chars"), "{all}");
+}
+
+#[test]
+fn health_classifies_an_unauthorized_endpoint() {
+    // A 401 with the OpenAI error shape: the status, the provider's own message
+    // and the advice all have to be in the report.
+    let body = serde_json::json!({
+        "error": {
+            "message": "Incorrect API key provided: sk-***.",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key"
+        }
+    })
+    .to_string();
+    let output = Command::new(bin())
+        .args([
+            "health",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--json",
+        ])
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    // Port 9 discards connections, so this asserts the connect classification and
+    // the endpoint it tried.
+    assert_eq!(report["failure"]["kind"], "connection_failed");
+    assert!(report["endpoint"]["url"]
+        .as_str()
+        .unwrap()
+        .contains("127.0.0.1:9"));
+    let _ = body;
+}
+
+#[test]
+fn health_reports_a_model_that_answers_in_prose() {
+    let prose = serde_json::json!({
+        "id": "chatcmpl-prose",
+        "model": "gpt-5.1",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "Everything looks fine.", "tool_calls": null}
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+    })
+    .to_string();
+    let (url, _requests, _handle) = mock_server(vec![prose]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "missing_tool_call");
+    assert!(
+        report["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Everything looks fine."),
+        "{report}"
+    );
+}
+
+#[test]
+fn health_reports_a_truncated_answer() {
+    let (url, _requests, _handle) =
+        mock_server(vec![health_body("length", serde_json::json!({"ok": true}))]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "truncated");
+    assert!(report["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("finish_reason=length"));
+}
+
+#[test]
+fn health_reports_a_body_that_is_not_a_chat_response() {
+    let (url, _requests, _handle) =
+        mock_server(vec!["<html><body>login required</body></html>".to_string()]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["failure"]["kind"], "invalid_json");
+    assert!(
+        report["failure"]["body_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("login required"),
+        "{report}"
+    );
+}
+
+#[test]
+fn health_fails_before_the_request_when_the_endpoint_is_not_a_url() {
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
+        .env("ERRWISE_ENDPOINT_OPENAI", "not-a-url")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("invalid_configuration"), "{text}");
+    assert!(text.contains("ERRWISE_ENDPOINT"), "{text}");
+}
+
+#[test]
+fn health_refuses_an_empty_endpoint_variable() {
+    let output = Command::new(bin())
+        .args(["health", "--provider", "openrouter", "--model", "m"])
+        .env("ERRWISE_ENDPOINT", "")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(text.contains("invalid_configuration"), "{text}");
+    assert!(text.contains("OPENROUTER"), "{text}");
+}

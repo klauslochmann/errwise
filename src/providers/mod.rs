@@ -3,7 +3,7 @@ mod openrouter;
 
 #[cfg(test)]
 pub(crate) use openai::looks_truncated_for_test;
-pub use openai::OpenAiCompatible;
+pub use openai::{OpenAiCompatible, RawResponse};
 
 use std::fmt;
 use std::time::Duration;
