@@ -411,6 +411,24 @@ impl ProviderKind {
         }
     }
 
+    /// Endpoint override for this provider only. Takes precedence over the
+    /// generic override in `providers::ENDPOINT_ENV`.
+    pub fn endpoint_env(self) -> &'static str {
+        match self {
+            Self::Openai => "ERRWISE_ENDPOINT_OPENAI",
+            Self::Openrouter => "ERRWISE_ENDPOINT_OPENROUTER",
+        }
+    }
+
+    /// Extra request headers for this provider only. Takes precedence over the
+    /// generic variable in `providers::HEADERS_ENV` for the same header name.
+    pub fn headers_env(self) -> &'static str {
+        match self {
+            Self::Openai => "ERRWISE_HEADERS_OPENAI",
+            Self::Openrouter => "ERRWISE_HEADERS_OPENROUTER",
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Openai => "openai",

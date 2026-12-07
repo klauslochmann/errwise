@@ -141,12 +141,42 @@ Artifacts are written to `.errwise/` by default:
 - `findings.jsonl`: one flat scored finding per line,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
-  hashes and reproducibility metadata,
+  hashes, the provider endpoint and the names of extra headers, plus
+  reproducibility metadata,
 - `coverage.json`: reviewed and skipped files in repository mode,
 - `baseline-diff.json`: baseline comparison, when configured,
 - `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
 - `units/unit-NNN/rounds.jsonl`: one JSON object per round, appended live while
   the unit runs.
+
+### Endpoint and extra headers
+
+Two environment variables point a run at something other than the provider's
+public API — a gateway, a proxy, an Azure-style deployment URL or a local mock
+server — and add request headers on the way:
+
+```sh
+export ERRWISE_ENDPOINT=https://gateway.example/v1/chat/completions
+export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
+```
+
+- `ERRWISE_ENDPOINT` applies to every provider.
+  `ERRWISE_ENDPOINT_OPENAI` and `ERRWISE_ENDPOINT_OPENROUTER` apply to one
+  provider each. Precedence: provider-specific, then generic, then the built-in
+  default.
+- `ERRWISE_HEADERS` is a `;`-separated list of `Name: value` pairs. The first
+  colon separates name from value, so a value may contain colons. The same
+  variables exist per provider: `ERRWISE_HEADERS_OPENAI`,
+  `ERRWISE_HEADERS_OPENROUTER`. For the same header name the provider-specific
+  value wins.
+- The headers are sent with every call of the run, including the deduplication
+  calls. An `Authorization` header set this way replaces the bearer token built
+  from the API key variable, so a gateway can use its own credential format.
+- A URL that is empty, unparsable or not `http`/`https` fails before the first
+  request, as does a malformed header list or an empty header value. Exit code
+  `2`, like any other configuration error.
+- `run.json` records the endpoint actually used, whether it was overridden, and
+  the header *names*. Header values are never written: they may be credentials.
 
 ## Errwise gym
 

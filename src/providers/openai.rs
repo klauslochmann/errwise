@@ -2,11 +2,12 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    api_key, build_request_for, build_review_request_for_profile, endpoint, extract_tool_payload,
-    http_client, Completion, ProviderError, ReviewProfile, ReviewProvider, ReviewScope,
-    SamplingOptions, ToolContract,
+    api_key, build_request_for, build_review_request_for_profile, endpoint_record, extra_headers,
+    extract_tool_payload, http_client_for, Completion, ProviderEndpoint, ProviderError,
+    ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
 };
 use crate::model::ProviderKind;
+use reqwest::header::HeaderMap;
 
 /// Heuristic: a JSON body that does not parse and does not end like a completed
 /// object (no closing brace, or an unterminated string) is a cut-off response
@@ -44,6 +45,12 @@ pub(crate) fn looks_truncated_for_test(body: &str) -> bool {
 pub struct OpenAiCompatible {
     http: reqwest::Client,
     endpoint: String,
+    /// Endpoint and header-name record of this client, for `run.json`. Header
+    /// *values* are deliberately not part of it.
+    endpoint_record: ProviderEndpoint,
+    /// The extra headers themselves, so `post_raw` can tell whether the caller
+    /// supplied their own `Authorization`. Values never leave this struct.
+    extra_headers: HeaderMap,
     api_key: String,
     model: String,
     kind: ProviderKind,
@@ -52,14 +59,23 @@ pub struct OpenAiCompatible {
 
 impl OpenAiCompatible {
     pub fn new(kind: ProviderKind, model: String, sampling: SamplingOptions) -> Result<Self> {
+        let endpoint_record = endpoint_record(kind)?;
         Ok(Self {
-            http: http_client()?,
-            endpoint: endpoint(kind),
+            http: http_client_for(kind)?,
+            endpoint: endpoint_record.url.clone(),
+            endpoint_record,
+            extra_headers: extra_headers(kind)?,
             api_key: api_key(kind)?,
             model,
             kind,
             sampling,
         })
+    }
+
+    /// Where this client sends its requests and which extra headers it will
+    /// carry. Used to record a run; never exposes a header value.
+    pub fn endpoint_record(&self) -> &ProviderEndpoint {
+        &self.endpoint_record
     }
 
     /// Run one call under an arbitrary tool contract. The same transport, key
@@ -151,11 +167,17 @@ impl OpenAiCompatible {
     }
 
     async fn post_raw(&self, body: Value) -> Result<(reqwest::StatusCode, String), ProviderError> {
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
-            .json(&body)
+        let mut request = self.http.post(&self.endpoint).json(&body);
+        // The bearer token is the normal case. When the environment already
+        // supplies an `Authorization` header, that one wins: a gateway may
+        // expect a different credential format than a plain bearer token.
+        if !self
+            .extra_headers
+            .contains_key(reqwest::header::AUTHORIZATION)
+        {
+            request = request.bearer_auth(&self.api_key);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
@@ -219,6 +241,10 @@ impl ReviewProvider for OpenAiCompatible {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn endpoint_record(&self) -> Option<&ProviderEndpoint> {
+        Some(&self.endpoint_record)
     }
 }
 

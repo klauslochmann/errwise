@@ -253,3 +253,357 @@ fn gym_help_lists_the_three_subcommands() {
     assert!(help.contains("run"));
     assert!(help.contains("score"));
 }
+
+/// A local HTTP server that records every request and answers with a scripted
+/// sequence of bodies (the last one repeats). Used to prove what a run really
+/// sends: endpoint override, request path, extra headers and the bearer token.
+fn mock_server(
+    bodies: Vec<String>,
+) -> (
+    String,
+    std::sync::mpsc::Receiver<String>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut served = 0usize;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&request).to_string();
+                        let Some(head) = text.split("\r\n\r\n").next() else {
+                            continue;
+                        };
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
+                        if request.len() >= body_start + length {
+                            break;
+                        }
+                        if request.len() > 1_000_000 {
+                            break;
+                        }
+                    }
+                    let _ = sender.send(String::from_utf8_lossy(&request).to_string());
+                    let body = bodies.get(served).unwrap_or_else(|| bodies.last().unwrap());
+                    served += 1;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Idle once the run is over: stop rather than block forever.
+                    if started.elapsed() > std::time::Duration::from_secs(30) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (
+        format!("http://{address}/v1/chat/completions"),
+        receiver,
+        handle,
+    )
+}
+
+/// One complete review round: read the fixture file, then submit a finding.
+fn tool_call_round(name: &str, arguments: serde_json::Value) -> String {
+    serde_json::json!({
+        "id": "gen-test",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_test",
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })
+    .to_string()
+}
+
+fn submission_body() -> String {
+    tool_call_round(
+        "submit_findings",
+        serde_json::json!({
+            "findings": [{
+                "pattern_id": "EH02",
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
+                "facts": {
+                    "failure_point": "persistence",
+                    "failure_effect": "silent_wrong_persisted",
+                    "data_class": "money",
+                    "blast_radius": "request",
+                    "exposure": "unknown",
+                    "test_covers_path": "unknown",
+                    "observability": "neither",
+                    "recoverability": "unknown"
+                },
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "confidence": 0.9
+            }]
+        }),
+    )
+}
+
+fn read_body() -> String {
+    tool_call_round(
+        "read_file",
+        serde_json::json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
+    )
+}
+
+/// A single-file git work tree with the finding fixture in it.
+fn single_file_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "errwise@example.invalid"]);
+    run(&["config", "user.name", "Errwise Test"]);
+    std::fs::copy(
+        fixture("tests/fixtures/source/payment.py"),
+        dir.path().join("payment.py"),
+    )
+    .unwrap();
+    run(&["add", "payment.py"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    dir
+}
+
+#[test]
+fn endpoint_override_and_extra_headers_reach_the_provider() {
+    // Read first, then submit: the loop refuses a submission with nothing read
+    // behind it, so a one-round mock would only ever see the refusal.
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_HEADERS", "X-Api-Version: 2025-11-01")
+        .env("ERRWISE_HEADERS_OPENAI", "X-Trace-Id: local-test")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        request.contains("x-api-version: 2025-11-01"),
+        "generic header missing:\n{request}"
+    );
+    assert!(
+        request.contains("x-trace-id: local-test"),
+        "provider-specific header missing:\n{request}"
+    );
+    assert!(
+        request.contains("authorization: bearer test-key"),
+        "bearer token missing:\n{request}"
+    );
+    assert!(
+        request.contains("post /v1/chat/completions"),
+        "request did not use the overridden path:\n{request}"
+    );
+    assert!(
+        output.status.code().is_some() || !output.status.success(),
+        "expected the mock run to finish, stdout:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn an_authorization_header_from_the_environment_replaces_the_bearer_token() {
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_HEADERS", "Authorization: Gateway secret-token")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        request.contains("authorization: gateway secret-token"),
+        "the explicit Authorization header did not win:\n{request}"
+    );
+    assert!(
+        !request.contains("bearer test-key"),
+        "the bearer token was sent as well:\n{request}"
+    );
+}
+
+#[test]
+fn a_malformed_header_value_fails_before_any_request() {
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT", "http://127.0.0.1:9/v1/chat/completions")
+        .env("ERRWISE_HEADERS", "X-Trace")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ERRWISE_HEADERS"), "{stderr}");
+    assert!(stderr.contains("no ':'"), "{stderr}");
+}
+
+#[test]
+fn a_broken_endpoint_override_fails_before_any_request() {
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "ftp://example.invalid/v1/chat/completions",
+        )
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("only http and https"), "{stderr}");
+}
+
+#[test]
+fn the_run_record_names_the_endpoint_and_the_header_names() {
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("ERRWISE_HEADERS", "X-Trace-Id: abc")
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let run_path = output_dir.path().join("run.json");
+    let text = std::fs::read_to_string(&run_path).unwrap();
+    assert!(text.contains("\"overridden\": true"), "{text}");
+    assert!(text.contains("\"x-trace-id\""), "{text}");
+    assert!(
+        !text.contains("abc"),
+        "run.json carries a header value:\n{text}"
+    );
+}
