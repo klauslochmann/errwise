@@ -52,6 +52,14 @@ inputs:
     description: Independent reviews to merge; 1 is the cheapest
     required: false
     default: "3"
+  refute:
+    description: Counter-check blocking findings before reporting (blocking or off)
+    required: false
+    default: blocking
+  refute-model:
+    description: Optional model for the counter-check; defaults to the review model
+    required: false
+    default: ""
   output:
     description: Artifact output directory
     required: false
@@ -165,16 +173,20 @@ runs:
         INPUT_MAX_FILE_BYTES: ${{ inputs.max-file-bytes }}
         INPUT_CONTEXT_LINES: ${{ inputs.context-lines }}
         INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_REFUTE: ${{ inputs.refute }}
+        INPUT_REFUTE_MODEL: ${{ inputs.refute-model }}
       run: |
         set -uo pipefail
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
         case "$INPUT_PROVIDER" in openai|openrouter) ;; *) echo "provider must be openai or openrouter" >&2; exit 2 ;; esac
         case "$INPUT_SCOPE" in error-handling|reliability|all) ;; *) echo "scope must be error-handling, reliability or all" >&2; exit 2 ;; esac
+        case "$INPUT_REFUTE" in blocking|off) ;; *) echo "refute must be blocking or off" >&2; exit 2 ;; esac
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
           --scope "$INPUT_SCOPE" --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
           --max-units "$INPUT_MAX_UNITS" --max-unit-chars "$INPUT_MAX_UNIT_CHARS"
           --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES"
-          --runs "$INPUT_RUNS")
+          --runs "$INPUT_RUNS" --refute "$INPUT_REFUTE")
+        [[ -z "$INPUT_REFUTE_MODEL" ]] || args+=(--refute-model "$INPUT_REFUTE_MODEL")
         if [[ "$INPUT_MODE" == "diff" ]]; then
           args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")
         fi
