@@ -1,5 +1,5 @@
 policy: error-handling-and-reliability
-version: 0.2.0
+version: 0.3.0
 priorities: [P0, P1, P2, P3]
 unknown_rule: P2-unverified
 
@@ -135,6 +135,28 @@ rules:
           not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
     then: P2
     because: The failure path is observed and covered by a test
+
+  # The middle band: a real defect with a concrete effect, but without the
+  # gates the P0/P1 rules above require — no external exposure, no material
+  # data class, no service-wide blast radius. That is the shape of a local
+  # tool rather than a networked service, and without this rule those findings
+  # fell through to eh-r99 and were reported as non-blocking P2. It must stay
+  # after eh-r05/eh-r06 so an observed, tested path still downgrades, and
+  # before eh-r99 so it stops being the default.
+  #
+  # `degraded_only` is deliberately absent: eh-r06 treats it as the weakest
+  # effect and grades a tested, observed path P3, so promoting it to blocking
+  # P1 here would contradict that. `unknown` is absent too — it is not
+  # evidence, and the decisive-fact downgrade below turns it into P2-unverified.
+  - id: eh-r11
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: failure_effect
+          in: [crash, hang, silent_wrong_value, silent_wrong_persisted, data_loss, partial_write, auth_bypass, leak]
+    then: P1
+    because: Concrete error-handling failure without external exposure or a material data class
+    decisive_facts: [failure_effect]
 
   - id: eh-r99
     when:

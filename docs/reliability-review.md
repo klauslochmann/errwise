@@ -121,7 +121,7 @@ IDs.
 
 The pattern is not a severity. The rules live in the `reliability` scope
 (policy `reliability` v0.1.0, RE rules only) and in the `all` scope (policy
-`error-handling-and-reliability` v0.2.0, both vocabularies):
+`error-handling-and-reliability` v0.3.0, both vocabularies):
 
 | Rule | Pattern | P1 only when | Otherwise |
 |---|---|---|---|

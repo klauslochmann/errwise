@@ -22,7 +22,7 @@ fn policy_check_uses_builtin() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("7 rules"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("8 rules"));
 }
 
 #[test]
@@ -93,13 +93,13 @@ fn score_works_without_an_api_key() {
         ])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Exit 1 is the blocking signal, not a failure to score: the artifacts are
+    // written either way. `--fail-on P0,P1` is the default and the fixture is a
+    // middle-band P1, so a blocking run is the expected outcome here.
+    assert_eq!(output.status.code(), Some(1));
     let scored = std::fs::read_to_string(dir.path().join("findings.scored.json")).unwrap();
-    assert!(scored.contains("\"priority\": \"P2\""));
+    assert!(scored.contains("\"priority\": \"P1\""));
+    assert!(scored.contains("\"matched_rule\": \"eh-r11\""));
     assert!(dir.path().join("results.sarif").is_file());
     assert!(dir.path().join("review.md").is_file());
 }

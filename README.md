@@ -390,12 +390,12 @@ policy together, so a run cannot ask for reliability findings and then validate
 or score them with the error-handling contract.
 
 - `error-handling` (default): EH01–EH12 with the pre-scope prompt and policy
-  v0.1.0. Pattern IDs, policy rules and finding fingerprints stay
+  v0.2.0. Pattern IDs, policy rules and finding fingerprints stay
   `path:pattern:line_start-line_end`; the run-level input fingerprint is scoped
   and is not comparable across scope profiles.
 - `reliability`: RE13–RE16 only, with its own prompt and policy v0.1.0. The
   EH-specific rules are not part of this profile.
-- `all`: both vocabularies in one prompt, with the combined policy v0.2.0. Its
+- `all`: both vocabularies in one prompt, with the combined policy v0.3.0. Its
   generic EH rules are explicitly bounded to EH01–EH12 so they cannot preempt
   the RE rules.
 
@@ -539,8 +539,8 @@ errwise policy check policy.yaml
 ```
 
 `show-builtin` prints the policy of the selected scope (`--scope`, default
-`error-handling`): `error-handling` v0.1.0, `reliability` v0.1.0 or the combined
-`all` v0.2.0. Pass a policy to a review with `--policy policy.yaml`; without it,
+`error-handling`): `error-handling` v0.2.0, `reliability` v0.1.0 or the combined
+`all` v0.3.0. Pass a policy to a review with `--policy policy.yaml`; without it,
 the scope's built-in policy applies. Rules are ordered and use
 `all`, `any`, `pattern_id`, fact comparisons and `any_other`; unknown fields are
 rejected. An example is in
@@ -550,8 +550,10 @@ Priorities by intent:
 
 - P0: externally reachable data/integrity damage, or material partial writes,
 - P1: silent failures, recoverable failures escalating to a larger outage, or
-  material retry/timeout/boundedness/concurrency defects,
-- P2: default, unverified, or tested-and-observed paths,
+  material retry/timeout/boundedness/concurrency defects, or a concrete
+  error-handling defect without external exposure or a material data class
+  (rule `eh-r11`, the middle band),
+- P2: unverified, or tested-and-observed paths,
 - P3: logged or propagated diagnostic findings.
 
 A policy change is a review-policy change: version it and test it.
@@ -728,6 +730,15 @@ assign P1 only when facts support material impact (for example money or
 business-critical data for a repeated charge, or service/system blast radius
 for unbounded growth). All other cases fall through to the deterministic P2
 default. The model still never assigns severity.
+
+`eh-r11` (the middle band, `error-handling` and `all` scopes) covers the
+concrete defects that the P0 rules reject because their gates are cut for a
+networked service — no external exposure, no money or business-critical data
+class, no service-wide blast radius — which is the shape of a local tool. It
+grades them P1, so they block under the default `--fail-on P0,P1` instead of
+being filed as a quiet P2. `degraded_only` and `unknown` effects are excluded:
+the first is the weakest effect and `eh-r06` already grades it P3 when the path
+is tested and observed, the second is not evidence.
 
 ### Sources and how they were used
 
