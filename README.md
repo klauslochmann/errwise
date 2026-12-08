@@ -2,11 +2,12 @@
 
 **LLM observations. Deterministic priorities.**
 
-Errwise is a CI-friendly review CLI for error-handling and reliability defects.
-It reviews pull-request diffs or whole repositories using OpenAI or OpenRouter.
-The model extracts findings and evidence; a versioned policy assigns P0–P3 in
-deterministic Rust code. Results are written as Markdown, JSON and SARIF, with
-CI-friendly exit codes. GitHub Copilot and MCP are not required.
+Errwise is an AI review agent and CI-friendly CLI for error-handling and
+reliability defects. It reviews pull-request diffs or whole repositories using
+OpenAI or OpenRouter: the agent reads the code with tools and extracts findings
+and evidence, while a versioned policy assigns P0–P3 in deterministic Rust
+code. Results are written as Markdown, JSON and SARIF, with CI-friendly exit
+codes. GitHub Copilot and MCP are not required.
 
 > **Early technical preview:** v0.2.0 is the second release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
