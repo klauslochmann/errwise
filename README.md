@@ -415,6 +415,48 @@ about RE13–RE16, and findings from the other vocabulary cannot be validated or
 scored through it. A diff with no relevant mechanism can legitimately return an
 empty result; that is a scoped answer, not a failed review.
 
+### Extending the prompt
+
+`--extend-prompt FILE` appends the file's text to the built-in prompt of the
+selected scope. It is for rules the built-in prompt cannot know: the idioms of
+a language the model keeps missing, or a project convention that turns a
+pattern into a defect.
+
+```bash
+cat > rules.md <<'EOF'
+Rust-specific review rules:
+- A `?` on a poisoned `Mutex::lock` is EH02 (swallowed error), not EH07.
+- `unwrap()` on a `JoinHandle` from a worker pool is EH06 (missing handler).
+EOF
+errwise review diff --scope error-handling --extend-prompt rules.md
+```
+
+The extension adds to the prompt, it does not replace it. The built-in prompt
+is sent first and stays in force, so the pattern vocabulary, the evidence rules
+and the submission tool contract cannot be removed — a run cannot be talked out
+of quoting a real line, or into a pattern outside its scope. The extension is
+appended verbatim after it, and a marker line separates the two.
+
+Cost and reproducibility:
+
+- The extension is a normal prompt token cost and is billed on every review
+  call in the unit. Keep it short; the cap is 256 KiB and a file past it is
+  refused.
+- `run.json` records `prompt_id` as `<scope>+ext` and a `prompt_extension`
+  object with the file path and its own digest, so a run says which rules it
+  used and can be repeated from the same file. The digest covers the
+  whitespace-normalised text.
+- `agentic_prompt_sha256` stays the digest of everything that was sent, so an
+  extended run never shares a prompt digest with the built-in run of the same
+  scope. Comparing the two is the point.
+- A missing, unreadable, empty, non-UTF-8 or oversized file fails the run with
+  exit code 2 before the first model call. Reviewing without the rules you
+  asked for would be worse than not reviewing at all.
+
+`--extend-prompt` is available on `review diff`, `review repo` and
+`gym run`, so a language-specific rule can be measured against the
+known-answer corpus instead of only being trusted.
+
 ## Deterministic priorities, not deterministic detection
 
 The model returns only:

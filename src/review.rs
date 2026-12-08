@@ -15,7 +15,7 @@ use crate::policy::Policy;
 use crate::providers::{
     ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
 };
-use crate::scope::{ReviewProfile, ReviewScope};
+use crate::scope::{ReviewProfile, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 
@@ -43,6 +43,9 @@ pub struct ReviewOptions {
     /// Which prompt/schema/policy profile this run uses. `None` means the
     /// stable default (`error-handling`); `Some` is an explicit user choice.
     pub scope: Option<ReviewScope>,
+    /// Optional prompt extension appended after the built-in prompt of the
+    /// scope. Used for language-specific or project-specific review rules.
+    pub extend_prompt: Option<PathBuf>,
     pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub baseline_path: Option<PathBuf>,
@@ -150,8 +153,15 @@ pub struct RunEnvironment {
     #[serde(default)]
     pub prompt_id: String,
     /// Digest of the review system prompt. A run has to record which prompt it
-    /// sent, because the prompt is part of the experiment.
+    /// sent, because the prompt is part of the experiment. With
+    /// `--extend-prompt` this is the digest of the built-in prompt *and* the
+    /// extension, in the order they were sent.
     pub agentic_prompt_sha256: String,
+    /// Where the user's prompt extension came from, and its own digest, so a
+    /// run that added review rules says which ones and can be repeated from the
+    /// same file. `None` for a run that sent the built-in prompt verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_extension: Option<PromptExtensionRecord>,
     pub policy_sha256: String,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
@@ -161,6 +171,17 @@ pub struct RunEnvironment {
     pub provider_endpoint: Option<ProviderEndpoint>,
     pub started_at: String,
     pub finished_at: String,
+}
+
+/// The user's prompt extension as recorded in `run.json`.
+///
+/// The path is recorded for reproducibility and the digest so two runs can be
+/// compared without keeping the file. The text itself is not copied into the
+/// artifact: it may be long, and the file it came from is the source of truth.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptExtensionRecord {
+    pub path: String,
+    pub sha256: String,
 }
 
 fn default_scope_name() -> String {
@@ -439,6 +460,10 @@ impl<'a> Reviewer<'a> {
         started_wall: std::time::SystemTime,
     ) -> Result<ReviewOutcome> {
         let profile = options.scope.unwrap_or_default().profile();
+        // The prompt is resolved once, here: the built-in one plus the user's
+        // extension, if any. Everything that sends or hashes a prompt uses this
+        // value, so what a run records is what it sent.
+        let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
         let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
@@ -591,7 +616,7 @@ impl<'a> Reviewer<'a> {
                 unit.inventory.len()
             );
             let result = self
-                .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options)
+                .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options, &prompt)
                 .await;
             let (mut attempts, unit_usage, unit_models) = match &result {
                 Ok(success) => (
@@ -787,7 +812,7 @@ impl<'a> Reviewer<'a> {
             &raw,
             &policy,
             "errwise-agentic-input-v3",
-            profile.schema,
+            prompt.schema(),
         )?;
         let baseline_diff = match &options.baseline_path {
             Some(path) if path.is_file() => {
@@ -837,10 +862,17 @@ impl<'a> Reviewer<'a> {
             max_steps: options.max_steps,
             compact_at_tokens: round::COMPACT_AT_TOKENS,
             scope: profile.scope.as_str().into(),
-            prompt_id: profile.prompt_id.into(),
+            prompt_id: prompt.id.clone(),
             policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
-            schema_sha256: format!("sha256:{}", sha256_hex(profile.schema.as_bytes())),
-            agentic_prompt_sha256: format!("sha256:{}", sha256_hex(profile.prompt.as_bytes())),
+            schema_sha256: format!("sha256:{}", sha256_hex(prompt.schema().as_bytes())),
+            agentic_prompt_sha256: format!("sha256:{}", sha256_hex(prompt.text.as_bytes())),
+            prompt_extension: prompt
+                .extension_path
+                .as_ref()
+                .map(|path| PromptExtensionRecord {
+                    path: path.display().to_string(),
+                    sha256: prompt.extension_sha256.clone().unwrap_or_default(),
+                }),
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -921,13 +953,13 @@ impl<'a> Reviewer<'a> {
         source: &dyn Source,
         diff_scope: Option<&DiffScope>,
         options: &ReviewOptions,
+        prompt: &ReviewPrompt,
     ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
         let trace = options
             .output_dir
             .join("units")
             .join(format!("unit-{:03}", unit.id))
             .join("rounds.jsonl");
-        let profile = options.scope.unwrap_or_default().profile();
         round::submit_unit(
             self.provider,
             unit,
@@ -936,7 +968,7 @@ impl<'a> Reviewer<'a> {
             options.max_repairs,
             options.max_steps,
             Some(trace),
-            &profile,
+            prompt,
         )
         .await
     }
@@ -1601,6 +1633,7 @@ mod tests {
             repo: repo.to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
+            extend_prompt: None,
             policy_path: None,
             output_dir: output.to_path_buf(),
             baseline_path: None,
@@ -2226,6 +2259,7 @@ mod tests {
             repo: repo.path().to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
+            extend_prompt: None,
             policy_path: None,
             output_dir: output.path().to_path_buf(),
             baseline_path: None,
@@ -2254,6 +2288,141 @@ mod tests {
         assert_eq!(on_disk.model, "deepseek/deepseek-v4.1-flash");
         assert_eq!(on_disk.findings, 1);
     }
+    #[tokio::test]
+    async fn an_extended_prompt_reaches_the_model_and_the_run_record() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let extension_dir = tempfile::tempdir().unwrap();
+        let extension_path = extension_dir.path().join("rules.md");
+        let rule = "Extra rule: in Rust, a `?` on a poisoned Mutex must be reported as EH02.";
+        std::fs::write(&extension_path, rule).unwrap();
+
+        let provider = ScriptedProvider::new(vec![Ok(tool_round(
+            crate::providers::TOOL_NAME,
+            valid_payload(),
+        ))]);
+        let options = ReviewOptions {
+            extend_prompt: Some(extension_path.clone()),
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+
+        // The extension was really sent, and after the built-in prompt: the
+        // system message is the first message and carries both.
+        let messages = provider.messages.lock().unwrap();
+        let system = messages[0][0]["content"].as_str().unwrap().to_string();
+        assert!(
+            system.contains("EH01..EH12 only"),
+            "built-in prompt missing"
+        );
+        assert!(system.contains(rule), "extension not sent");
+        assert!(
+            system.find("EH01..EH12 only").unwrap() < system.find(rule).unwrap(),
+            "the built-in prompt must come first"
+        );
+        drop(messages);
+
+        // The run record names the prompt generation, hashes what was sent, and
+        // points at the file it came from.
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["prompt_id"], "error-handling-v1+ext");
+        assert_eq!(
+            record["agentic_prompt_sha256"],
+            outcome.run.environment.agentic_prompt_sha256
+        );
+        let extension = &record["prompt_extension"];
+        assert_eq!(
+            extension["path"].as_str().unwrap(),
+            extension_path.display().to_string()
+        );
+        assert!(extension["sha256"].as_str().unwrap().starts_with("sha256:"));
+    }
+
+    #[tokio::test]
+    async fn an_extended_run_is_not_confused_with_a_builtin_one() {
+        // Two runs over the same repository: one built-in, one extended. They
+        // must differ in prompt id and prompt digest, and agree on everything
+        // else, so a comparison can tell which rules produced the findings.
+        let repo = test_repo();
+        let extension_dir = tempfile::tempdir().unwrap();
+        let extension_path = extension_dir.path().join("rules.md");
+        std::fs::write(
+            &extension_path,
+            "Extra rule: report unwrap on a lock as EH07.",
+        )
+        .unwrap();
+
+        let plain_output = tempfile::tempdir().unwrap();
+        let plain_provider = ScriptedProvider::new(vec![Ok(tool_round(
+            crate::providers::TOOL_NAME,
+            valid_payload(),
+        ))]);
+        let plain = Reviewer::new(&plain_provider)
+            .run(&test_options(repo.path(), plain_output.path()))
+            .await
+            .unwrap();
+
+        let extended_output = tempfile::tempdir().unwrap();
+        let extended_provider = ScriptedProvider::new(vec![Ok(tool_round(
+            crate::providers::TOOL_NAME,
+            valid_payload(),
+        ))]);
+        let extended = Reviewer::new(&extended_provider)
+            .run(&ReviewOptions {
+                extend_prompt: Some(extension_path.clone()),
+                ..test_options(repo.path(), extended_output.path())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(plain.run.environment.prompt_id, "error-handling-v1");
+        assert_eq!(extended.run.environment.prompt_id, "error-handling-v1+ext");
+        assert_ne!(
+            plain.run.environment.agentic_prompt_sha256,
+            extended.run.environment.agentic_prompt_sha256
+        );
+        assert!(plain.run.environment.prompt_extension.is_none());
+        assert!(extended.run.environment.prompt_extension.is_some());
+        // The scope, schema and policy are untouched by the extension.
+        assert_eq!(plain.run.environment.scope, extended.run.environment.scope);
+        assert_eq!(
+            plain.run.environment.schema_sha256,
+            extended.run.environment.schema_sha256
+        );
+        assert_eq!(
+            plain.run.environment.policy_sha256,
+            extended.run.environment.policy_sha256
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_extension_fails_the_run_before_any_model_call() {
+        // A missing extension file must not silently review without the rules
+        // the user asked for.
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let missing = std::env::temp_dir().join("errwise-no-such-extension-file.md");
+        let _ = std::fs::remove_file(&missing);
+        let provider = ScriptedProvider::new(vec![Ok(tool_round(
+            crate::providers::TOOL_NAME,
+            valid_payload(),
+        ))]);
+        let result = Reviewer::new(&provider)
+            .run(&ReviewOptions {
+                extend_prompt: Some(missing),
+                ..test_options(repo.path(), output.path())
+            })
+            .await;
+        let error = match result {
+            Ok(_) => panic!("expected the run to fail"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("read prompt extension"));
+        assert_eq!(provider.round_count(), 0, "no model call may happen");
+    }
+
     /// One round that calls `name` with `arguments`.
     fn tool_round(name: &str, arguments: Value) -> crate::providers::Completion {
         crate::providers::Completion {
