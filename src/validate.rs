@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::model::{Finding, ReviewInput};
+use crate::model::{Evidence, Finding, ReviewInput};
 use crate::source::{safe_relative_path, Source, WorktreeSource};
 
 pub const FINDING_SCHEMA: &str = include_str!("../schemas/findings.schema.json");
@@ -11,6 +11,7 @@ pub const RELIABILITY_FINDING_SCHEMA: &str =
     include_str!("../schemas/findings-reliability.schema.json");
 pub const ALL_FINDING_SCHEMA: &str = include_str!("../schemas/findings-all.schema.json");
 pub const DEDUP_SCHEMA: &str = include_str!("../schemas/dedup.schema.json");
+pub const REFUTATION_SCHEMA: &str = include_str!("../schemas/refutation.schema.json");
 
 /// Validate a value against an embedded JSON schema and return the violations
 /// as human-readable strings. Shared by the finding submission and the dedup
@@ -38,6 +39,10 @@ pub fn schema_errors_for(schema_text: &str, value: &Value) -> Result<Vec<String>
 
 pub fn dedup_schema_errors(value: &Value) -> Result<Vec<String>> {
     schema_violations(DEDUP_SCHEMA, value)
+}
+
+pub fn refutation_schema_errors(value: &Value) -> Result<Vec<String>> {
+    schema_violations(REFUTATION_SCHEMA, value)
 }
 
 pub fn semantic_errors(
@@ -85,36 +90,58 @@ pub fn semantic_errors_with_source(
         }
         for (evidence_index, evidence) in finding.evidence.iter().enumerate() {
             let evidence_prefix = format!("{prefix}.evidence[{evidence_index}]");
-            if evidence.line == 0 {
-                errors.push(format!("{evidence_prefix}: line must be >= 1"));
-                continue;
-            }
-            if evidence.quote.is_empty() {
-                errors.push(format!("{evidence_prefix}: quote must not be empty"));
-            }
-            let Some(lines) = read_lines(source, &evidence.path) else {
-                errors.push(format!(
-                    "{evidence_prefix}: file {:?} does not exist or is not readable",
-                    evidence.path
-                ));
-                continue;
-            };
-            let Some(actual) = lines.get(evidence.line - 1) else {
-                errors.push(format!(
-                    "{evidence_prefix}: line {} is outside {:?} ({} lines)",
-                    evidence.line,
-                    evidence.path,
-                    lines.len()
-                ));
-                continue;
-            };
-            if !quote_matches(actual, &evidence.quote) {
-                errors.push(format!(
-                    "{evidence_prefix}: quote does not match {}:{}; the source line is {:?}, the submitted quote is {:?}",
-                    evidence.path, evidence.line, actual, evidence.quote
-                ));
-            }
+            evidence_error(source, evidence, &evidence_prefix, &mut errors);
         }
+    }
+    errors
+}
+
+/// Validate one evidence item against the source. An empty error list means the
+/// path exists and the quote matches the line it names.
+fn evidence_error(
+    source: &dyn Source,
+    evidence: &Evidence,
+    prefix: &str,
+    errors: &mut Vec<String>,
+) {
+    if evidence.line == 0 {
+        errors.push(format!("{prefix}: line must be >= 1"));
+        return;
+    }
+    if evidence.quote.is_empty() {
+        errors.push(format!("{prefix}: quote must not be empty"));
+    }
+    let Some(lines) = read_lines(source, &evidence.path) else {
+        errors.push(format!(
+            "{prefix}: file {:?} does not exist or is not readable",
+            evidence.path
+        ));
+        return;
+    };
+    let Some(actual) = lines.get(evidence.line - 1) else {
+        errors.push(format!(
+            "{prefix}: line {} is outside {:?} ({} lines)",
+            evidence.line,
+            evidence.path,
+            lines.len()
+        ));
+        return;
+    };
+    if !quote_matches(actual, &evidence.quote) {
+        errors.push(format!(
+            "{prefix}: quote does not match {}:{}; the source line is {:?}, the submitted quote is {:?}",
+            evidence.path, evidence.line, actual, evidence.quote
+        ));
+    }
+}
+
+/// Validate a list of evidence items against the source. Used by the refutation
+/// verdict, whose claim stands or falls with the lines it quotes.
+pub fn evidence_errors(source: &dyn Source, evidence: &[Evidence]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, item) in evidence.iter().enumerate() {
+        let prefix = format!("evidence[{index}]");
+        evidence_error(source, item, &prefix, &mut errors);
     }
     errors
 }

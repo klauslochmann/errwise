@@ -23,6 +23,12 @@ pub const TOOL_NAME: &str = "submit_findings";
 pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
 pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
+/// The third, independent model contract: the adversarial counter-check of a
+/// blocking finding. Kept in its own tool so a refutation call can never submit
+/// a finding or a severity.
+pub const REFUTE_TOOL_NAME: &str = "submit_refutation";
+pub const REFUTE_SYSTEM_PROMPT: &str = include_str!("../../prompts/refute.md");
+pub const REFUTE_SCHEMA: &str = include_str!("../../schemas/refutation.schema.json");
 /// The read-only tools of a review round. They are deliberately three separate
 /// tools with flat, required arguments: a model that
 /// has to fill a line range can be validated against a schema, while a free
@@ -469,6 +475,25 @@ pub trait ReviewProvider: Send + Sync {
             contract.tool_name
         )))
     }
+
+    /// One agentic round under an explicit system prompt and tool set. The
+    /// refutation pass uses this to offer the read-only tools plus
+    /// `submit_refutation`, without gaining the finding submission tool.
+    ///
+    /// The default fails loudly; a provider that cannot run an arbitrary tool
+    /// set must say so instead of silently reusing the review tools.
+    async fn agentic_round(
+        &self,
+        system_prompt: &str,
+        tools: &Value,
+        messages: &[Value],
+    ) -> Result<Completion, ProviderError> {
+        let _ = (system_prompt, tools, messages);
+        Err(ProviderError::request(format!(
+            "provider {} does not support the agentic_round contract",
+            self.name()
+        )))
+    }
 }
 
 pub fn tool_parameters() -> Result<Value> {
@@ -538,6 +563,15 @@ pub fn dedup_contract() -> Result<ToolContract> {
     })
 }
 
+pub fn refutation_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: REFUTE_SYSTEM_PROMPT,
+        tool_name: REFUTE_TOOL_NAME,
+        description: "Report one refutation verdict for the finding. Never assign severity.",
+        parameters: schema_parameters(REFUTE_SCHEMA)?,
+    })
+}
+
 pub fn read_file_contract() -> Result<ToolContract> {
     read_file_contract_for(&ReviewScope::default().profile())
 }
@@ -591,6 +625,19 @@ pub fn review_tools() -> Result<Value> {
 
 pub fn review_tools_for(profile: &ReviewProfile) -> Result<Value> {
     let submission = findings_contract_for(profile)?;
+    Ok(json!([
+        tool_definition(&read_file_contract_for(profile)?),
+        tool_definition(&list_files_contract_for(profile)?),
+        tool_definition(&search_contract_for(profile)?),
+        tool_definition(&submission),
+    ]))
+}
+
+/// The tools of one refutation round: the same read-only inspection tools as a
+/// review, plus the refutation submission. The finding submission tool is
+/// deliberately absent, so a counter-check can never report a defect.
+pub fn refutation_tools_for(profile: &ReviewProfile) -> Result<Value> {
+    let submission = refutation_contract()?;
     Ok(json!([
         tool_definition(&read_file_contract_for(profile)?),
         tool_definition(&list_files_contract_for(profile)?),
@@ -1081,20 +1128,54 @@ pub fn build_review_request_for_profile(
         "tool_choice": "required",
         "parallel_tool_calls": false,
     });
+    apply_sampling_to_request(kind, &mut request, sampling);
+    Ok(request)
+}
+
+/// Build one refutation round: an explicit system prompt, an explicit tool set,
+/// and `tool_choice: required` so a round must be a tool call. The conversation
+/// in `messages` does not include the system prompt; it is prepended here.
+pub fn build_agentic_request(
+    kind: ProviderKind,
+    model: &str,
+    system_prompt: &str,
+    tools: &Value,
+    messages: &[Value],
+    sampling: Option<&SamplingOptions>,
+) -> Result<Value> {
+    let mut full = Vec::with_capacity(messages.len() + 1);
+    full.push(json!({"role": "system", "content": system_prompt}));
+    full.extend(messages.iter().cloned());
+    let mut request = json!({
+        "model": model,
+        "messages": full,
+        "tools": tools,
+        "tool_choice": "required",
+        "parallel_tool_calls": false,
+    });
+    apply_sampling_to_request(kind, &mut request, sampling);
+    Ok(request)
+}
+
+/// Apply the sampling policy of a provider to an already-built request.
+fn apply_sampling_to_request(
+    kind: ProviderKind,
+    request: &mut Value,
+    sampling: Option<&SamplingOptions>,
+) {
     match kind {
         ProviderKind::Openai => {
             if let Some(sampling) = sampling {
-                apply_sampling(&mut request, sampling, false);
+                apply_sampling(request, sampling, false);
             }
         }
         ProviderKind::Openrouter => {
             request["provider"] = json!({"require_parameters": true});
             if let Some(sampling) = sampling {
-                apply_sampling(&mut request, sampling, true);
+                apply_sampling(request, sampling, true);
             }
         }
     }
-    Ok(request)
 }
 
 pub fn api_key(kind: ProviderKind) -> Result<String> {

@@ -169,6 +169,7 @@ Artifacts are written to `.errwise/` by default:
 - `findings.raw.json`: validated observations without priorities,
 - `findings.scored.json`: priorities, matched rules and explanations,
 - `findings.jsonl`: one flat scored finding per line,
+- `refutation.jsonl`: one line per counter-checked blocking finding,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
   hashes, the provider endpoint and the names of extra headers, plus
@@ -527,6 +528,35 @@ Use `--provider-slug` to pin an OpenRouter upstream. `--temperature` is omitted
 unless you set it, so the provider default applies. `run.json` records the
 model, sampling parameters, provider slug, policy/schema/prompt hashes and
 repository head/tree.
+
+## Counter-checking blocking findings
+
+A blocking finding is the most expensive mistake the tool can make: it stops a
+merge, and if it is wrong it costs trust. Before the report is written, every
+finding that would block gets one adversarial second opinion: a bounded agentic
+call that tries to refute it from the code — the caller, the configuration, the
+language. A finding is refuted only with a quoted source line that shows the
+defect cannot happen or is already handled.
+
+A refuted finding keeps its priority (the policy stays deterministic) but is
+reported as **not blocking**: `review.md` marks it, SARIF raises it as a
+`warning`, and it does not change the exit code. A refutation whose evidence does
+not validate, a provider error, or an exhausted budget leaves the finding
+blocking.
+
+The check runs on the union once, only on the findings that would block, so it
+costs little. It is on by default:
+
+- `--refute blocking` (default) checks every blocking finding,
+- `--refute off` disables it,
+- `--refute-model` uses a different (usually cheaper) model,
+- `--refute-max` caps the findings checked per run,
+- `--refute-steps` caps the rounds per finding.
+
+Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source
+revision, the prompt, the schema and the model: a verdict never survives a code
+change. `refutation.jsonl` records one line per candidate, and `run.json`
+carries a `refutation` summary. Design notes: `docs/refutation-pass.md`.
 
 ### OpenRouter parameter filtering
 

@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Errwise refutation verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "reason", "evidence"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["refuted", "stands", "unsure"],
+      "description": "refuted = the code proves the finding cannot be a defect; stands = the finding survives the check; unsure = the evidence is not enough."
+    },
+    "reason": {
+      "type": "string",
+      "description": "One or two sentences that justify the verdict."
+    },
+    "evidence": {
+      "type": "array",
+      "description": "The source lines the verdict rests on. Required for refuted; empty is allowed otherwise.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "quote"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "A path of the review, relative and Unix-style."
+          },
+          "line": {
+            "type": "integer",
+            "description": "The 1-based line the quote is on."
+          },
+          "quote": {
+            "type": "string",
+            "description": "The exact source line."
+          }
+        }
+      }
+    }
+  }
+}

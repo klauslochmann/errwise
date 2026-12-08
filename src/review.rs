@@ -21,6 +21,9 @@ use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 
 pub mod multi;
+pub mod refute;
+
+pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 
 /// The review round: one unit is a short conversation in which the model reads
 /// what it wants to see before it submits. Kept in its own module so the
@@ -66,6 +69,8 @@ pub struct ReviewOptions {
     /// Hard cap on model rounds per unit. A round is one request, whether it
     /// reads or submits, and it is the primary cost control.
     pub max_steps: usize,
+    /// The adversarial counter-check for blocking findings.
+    pub refute: RefuteOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +102,8 @@ pub struct RunReport {
     pub protocol_retries: usize,
     pub warnings: Vec<String>,
     pub usage: Vec<Value>,
+    /// The counter-check of blocking findings, when it ran.
+    pub refutation: RefutationSummary,
     /// SHA-256 over the canonical raw findings, the effective policy and
     /// scoring-relevant metadata. Identical inputs produce identical values.
     pub input_fingerprint: String,
@@ -410,11 +417,21 @@ struct SelectedFile {
 
 pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
+    refute_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> Reviewer<'a> {
     pub fn new(provider: &'a dyn ReviewProvider) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            refute_provider: None,
+        }
+    }
+
+    /// Use a different model for the counter-check than for the review.
+    pub fn with_refute_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.refute_provider = Some(provider);
+        self
     }
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
@@ -429,6 +446,7 @@ impl<'a> Reviewer<'a> {
             "findings.raw.partial.json",
             "findings.scored.json",
             "findings.jsonl",
+            "refutation.jsonl",
             "review.md",
             "results.sarif",
             "run.json",
@@ -927,6 +945,33 @@ impl<'a> Reviewer<'a> {
             }
             None => None,
         };
+        // The revision the counter-check's cache is keyed on. Computed before
+        // the check so a `refuted` verdict never survives a code change.
+        let repo_head = repo.head().ok();
+        let repo_tree = Some(format!(
+            "sha256:{}",
+            sha256_hex(&workspace_fingerprint(&selected))
+        ));
+        let revision = revision_hash(
+            mode,
+            base.as_deref(),
+            head.as_deref(),
+            repo_head.as_deref(),
+            repo_tree.as_deref(),
+        );
+        let refutation = refute::refute_blocking(
+            &mut report,
+            &options.refute,
+            &profile,
+            source.as_ref(),
+            &readable_paths,
+            &revision,
+            &options.fail_on,
+            options.baseline_aware,
+            self.refute_provider.unwrap_or(self.provider),
+            &options.output_dir,
+        )
+        .await?;
         let blocking = report.blocks(&options.fail_on, options.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
         let coverage = (mode == "repo").then_some(CoverageReport {
@@ -937,11 +982,6 @@ impl<'a> Reviewer<'a> {
         });
         let context_read_bytes: usize = unit_infos.iter().map(|info| info.context_bytes).sum();
         let context_rounds: usize = unit_infos.iter().map(|info| info.context_rounds).sum();
-        let repo_head = repo.head().ok();
-        let repo_tree = Some(format!(
-            "sha256:{}",
-            sha256_hex(&workspace_fingerprint(&selected))
-        ));
         let environment = RunEnvironment {
             requested_model: self.provider.model().into(),
             temperature: options.sampling.temperature,
@@ -1003,6 +1043,7 @@ impl<'a> Reviewer<'a> {
             protocol_retries,
             warnings,
             usage,
+            refutation,
             input_fingerprint,
             environment,
         };
@@ -1342,6 +1383,33 @@ fn workspace_fingerprint(files: &[SelectedFile]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
+/// A stable identity of the code a run could read. The refutation cache keys on
+/// it, so a verdict is never reused across revisions. Every part that can
+/// change the readable code goes in: the diff refs, the resolved repository
+/// head and the workspace fingerprint.
+pub(crate) fn revision_hash(
+    mode: &str,
+    base: Option<&str>,
+    head: Option<&str>,
+    repo_head: Option<&str>,
+    repo_tree: Option<&str>,
+) -> String {
+    let mut parts = vec![format!("mode={mode}")];
+    if let Some(base) = base {
+        parts.push(format!("base={base}"));
+    }
+    if let Some(head) = head {
+        parts.push(format!("head={head}"));
+    }
+    if let Some(repo_head) = repo_head {
+        parts.push(format!("repo_head={repo_head}"));
+    }
+    if let Some(repo_tree) = repo_tree {
+        parts.push(format!("repo_tree={repo_tree}"));
+    }
+    parts.join(":")
+}
+
 /// SHA-256 of the policy source text, so a run recorded a hash that changes if
 /// the on-disk policy changes even when the parsed struct happens to match.
 pub fn policy_source_sha256(path: Option<&Path>) -> Result<String> {
@@ -1451,7 +1519,7 @@ fn source_line(source: &dyn Source, path: &str, line: usize) -> Option<String> {
     text.lines().nth(line - 1).map(ToOwned::to_owned)
 }
 
-fn build_globs(patterns: &[String]) -> Result<GlobSet> {
+pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
         builder.add(Glob::new(pattern).with_context(|| format!("invalid glob {pattern:?}"))?);
@@ -1692,6 +1760,9 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "matched_rule": finding.matched_rule,
         "reason": finding.reason,
         "unverified": finding.unverified,
+        "refuted": finding.refutation.as_ref().is_some_and(|r| r.refuted()),
+        "refutation_verdict": finding.refutation.as_ref().map(|r| r.verdict.clone()),
+        "refutation_reason": finding.refutation.as_ref().map(|r| r.reason.clone()),
         "facts": finding.facts,
         "facts_used": finding.facts_used,
         "confidence": finding.confidence,
@@ -1798,6 +1869,7 @@ mod tests {
             max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
+            refute: RefuteOptions::default(),
         }
     }
 
@@ -2424,6 +2496,7 @@ mod tests {
             max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
+            refute: RefuteOptions::default(),
         };
         let provider = ScriptedProvider::new(vec![Ok(tool_round(
             crate::providers::TOOL_NAME,

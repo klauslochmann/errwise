@@ -306,6 +306,32 @@ pub struct ReviewInput {
     pub findings: Vec<Finding>,
 }
 
+/// The adversarial counter-check of one blocking finding.
+///
+/// The priority gate and the agreement gate can block a finding; this is a
+/// third, evidence-bound gate that can only ever *remove* a block. A `refuted`
+/// verdict is a claim about the code, so it carries the evidence it rests on and
+/// is validated against the source before it is accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refutation {
+    /// `refuted`, `stands` or `unsure`.
+    pub verdict: String,
+    pub reason: String,
+    /// The source lines the refutation rests on. Empty for `stands`/`unsure`.
+    pub evidence: Vec<Evidence>,
+    pub model: String,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
+}
+
+impl Refutation {
+    pub fn refuted(&self) -> bool {
+        self.verdict == "refuted"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredFinding {
     pub fingerprint: String,
@@ -325,6 +351,32 @@ pub struct ScoredFinding {
     pub suggestion: Option<String>,
     pub evidence: Vec<Evidence>,
     pub confidence: f64,
+    /// Set only when the refutation pass ran on this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refutation: Option<Refutation>,
+}
+
+impl ScoredFinding {
+    /// Whether this single finding blocks under the given gate. A finding with
+    /// no refutation record blocks on priority and baseline alone; a refuted
+    /// finding keeps its priority but no longer blocks.
+    pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
+        if !fail_on.contains(&self.priority) {
+            return false;
+        }
+        if baseline_aware
+            && !matches!(
+                self.baseline_status,
+                BaselineStatus::New | BaselineStatus::Changed
+            )
+        {
+            return false;
+        }
+        !self
+            .refutation
+            .as_ref()
+            .is_some_and(|refutation| refutation.refuted())
+    }
 }
 
 fn default_new() -> BaselineStatus {
@@ -375,18 +427,9 @@ impl ScoredReport {
     }
 
     pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
-        self.findings.iter().any(|finding| {
-            if !fail_on.contains(&finding.priority) {
-                return false;
-            }
-            if !baseline_aware {
-                return true;
-            }
-            matches!(
-                finding.baseline_status,
-                BaselineStatus::New | BaselineStatus::Changed
-            )
-        })
+        self.findings
+            .iter()
+            .any(|finding| finding.blocks(fail_on, baseline_aware))
     }
 }
 

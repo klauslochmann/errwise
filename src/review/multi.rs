@@ -20,14 +20,17 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::git::GitRepo;
 use crate::model::{Evidence, Facts, Finding, ReviewInput, ScoredReport};
 use crate::policy::Policy;
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
+use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
 
+use super::refute::{refute_blocking, RefutationSummary};
 use super::{
-    finding_record, write_json, ProgressReport, ReviewOptions, ReviewOutcome, Reviewer,
-    RunEnvironment,
+    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewMode,
+    ReviewOptions, ReviewOutcome, Reviewer, RunEnvironment,
 };
 
 /// Runs per review when the caller does not ask for a specific count.
@@ -145,6 +148,8 @@ pub struct MultiRunReport {
     pub exit_code: i32,
     pub duration_ms: u128,
     pub dedup: DedupReport,
+    /// The counter-check of blocking findings, when it ran.
+    pub refutation: RefutationSummary,
     /// SHA-256 over the union findings and the effective policy: the identity of
     /// the reviewed input, so two aggregates can be compared without diffing
     /// every finding by hand.
@@ -166,6 +171,7 @@ pub struct MultiReviewOutcome {
 pub struct MultiReviewer<'a> {
     provider: &'a dyn ReviewProvider,
     dedup_provider: Option<&'a dyn ReviewProvider>,
+    refute_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> MultiReviewer<'a> {
@@ -173,12 +179,19 @@ impl<'a> MultiReviewer<'a> {
         Self {
             provider,
             dedup_provider: None,
+            refute_provider: None,
         }
     }
 
     /// Use a different model for the dedup adjudication than for the review.
     pub fn with_dedup_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
         self.dedup_provider = Some(provider);
+        self
+    }
+
+    /// Use a different model for the counter-check than for the review.
+    pub fn with_refute_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.refute_provider = Some(provider);
         self
     }
 
@@ -309,6 +322,45 @@ impl<'a> MultiReviewer<'a> {
             }
             None => None,
         };
+        // The counter-check runs on the union, once, and only on the findings
+        // that would block. It needs a source and the readable file set of the
+        // review, which the individual runs did not keep.
+        let repo = GitRepo::discover(&options.review.repo)?;
+        let source: Box<dyn Source + '_> = match &options.review.mode {
+            ReviewMode::Diff { head, .. } => {
+                let resolved = repo.resolve(head)?;
+                Box::new(GitSource::new(&repo, resolved))
+            }
+            ReviewMode::Repo => Box::new(WorktreeSource::new(repo.root())),
+        };
+        let include = build_globs(&options.review.include)?;
+        let exclude = build_globs(&options.review.exclude)?;
+        let files: Vec<String> = repo
+            .tracked_files()?
+            .into_iter()
+            .filter(|path| include.is_match(path) && !exclude.is_match(path))
+            .collect();
+        let first = &outcomes[0].run;
+        let revision = revision_hash(
+            &first.mode,
+            first.base.as_deref(),
+            first.head.as_deref(),
+            first.environment.repo_head.as_deref(),
+            first.environment.repo_tree.as_deref(),
+        );
+        let refutation = refute_blocking(
+            &mut report,
+            &options.review.refute,
+            &profile,
+            source.as_ref(),
+            &files,
+            &revision,
+            &options.review.fail_on,
+            options.review.baseline_aware,
+            self.refute_provider.unwrap_or(self.provider),
+            &output,
+        )
+        .await?;
         let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
 
@@ -338,6 +390,7 @@ impl<'a> MultiReviewer<'a> {
             exit_code,
             duration_ms: started.elapsed().as_millis(),
             dedup: dedup_report,
+            refutation,
             input_fingerprint,
             environment,
             run_reports: summaries,
@@ -1203,6 +1256,7 @@ fn clean_stale(output: &Path) -> Result<()> {
         "findings.union.json",
         "findings.scored.json",
         "findings.jsonl",
+        "refutation.jsonl",
         "review.md",
         "results.sarif",
         "run.json",
@@ -2016,6 +2070,7 @@ mod tests {
                 max_repairs: 2,
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
+                refute: crate::review::RefuteOptions::default(),
             },
             runs,
             dedup: DedupOptions {

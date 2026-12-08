@@ -35,6 +35,18 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let _ = writeln!(out, "No error-handling or reliability findings.");
         return out;
     }
+    let refuted = report
+        .findings
+        .iter()
+        .filter(|finding| finding.refutation.as_ref().is_some_and(|r| r.refuted()))
+        .count();
+    if refuted > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{refuted} finding(s) were refuted by the counter-check and do not block."
+        );
+    }
     for priority in [Priority::P0, Priority::P1, Priority::P2, Priority::P3] {
         let findings: Vec<&ScoredFinding> = report
             .findings
@@ -73,6 +85,26 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             );
             if !finding.facts_used.is_empty() {
                 let _ = writeln!(out, "- Facts: {}", finding.facts_used.join(", "));
+            }
+            if let Some(refutation) = &finding.refutation {
+                let _ = writeln!(
+                    out,
+                    "- Refutation: `{}` — {}{}",
+                    refutation.verdict,
+                    refutation.reason,
+                    if refutation.refuted() {
+                        " · **not blocking**"
+                    } else {
+                        ""
+                    }
+                );
+                for item in &refutation.evidence {
+                    let _ = writeln!(
+                        out,
+                        "  - Refutation evidence: `{}:{}` — `{}`",
+                        item.path, item.line, item.quote
+                    );
+                }
             }
             let _ = writeln!(out, "- Baseline: `{}`", finding.baseline_status.as_str());
             for evidence in &finding.evidence {
