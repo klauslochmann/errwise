@@ -1245,7 +1245,7 @@ fn read_file(
         out.push_str(&format!("{line:6}\t{}\n", lines[line - 1]));
     }
     if out.len() > MAX_READ_BYTES {
-        out.truncate(MAX_READ_BYTES);
+        truncate_to(&mut out, MAX_READ_BYTES);
         out.push_str("\n[truncated by the read budget]\n");
     }
     *read_bytes += out.len();
@@ -1363,22 +1363,33 @@ fn search(
         ));
     }
     if out.len() > MAX_READ_BYTES {
-        out.truncate(MAX_READ_BYTES);
+        truncate_to(&mut out, MAX_READ_BYTES);
         out.push_str("\n[truncated by the read budget]\n");
     }
     *read_bytes += out.len();
     Ok(out)
 }
 
+/// Shorten `text` in place to at most `max` bytes, never splitting a character.
+///
+/// `String::truncate` panics when the index is not a UTF-8 character boundary, so
+/// a valid source line whose multibyte character crosses the cutoff would end
+/// the whole review. The cut is moved back to the nearest boundary instead.
+fn truncate_to(text: &mut String, max: usize) {
+    let mut cut = max.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+}
+
 fn truncate(text: &str) -> String {
     if text.len() <= MAX_READ_BYTES {
         return text.to_string();
     }
-    let mut cut = MAX_READ_BYTES;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}\n[truncated]\n", &text[..cut])
+    let mut cut = text.to_string();
+    truncate_to(&mut cut, MAX_READ_BYTES);
+    format!("{cut}\n[truncated]\n")
 }
 
 #[cfg(test)]
@@ -1413,6 +1424,49 @@ mod tests {
 
     fn call(name: &str, arguments: Value) -> Value {
         json!({"function": {"name": name, "arguments": arguments.to_string()}})
+    }
+
+    #[test]
+    fn truncating_at_a_character_boundary_never_panics() {
+        // The old code called `String::truncate(MAX_READ_BYTES)` directly, which
+        // panics when that byte index falls inside a multibyte character — a
+        // perfectly valid source line made the whole review die. Every cut here
+        // lands mid-character, so a regression panics instead of failing.
+        let mut text = "a".repeat(3);
+        text.push('é'); // two bytes at 3..5, so a cut at 4 is inside it
+        let mut cut_inside = text.clone();
+        truncate_to(&mut cut_inside, 4);
+        assert_eq!(cut_inside, "aaa");
+        // A cut on the boundary is left alone: the character survives.
+        let mut cut_on_boundary = text.clone();
+        truncate_to(&mut cut_on_boundary, 5);
+        assert_eq!(cut_on_boundary, text);
+        assert!(std::str::from_utf8(cut_inside.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn truncate_to_keeps_short_text_and_caps_long_text() {
+        let mut short = "abc".to_string();
+        truncate_to(&mut short, 100);
+        assert_eq!(short, "abc");
+
+        let mut long = "x".repeat(10);
+        truncate_to(&mut long, 4);
+        assert_eq!(long, "xxxx");
+    }
+
+    #[test]
+    fn the_read_budget_cut_never_splits_a_character() {
+        // One ASCII byte shifts every `é` (two bytes) onto an odd offset, so the
+        // 32 KiB cut lands *inside* a character. Before the fix this panicked;
+        // now the cut moves back to the boundary and the result stays valid
+        // UTF-8 at or below the budget.
+        let mut text = String::from("x");
+        text.push_str(&"é".repeat(MAX_READ_BYTES));
+        truncate_to(&mut text, MAX_READ_BYTES);
+        assert!(text.len() <= MAX_READ_BYTES);
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+        assert!(text.ends_with('é'), "the cut landed mid-character");
     }
 
     #[test]

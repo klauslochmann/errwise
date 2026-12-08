@@ -7,10 +7,52 @@ use super::{
     api_key, build_request_for, build_review_request_for_profile, debug_dir, extra_headers,
     extract_tool_payload, http_client_for, insecure_tls, parameter_filter_rejected,
     relax_parameter_filter, requests_parameter_filter, Completion, ProviderEndpoint, ProviderError,
-    ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, ToolContract,
+    ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, SendError, ToolContract,
+    MAX_RESPONSE_BYTES,
 };
 use crate::model::ProviderKind;
 use reqwest::header::HeaderMap;
+
+/// Read a response body into a `String`, refusing to buffer past `max` bytes.
+///
+/// `Response::text` collects the whole body before anyone can look at it, so a
+/// misbehaving endpoint can make the process grow without bound and be killed
+/// before it can report why. This reads chunk by chunk and stops the moment the
+/// cap is crossed, so at most one chunk over the limit is ever held. The chunk
+/// boundaries are `&[u8]`, so a valid UTF-8 body whose character spans two
+/// chunks is reassembled before decoding.
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<String, SendError> {
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => push_capped(&mut buffer, &chunk, max)?,
+            Ok(None) => break,
+            Err(error) => return Err(SendError::Transport(error)),
+        }
+    }
+    // `Response::text` decodes lossily and `String::from_utf8_lossy` matches it,
+    // so a body with a stray byte behaves exactly as it did before: the JSON
+    // parse reports the real problem instead of a second decoding error.
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Append one chunk, or fail once the buffer would pass `max` bytes.
+///
+/// Split out from [`read_body_capped`] so the bound is pinned by a unit test
+/// without a 32 MB response: the cap is arithmetic, not I/O.
+fn push_capped(buffer: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<(), SendError> {
+    if buffer.len() + chunk.len() > max {
+        return Err(SendError::TooLarge {
+            limit: max,
+            received: buffer.len() + chunk.len(),
+        });
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
 
 /// One response as it arrived, before any interpretation. `reqwest::StatusCode`
 /// keeps the numeric code, the reason phrase and the HTTP version available
@@ -74,15 +116,27 @@ fn looks_truncated(body: &str) -> bool {
     !balanced_braces || odd_quotes
 }
 
-/// Classify a reqwest failure. A deadline is reported as `Timeout` and is not
-/// retried: the same request would spend the same minutes again. Everything
-/// else (DNS, connect, reset, a body that stopped mid-stream) stays `Transport`,
-/// which the review loop may replay.
-fn transport_error(message: String, error: &reqwest::Error) -> ProviderError {
-    if error.is_timeout() {
-        ProviderError::timeout(message)
-    } else {
-        ProviderError::transport(message)
+/// Classify a failure that produced no usable response body. A deadline is
+/// reported as `Timeout` and is not retried: the same request would spend the
+/// same minutes again. Everything else (DNS, connect, reset, a body that stopped
+/// mid-stream) stays `Transport`, which the review loop may replay. A body past
+/// the memory cap is neither: the response did arrive, and replaying it would
+/// download the same oversized body, so it becomes its own kind.
+fn transport_error(endpoint: &str, error: SendError) -> ProviderError {
+    match error {
+        SendError::Transport(inner) => {
+            let message = format!("POST {endpoint}: {inner}");
+            if inner.is_timeout() {
+                ProviderError::timeout(message)
+            } else {
+                ProviderError::transport(message)
+            }
+        }
+        SendError::TooLarge { limit, received } => {
+            let mut error = ProviderError::response_too_large(limit, received);
+            error.message = format!("POST {endpoint}: {}", error.message);
+            error
+        }
     }
 }
 
@@ -237,7 +291,7 @@ impl OpenAiCompatible {
         &self,
         body: Value,
         timeout: Option<std::time::Duration>,
-    ) -> Result<RawResponse, reqwest::Error> {
+    ) -> Result<RawResponse, SendError> {
         let mut request = self.request_for(&body);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
@@ -248,7 +302,13 @@ impl OpenAiCompatible {
                 let status = response.status();
                 let http_version = http_version(response.version());
                 let headers = response.headers().clone();
-                let body = response.text().await?;
+                let body = match read_body_capped(response, MAX_RESPONSE_BYTES).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.debug_send_error(id, status.as_u16(), &error);
+                        return Err(error);
+                    }
+                };
                 self.debug_response(id, status.as_u16(), http_version, &headers, &body);
                 Ok(RawResponse {
                     status,
@@ -259,9 +319,23 @@ impl OpenAiCompatible {
             }
             Err(error) => {
                 self.debug_failure(id, &error);
-                Err(error)
+                Err(SendError::Transport(error))
             }
         }
+    }
+
+    /// Write why a response arrived but could not be used. Only the cap
+    /// violation lands here today; a transport failure has its own dump.
+    fn debug_send_error(&self, id: Option<usize>, status: u16, error: &SendError) {
+        let (Some(dir), Some(id)) = (self.debug_dir.as_ref(), id) else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "status": status,
+            "transport_error": error.to_string(),
+            "response_too_large": error.transport().is_none(),
+        });
+        write_dump(dir, &format!("{id:04}-read-error.json"), &pretty(&entry));
     }
 
     /// The request this client would send for `body`, without sending it. The
@@ -307,7 +381,7 @@ impl OpenAiCompatible {
         let response = self
             .send(body, timeout)
             .await
-            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
+            .map_err(|error| transport_error(&self.endpoint, error))?;
         if response.status.is_success()
             || !requests_parameter_filter(&sent)
             || !parameter_filter_rejected(&response.body)
@@ -328,7 +402,7 @@ impl OpenAiCompatible {
         let response = self
             .send(relaxed.clone(), timeout)
             .await
-            .map_err(|error| transport_error(format!("POST {}: {error}", self.endpoint), &error))?;
+            .map_err(|error| transport_error(&self.endpoint, error))?;
         Ok((response.status, response.body, relaxed))
     }
 
@@ -345,7 +419,7 @@ impl OpenAiCompatible {
         &self,
         body: Value,
         timeout: std::time::Duration,
-    ) -> Result<RawResponse, reqwest::Error> {
+    ) -> Result<RawResponse, SendError> {
         self.send(body, Some(timeout)).await
     }
 
@@ -566,6 +640,7 @@ fn write_dump(dir: &Path, name: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::{push_capped, SendError};
     use crate::providers::extract_any_tool_call;
 
     #[test]
@@ -576,5 +651,44 @@ mod tests {
         let error = extract_any_tool_call(&response).unwrap_err();
         assert_eq!(error.kind, super::super::ProviderErrorKind::MissingToolCall);
         assert!(error.response.is_some());
+    }
+
+    #[test]
+    fn a_body_past_the_cap_is_stopped_rather_than_buffered() {
+        // The cap is arithmetic, so it is pinned without a 32 MB response: a
+        // chunk that would cross the limit is refused, and the buffer keeps
+        // whatever arrived before it.
+        let mut buffer = b"1234".to_vec();
+        let error = push_capped(&mut buffer, b"56789", 8).unwrap_err();
+        assert_eq!(buffer, b"1234");
+        assert!(
+            matches!(
+                error,
+                SendError::TooLarge {
+                    limit: 8,
+                    received: 9
+                }
+            ),
+            "unexpected error: {error}"
+        );
+        // A chunk that lands exactly on the limit is accepted: the bound is
+        // inclusive.
+        push_capped(&mut buffer, b"5678", 8).unwrap();
+        assert_eq!(buffer, b"12345678");
+    }
+
+    #[test]
+    fn a_capped_body_is_not_reported_as_a_transport_failure() {
+        // Retrying a body past the cap would download the same oversized body,
+        // so it must not be classified as retryable `Transport`; and it is not
+        // a malformed body either.
+        let error = SendError::TooLarge {
+            limit: 100,
+            received: 101,
+        };
+        assert!(!error.is_timeout());
+        assert!(!error.is_connect());
+        assert!(error.transport().is_none());
+        assert!(error.to_string().contains("100-byte cap"));
     }
 }

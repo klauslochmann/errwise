@@ -1,7 +1,102 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+
+/// The deadline for one `git` invocation.
+///
+/// A review runs a handful of git commands. A hung one — a lock held by another
+/// process, a network mount that stopped answering, a filter or smudge driver
+/// waiting on input — would otherwise block the whole run forever, because
+/// `std::process::Command::output` waits without a bound. The value is generous:
+/// a real `git diff` over a large repository on a slow disk takes seconds, not
+/// minutes.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often the wait checks whether the child has exited.
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// A `git` command rooted at `root`, before it is run.
+fn git(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root).args(args);
+    command
+}
+
+/// Run a prepared `git` command with a bounded wait, killing it on timeout.
+///
+/// `Command::output` blocks until the child exits, with no bound and no way out;
+/// this polls `try_wait` against [`GIT_TIMEOUT`] instead. `stdin` is null so a
+/// git subcommand that decides to prompt — an askpass hook, a credential helper
+/// — fails fast rather than waiting for a terminal that will never answer.
+///
+/// The pipes are drained on their own threads. Polling `try_wait` while a child
+/// writes to an unread pipe would deadlock the moment the output passes the pipe
+/// buffer — a `git diff` on a large pull request is well past that — and the
+/// false "timeout" would fail a review that was working. Reading concurrently
+/// keeps `try_wait` honest: it only reports "still running" for a child that is
+/// genuinely still working.
+fn git_output(command: Command, what: &str) -> Result<std::process::Output> {
+    git_output_with_timeout(command, what, GIT_TIMEOUT)
+}
+
+fn git_output_with_timeout(
+    mut command: Command,
+    what: &str,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().with_context(|| format!("run {what}"))?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let out_reader = std::thread::spawn(move || drain(stdout));
+    let err_reader = std::thread::spawn(move || drain(stderr));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            // Kill and reap, so no zombie is left behind.
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(GIT_POLL_INTERVAL);
+    };
+
+    let Some(status) = status else {
+        // The reader threads are deliberately *not* joined here. A killed child
+        // may still have a descendant holding the write end of the pipe open (a
+        // hung filter or diff driver), and joining would block on exactly the
+        // hang this deadline exists to escape. They end on their own once the
+        // last writer closes, and the error is returned now.
+        bail!(
+            "{what} did not finish within {}s and was killed",
+            timeout.as_secs()
+        );
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Read a child pipe to the end, discarding read errors: the exit status is the
+/// signal that matters, and a pipe that broke means the child died anyway.
+fn drain(mut pipe: impl std::io::Read) -> Vec<u8> {
+    let mut buffer = Vec::new();
+    let _ = pipe.read_to_end(&mut buffer);
+    buffer
+}
 
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -17,12 +112,10 @@ pub struct ChangedFile {
 
 impl GitRepo {
     pub fn discover(start: &Path) -> Result<Self> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(start)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-            .context("run git rev-parse")?;
+        let output = git_output(
+            git(start, &["rev-parse", "--show-toplevel"]),
+            "git rev-parse --show-toplevel",
+        )?;
         if !output.status.success() {
             bail!(
                 "{} is not inside a git work tree: {}",
@@ -104,12 +197,7 @@ impl GitRepo {
     }
 
     pub fn tracked_files(&self) -> Result<Vec<String>> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["ls-files", "-z"])
-            .output()
-            .context("run git ls-files")?;
+        let output = git_output(git(&self.root, &["ls-files", "-z"]), "git ls-files")?;
         if !output.status.success() {
             bail!(
                 "git ls-files failed: {}",
@@ -136,13 +224,13 @@ impl GitRepo {
     /// failure to `Ok(None)`, so a corrupt repository was indistinguishable
     /// from a file that had been deleted. `git ls-tree` separates the two.
     pub fn blob(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
-        let entry = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["--literal-pathspecs", "ls-tree", revision, "--"])
-            .arg(path)
-            .output()
-            .with_context(|| format!("run git ls-tree {revision} -- {path}"))?;
+        let entry = git_output(
+            git(
+                &self.root,
+                &["--literal-pathspecs", "ls-tree", revision, "--", path],
+            ),
+            &format!("git ls-tree {revision} -- {path}"),
+        )?;
         if !entry.status.success() {
             bail!(
                 "git ls-tree {revision} -- {path} failed: {}",
@@ -156,12 +244,10 @@ impl GitRepo {
         }
 
         let spec = format!("{revision}:{path}");
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(["cat-file", "blob", &spec])
-            .output()
-            .with_context(|| format!("run git cat-file blob {spec}"))?;
+        let output = git_output(
+            git(&self.root, &["cat-file", "blob", &spec]),
+            &format!("git cat-file blob {spec}"),
+        )?;
         if !output.status.success() {
             bail!(
                 "git cat-file blob {spec} failed: {}",
@@ -172,12 +258,7 @@ impl GitRepo {
     }
 
     fn git_text(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .output()
-            .with_context(|| format!("run git {}", args.join(" ")))?;
+        let output = git_output(git(&self.root, args), &format!("git {}", args.join(" ")))?;
         if !output.status.success() {
             bail!(
                 "git {} failed: {}",
@@ -271,5 +352,47 @@ mod tests {
             error.to_string().contains("ls-tree"),
             "unexpected error: {error}"
         );
+    }
+
+    /// A command that hangs must be killed at the deadline, not waited on.
+    ///
+    /// `sleep` is exec'd by the shell, so killing the direct child closes the
+    /// pipes and the readers end; the point under test is that the wait itself
+    /// is bounded. The sleep is short so a leaked orphan cannot outlive the run
+    /// by much.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_command_that_hangs_is_killed_at_the_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        let started = Instant::now();
+        let error = git_output_with_timeout(command, "hanging git", Duration::from_millis(300))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish within"),
+            "unexpected error: {error}"
+        );
+        // Far below the 5 s sleep: the child was killed, not waited out.
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the wait was not bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Output past the pipe buffer must not be mistaken for a timeout: the
+    /// reader threads drain the pipes while `try_wait` polls, so a large diff
+    /// comes back whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_output_does_not_look_like_a_timeout() {
+        // 200 KB, well past a typical 64 KB pipe buffer, so a wait that did not
+        // read concurrently would deadlock and hit the deadline.
+        let mut command = Command::new("sh");
+        command.args(["-c", "yes errwise | head -c 200000"]);
+        let output = git_output_with_timeout(command, "large output", Duration::from_secs(30))
+            .expect("a child that keeps writing must not be reported as a timeout");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 200000);
     }
 }
