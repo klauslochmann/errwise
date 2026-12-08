@@ -102,7 +102,10 @@ pub struct RunReport {
     pub protocol_retries: usize,
     pub warnings: Vec<String>,
     pub usage: Vec<Value>,
-    /// The counter-check of blocking findings, when it ran.
+    /// The counter-check of blocking findings, when it ran. Omitted when the
+    /// pass is off, so `--refute off` keeps the run record byte-identical to one
+    /// from before the counter-check existed.
+    #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
     /// SHA-256 over the canonical raw findings, the effective policy and
     /// scoring-relevant metadata. Identical inputs produce identical values.
@@ -1760,9 +1763,6 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "matched_rule": finding.matched_rule,
         "reason": finding.reason,
         "unverified": finding.unverified,
-        "refuted": finding.refutation.as_ref().is_some_and(|r| r.refuted()),
-        "refutation_verdict": finding.refutation.as_ref().map(|r| r.verdict.clone()),
-        "refutation_reason": finding.refutation.as_ref().map(|r| r.reason.clone()),
         "facts": finding.facts,
         "facts_used": finding.facts_used,
         "confidence": finding.confidence,
@@ -1771,6 +1771,15 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "suggestion": finding.suggestion,
         "evidence": finding.evidence,
     });
+    // The counter-check fields are only present when the pass ran, so a report
+    // from `--refute off` is byte-identical to one from before the pass existed.
+    if let Some(refutation) = &finding.refutation {
+        if let Some(object) = record.as_object_mut() {
+            object.insert("refuted".into(), json!(refutation.refuted()));
+            object.insert("refutation_verdict".into(), json!(refutation.verdict));
+            object.insert("refutation_reason".into(), json!(refutation.reason));
+        }
+    }
     if let (Some(object), Some(extra)) = (record.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
             object.insert(key.clone(), value.clone());

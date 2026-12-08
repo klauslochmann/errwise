@@ -1919,6 +1919,11 @@ fn refute_off_keeps_the_block() {
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    assert_eq!(run["refutation"]["mode"], "off");
-    assert_eq!(run["refutation"]["candidates"], 0);
+    // `--refute off` is byte-identical to before the pass existed: no refutation
+    // summary in the run record and no counter-check fields on the findings.
+    assert!(run.get("refutation").is_none(), "{run:#}");
+    let findings = std::fs::read_to_string(output_dir.path().join("findings.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(findings.lines().next().unwrap()).unwrap();
+    assert!(record.get("refuted").is_none(), "{record:#}");
+    assert!(!output_dir.path().join("refutation.jsonl").exists());
 }

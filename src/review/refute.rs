@@ -37,6 +37,13 @@ use super::Unit;
 pub const DEFAULT_REFUTE_MAX: usize = 10;
 /// Rounds one refutation may spend before it gives up and keeps the block.
 pub const DEFAULT_REFUTE_STEPS: usize = 8;
+/// Total bytes one refutation may pull out of the source. Smaller than the
+/// review loop's context budget: a counter-check reads the finding's file and a
+/// caller, not the whole repository. A hard stop, not a hint.
+const REFUTE_READ_BYTES: usize = 256 * 1024;
+/// How often the identical read/list/search call may be repeated before the
+/// counter-check gives up. One repeat is tolerated; a third is a stall.
+const REFUTE_MAX_IDENTICAL_CALLS: usize = 2;
 
 /// Whether the counter-check runs, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -101,6 +108,18 @@ impl RefutationSummary {
             usage: Vec::new(),
             reason: None,
         }
+    }
+
+    /// True when the pass did not run. Used to omit the summary from `run.json`
+    /// so `--refute off` is byte-identical to a run from before the pass.
+    pub fn is_off(&self) -> bool {
+        self.mode == "off"
+    }
+}
+
+impl Default for RefutationSummary {
+    fn default() -> Self {
+        Self::off("")
     }
 }
 
@@ -182,6 +201,7 @@ pub async fn refute_blocking(
                 usage: Vec::new(),
                 cacheable: true,
                 invalid_evidence: false,
+                from_cache: true,
             }
         } else {
             refute_one(
@@ -243,7 +263,7 @@ pub async fn refute_blocking(
             "reason": outcome.reason,
             "evidence": outcome.evidence,
             "invalid_evidence": outcome.invalid_evidence,
-            "cache": outcome.calls == 0,
+            "cache": outcome.from_cache,
             "calls": outcome.calls,
             "usage": outcome.usage,
             "model": model,
@@ -267,6 +287,8 @@ struct RefuteOutcome {
     /// A real answer that may be stored. Failures and invalid evidence are not.
     cacheable: bool,
     invalid_evidence: bool,
+    /// The verdict came from the cache; no model call was made for it.
+    from_cache: bool,
 }
 
 impl RefuteOutcome {
@@ -279,6 +301,7 @@ impl RefuteOutcome {
             usage,
             cacheable: false,
             invalid_evidence: false,
+            from_cache: false,
         }
     }
 }
@@ -304,6 +327,7 @@ async fn refute_one(
     let mut usage: Vec<Value> = Vec::new();
     let mut inspections = 0usize;
     let mut nudged = false;
+    let mut seen_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
 
     for _ in 0..steps.max(1) {
         let completion = match provider
@@ -353,6 +377,28 @@ async fn refute_one(
                 continue;
             }
         };
+
+        // A stall guard: repeating the identical read/list/search call means the
+        // model is not making progress, and retrying only burns the budget.
+        if matches!(
+            call.name.as_str(),
+            READ_FILE_TOOL_NAME | LIST_FILES_TOOL_NAME | SEARCH_TOOL_NAME
+        ) {
+            let count = seen_calls
+                .entry((call.name.clone(), call.arguments.clone()))
+                .or_insert(0);
+            *count += 1;
+            if *count > REFUTE_MAX_IDENTICAL_CALLS {
+                return RefuteOutcome::unsure(
+                    format!(
+                        "the model repeated the identical {} call {} times",
+                        call.name, *count
+                    ),
+                    calls,
+                    usage,
+                );
+            }
+        }
 
         match call.name.as_str() {
             READ_FILE_TOOL_NAME => {
@@ -443,6 +489,13 @@ async fn refute_one(
                 );
             }
         }
+        if read_bytes + context_bytes > REFUTE_READ_BYTES {
+            return RefuteOutcome::unsure(
+                format!("refutation read more than {REFUTE_READ_BYTES} bytes of source"),
+                calls,
+                usage,
+            );
+        }
     }
 
     RefuteOutcome::unsure(
@@ -481,6 +534,23 @@ fn parse_refutation(
         serde_json::from_value(arguments.get("evidence").cloned().unwrap_or(json!([])))
             .map_err(|error| format!("evidence is malformed: {error}"))?;
 
+    // Only a `refuted` verdict rests on the quoted lines, so only it is held to
+    // them. A `stands`/`unsure` answer may mention evidence, but it does not
+    // change the outcome and is not validated: a paraphrase must not turn a
+    // blocking `stands` into an `unsure` with a rewritten reason.
+    if verdict != "refuted" {
+        return Ok(RefuteOutcome {
+            verdict,
+            reason,
+            evidence: Vec::new(),
+            calls: 0,
+            usage: Vec::new(),
+            cacheable: true,
+            invalid_evidence: false,
+            from_cache: false,
+        });
+    }
+
     let evidence_problems = evidence_errors(source, &evidence);
     if !evidence_problems.is_empty() {
         return Ok(RefuteOutcome {
@@ -494,6 +564,7 @@ fn parse_refutation(
             usage: Vec::new(),
             cacheable: false,
             invalid_evidence: true,
+            from_cache: false,
         });
     }
 
@@ -505,6 +576,7 @@ fn parse_refutation(
         usage: Vec::new(),
         cacheable: true,
         invalid_evidence: false,
+        from_cache: false,
     })
 }
 
@@ -993,5 +1065,185 @@ mod tests {
         assert!(report.findings[0].refutation.is_none());
         assert!(report.blocks(&[Priority::P0, Priority::P1], false));
         assert_eq!(*provider.calls.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_block_gate_combines_quorum_and_refutation() {
+        let mut report = p1_report();
+        let finding = &mut report.findings[0];
+
+        // No quorum alone already unblocks, even without a refutation.
+        finding.agreement = Some(crate::model::Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
+        });
+        assert!(!finding.blocks(&[Priority::P0, Priority::P1], false));
+
+        // A quorum with a refuted verdict unblocks too.
+        finding.agreement = Some(crate::model::Agreement {
+            runs_seen: 2,
+            runs_total: 3,
+            required: 2,
+            quorum: true,
+            advisory: false,
+        });
+        finding.refutation = Some(Refutation {
+            verdict: "refuted".into(),
+            reason: String::new(),
+            evidence: Vec::new(),
+            model: "test-model".into(),
+            prompt_sha256: String::new(),
+            schema_sha256: String::new(),
+            usage: None,
+        });
+        assert!(!finding.blocks(&[Priority::P0, Priority::P1], false));
+
+        // A quorum without a refutation blocks: neither condition dropped the
+        // other when the two gates were merged.
+        finding.refutation = None;
+        assert!(finding.blocks(&[Priority::P0, Priority::P1], false));
+    }
+
+    #[tokio::test]
+    async fn a_finding_without_a_quorum_is_not_a_refutation_candidate() {
+        let provider = MockProvider::new(vec![]);
+        let mut report = p1_report();
+        report.findings[0].agreement = Some(crate::model::Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
+        });
+        let output = tempfile::tempdir().unwrap();
+        let summary = run(
+            &provider,
+            &mut report,
+            output.path(),
+            "rev-1",
+            RefuteMode::Blocking,
+        )
+        .await;
+        assert_eq!(summary.candidates, 0);
+        assert_eq!(*provider.calls.lock().unwrap(), 0);
+        assert!(report.findings[0].refutation.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stands_verdict_is_not_penalised_for_extra_evidence() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(verdict_round(
+                "stands",
+                json!([{"path": "payment.py", "line": 19, "quote": "a paraphrase"}]),
+            )),
+        ]);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        let summary = run(
+            &provider,
+            &mut report,
+            output.path(),
+            "rev-1",
+            RefuteMode::Blocking,
+        )
+        .await;
+
+        let refutation = report.findings[0].refutation.as_ref().unwrap();
+        assert_eq!(refutation.verdict, "stands");
+        assert!(refutation.evidence.is_empty());
+        assert_eq!(summary.invalid_evidence, 0);
+        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+    }
+
+    #[tokio::test]
+    async fn repeating_the_identical_read_is_a_stall_and_keeps_blocking() {
+        let provider =
+            MockProvider::new(vec![Ok(read_round()), Ok(read_round()), Ok(read_round())]);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        let summary = run(
+            &provider,
+            &mut report,
+            output.path(),
+            "rev-1",
+            RefuteMode::Blocking,
+        )
+        .await;
+
+        assert_eq!(summary.unsure, 1);
+        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+    }
+
+    #[tokio::test]
+    async fn a_provider_error_is_not_recorded_as_a_cache_hit() {
+        let provider = MockProvider::new(vec![Err(ProviderError::request("upstream gone"))]);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        run(
+            &provider,
+            &mut report,
+            output.path(),
+            "rev-1",
+            RefuteMode::Blocking,
+        )
+        .await;
+
+        let text = std::fs::read_to_string(output.path().join("refutation.jsonl")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(record["cache"], false, "{record:#}");
+        assert_eq!(record["verdict"], "unsure");
+    }
+
+    #[tokio::test]
+    async fn the_read_budget_is_a_hard_stop() {
+        let repo = tempfile::tempdir().unwrap();
+        // ~400 KB across 4000 lines, so a 400-line read is capped at 32 KB.
+        let mut source_text = String::new();
+        for index in 0..4000 {
+            source_text.push_str(&format!("line_{index} {}\n", "x".repeat(90)));
+        }
+        std::fs::write(repo.path().join("big.py"), &source_text).unwrap();
+        let source = crate::source::WorktreeSource::new(repo.path());
+        let profile = crate::scope::ReviewScope::default().profile();
+
+        let rounds: Vec<_> = (0..12)
+            .map(|index| {
+                let start = index * 400 + 1;
+                Ok(refute_completion(
+                    READ_FILE_TOOL_NAME,
+                    json!({"path": "big.py", "line_start": start, "line_end": start + 399}),
+                ))
+            })
+            .collect();
+        let provider = MockProvider::new(rounds);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        let summary = refute_blocking(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::Blocking,
+                steps: 12,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            &source,
+            &["big.py".to_string()],
+            "rev-1",
+            &[Priority::P0, Priority::P1],
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.unsure, 1);
+        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        let reason = &report.findings[0].refutation.as_ref().unwrap().reason;
+        assert!(reason.contains("read more than"), "{reason}");
     }
 }

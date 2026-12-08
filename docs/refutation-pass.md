@@ -136,9 +136,17 @@ pub refutation: Option<Refutation>,
 ```
 
 `None` bei `score`, `gym` und wenn der Gegencheck aus ist – das Verhalten ist
-dann exakt wie heute. Die Priorität wird **nicht** verändert, es gibt also kein
-`priority_before_refutation`. `blocks()` bekommt nur die zusätzliche Bedingung
-`refutation.as_ref().is_none_or(|r| !r.refuted())`.
+dann exakt wie heute: `findings.scored.json`, `findings.jsonl` und `run.json`
+sind bei `--refute off` byte-identisch zu einem Lauf vor dem Gegencheck (die
+Summary wird per `skip_serializing_if` weggelassen, die Refutation-Felder nur
+bei gesetztem `refutation` geschrieben). Die Priorität wird **nicht** verändert,
+es gibt also kein `priority_before_refutation`. `blocks()` verundet den
+Agreement-Quorum mit dem Gegencheck:
+
+```rust
+self.agreement.as_ref().is_none_or(|a| a.quorum)
+    && !self.refutation.as_ref().is_some_and(|r| r.refuted())
+```
 
 ### 4.2 Summaries
 
@@ -255,9 +263,10 @@ Guardrails analog zum Review-Loop:
 * **Mindestens ein Read vor der Submission.** Sonst ist es keine Prüfung,
   sondern eine Behauptung (vgl. die `reads == 0`-Sperre in `round.rs`).
 * Eigener Lese-/Kontext-Byte-Budgettopf, deutlich kleiner als der Review-Loop
-  (`MAX_CONTEXT_READ_BYTES` = 1 MiB); Vorschlag 256 KiB pro Finding.
-* Identische Tool-Calls werden erkannt (Stall-Schutz), Budgets sind harte
-  Stopps.
+  (`MAX_CONTEXT_READ_BYTES` = 1 MiB): `REFUTE_READ_BYTES` = 256 KiB pro Finding.
+* Identische Read-/List-/Search-Calls werden erkannt (Stall-Schutz): ab dem
+  dritten identischen Call bricht der Loop mit `unsure` ab
+  (`REFUTE_MAX_IDENTICAL_CALLS` = 2). Budgets sind harte Stopps, kein Hinweis.
 * `refute_steps` (Default 8) begrenzt die Runden, `refute_max` (Default 10) die
   Anzahl Kandidaten pro Lauf.
 * Findings werden vor dem Loop dedupliziert (gleicher Fingerprint ⇒ ein Loop).
@@ -273,6 +282,11 @@ verifiziert werden kann, mit derselben Prüfung, die schon Findings validiert
 existiert, Zitat kommt an dieser Zeile vor. Schlägt auch nur ein Zitat fehl,
 wird das Verdikt auf `unsure` gesetzt und `invalid_evidence` erhöht. Damit kann
 das Modell ein Finding nicht mit erfundener Evidenz wegdiskutieren.
+
+Nur ein `refuted` stützt sich auf die Zitate, also wird auch nur `refuted` an
+ihnen gemessen. Bei `stands`/`unsure` wird die Evidenz verworfen und nicht
+validiert: eine Paraphrase darf ein blockierendes `stands` nicht in ein
+`unsure` mit umgeschriebener Begründung verwandeln.
 
 ## 8. Cache
 

@@ -178,7 +178,10 @@ pub struct MultiRunReport {
     pub duration_ms: u128,
     pub dedup: DedupReport,
     pub agreement: AgreementSummary,
-    /// The counter-check of blocking findings, when it ran.
+    /// The counter-check of blocking findings, when it ran. Omitted when the
+    /// pass is off, so `--refute off` keeps the run record byte-identical to one
+    /// from before the counter-check existed.
+    #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
     /// SHA-256 over the union findings and the effective policy: the identity of
     /// the reviewed input, so two aggregates can be compared without diffing

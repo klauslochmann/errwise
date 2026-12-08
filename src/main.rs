@@ -383,6 +383,13 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             .refutation
             .as_ref()
             .is_some_and(|refutation| refutation.refuted());
+        let mut marker = String::new();
+        if advisory {
+            marker.push_str(" ADVISORY");
+        }
+        if refuted {
+            marker.push_str(" REFUTED");
+        }
         println!(
             "{} {} {}:{}-{} {} [{}]{} {}",
             finding.priority,
@@ -392,11 +399,7 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             finding.line_end,
             finding.baseline_status.as_str(),
             finding.matched_rule.as_deref().unwrap_or("default"),
-            format!(
-                "{}{}",
-                if advisory { " ADVISORY" } else { "" },
-                if refuted { " REFUTED" } else { "" }
-            ),
+            marker,
             finding.message
         );
     }
