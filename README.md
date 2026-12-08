@@ -205,8 +205,9 @@ export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
   `ERRWISE_HEADERS_OPENROUTER`. For the same header name the provider-specific
   value wins.
 - The headers are sent with every call of the run, including the deduplication
-  calls. An `Authorization` header set this way replaces the bearer token built
-  from the API key variable, so a gateway can use its own credential format.
+  and counter-check calls. An `Authorization` header set this way replaces the
+  bearer token built from the API key variable, so a gateway can use its own
+  credential format.
 - A URL that is empty, unparsable or not `http`/`https` fails before the first
   request, as does a malformed header list or an empty header value. Exit code
   `2`, like any other configuration error.
@@ -326,8 +327,8 @@ errwise review repo --repo . --include 'src/**'
 
 Every request and its answer land in that directory as
 `0001-request.json`, `0001-response.json`, `0002-request.json`, … in the order
-they were sent — review rounds, the dedup adjudication and `errwise health`
-alike, because all of them use the same transport.
+they were sent — review rounds, the dedup adjudication, the counter-check and
+`errwise health` alike, because all of them use the same transport.
 
 - The request file holds the URL, the full body and the header *names*.
   Credentials are not written: the bearer token and an `Authorization` header
@@ -490,6 +491,11 @@ match with an unknown decisive fact is downgraded to P2 and marked `unverified`.
 This makes priorities repeatable for identical findings and policy input. It
 does **not** make detection repeatable, and it does not prove that a finding is
 true. A wrong observation can be stably wrong.
+
+The counter-check is the one deliberate exception, and it only moves in one
+direction: it can turn a blocking finding into a reported, non-blocking one when
+the code proves it wrong, but it never raises a priority. See
+[Counter-checking blocking findings](#counter-checking-blocking-findings).
 
 Every submission is validated before scoring:
 
@@ -715,9 +721,10 @@ schema and built-in policy directly instead of passing `--scope` on the CLI.
 - Selected source code and prompts are sent to the configured model provider.
   Check that provider's data policy before reviewing private code.
 - Cost depends on repository size, model and `--runs`. Review usage is recorded
-  in `run-N/run.json` (or `run.json` with `--runs 1`), and dedup usage in
-  `dedup-report.json`, when the provider reports it. Start with `--runs 1` and
-  a narrow diff.
+  in `run-N/run.json` (or `run.json` with `--runs 1`), dedup usage in
+  `dedup-report.json`, and counter-check usage in the `refutation` summary of
+  `run.json` and in `refutation.jsonl`, when the provider reports it. Start with
+  `--runs 1` and a narrow diff.
 - Errwise reviews error handling and selected reliability mechanisms. It is not a
   general AI reviewer.
 - Findings are not proof of a defect. Review them like any other automated
