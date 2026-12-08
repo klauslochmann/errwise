@@ -1,4 +1,5 @@
-You decide whether two error-handling findings describe the same defect.
+You decide whether two findings describe the same defect, whether they come
+from the error-handling or the reliability vocabulary.
 
 You are given pairs of findings. Each pair comes from two independent reviews of
 the same revision of the same repository. Both findings are already validated
