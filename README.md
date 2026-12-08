@@ -2,12 +2,50 @@
 
 **LLM observations. Deterministic priorities.**
 
+> The direction on this branch changes the second half of that line. See
+> [What we are building](#what-we-are-building), and the design in
+> [docs/rule-lifecycle.md](docs/rule-lifecycle.md).
+
 Errwise is an AI review agent and CI-friendly CLI for error-handling and
 reliability defects. It reviews pull-request diffs or whole repositories using
 OpenAI or OpenRouter: the agent reads the code with tools and extracts findings
 and evidence, while a versioned policy assigns P0–P3 in deterministic Rust
 code. Results are written as Markdown, JSON and SARIF, with CI-friendly exit
 codes. GitHub Copilot and MCP are not required.
+
+## What we are building
+
+The tool above assigns P0–P3 with a versioned policy, and that policy decides on *facts the model
+reports about the code*: how far a failure reaches, who can trigger it, whether a test covers it. A
+model cannot observe most of that. It guesses, and the guess is fed to deterministic code that turns
+it into a severity. The arithmetic is deterministic; the input is not. Worse, the user sees
+high-severity findings that the rest of the pipeline then withdraws, so the severity means less than
+it appears to.
+
+This branch replaces that with three commands and three artefacts, so that the decision to block a
+build rests on something a reader can check:
+
+| Command | Reads | Writes |
+| --- | --- | --- |
+| `errwise exploration` | code | `exploration.json` — what the model saw and how uncertain the runs were |
+| `errwise curate` | exploration files, a rule file | a rule file, as a candidate a human accepts |
+| `errwise review --rules <file>` | code, a rule file | the gate file a PR check consumes |
+
+No verdict is written into `exploration.json`: it carries what was seen and how many runs agreed,
+and nothing a build could be failed on. Something that carries a verdict will eventually be used as
+a gate, and a learning run is not a gate.
+
+The **rule file** is the only place a gate decision is authored. Each rule carries a disposition,
+the literal idiom it is about, the sites it was learned from, and the benign twins that keep it
+precise. A finding blocks only when its rule says `blocking` *and* that rule's idiom occurs literally
+on the lines the finding points at — so a mis-picked rule cannot block on a label alone.
+
+In one line: **the model reports sites, the tool establishes facts, and the rules decide what
+blocks.**
+
+What is implemented on this branch, and what is still a design, is listed at the top of
+[docs/rule-lifecycle.md](docs/rule-lifecycle.md). That document is the design; the rest of this
+README describes the released tool, which this branch does not change.
 
 > **Early technical preview:** v0.3.0 is the third release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
