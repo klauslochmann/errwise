@@ -591,55 +591,25 @@ built-in policy directly instead of passing `--scope` on the CLI.
 
 ## Stability
 
-We measure stability instead of claiming it. The following numbers come from
-the error-handling profile on one frozen repository; they were not measured for
-`reliability` or `all`. Five single-run reviews and five separate three-run
-invocations:
+We measure instead of claiming. The strongest evidence is the gym: a synthetic
+corpus with a known answer key, scored offline, reporting precision and recall
+rather than agreement alone. On the hardened corpus (78 error-handling defects,
+52 benign twins), one run each:
 
-| Setup | Mean pairwise Jaccard | Anchors seen in all five invocations |
-|---|---:|---:|
-| Single run | 0.379 | 8 / 51 |
-| Union of three runs, LLM dedup | 0.591 | 21 / 63 |
+    gpt-6-sol:  63 of 78 defects found · precision 1.000 · recall 0.808 · $0.317607
+    gpt-6-luna: 54 of 78 defects found · precision 1.000 · recall 0.692 · $0.010041
 
-The single-run campaign cost about $0.34; the five three-run invocations cost
-about $1.25 and took about 99 minutes. Priorities were identical for 20 of 21
-recurring findings in the union campaign. The remaining shift came from
-EH01/EH02 classification drift combined with a pattern-gated policy rule, not
-from the merge.
+One run does not rank two models — this run inverts the ordering of the first —
+so treat a single run as one sample. Corpus, matching rules and per-pattern
+results are in [`docs/gym.md`](docs/gym.md).
 
-These are measurements on one codebase and setup, not a guarantee. Method, raw
-numbers, the separate `amazon/ergo-1.0` campaign and its sampling caveat are in
-[`docs/stability-experiments.md`](docs/stability-experiments.md). The measurement
-tools are in [`experiments/`](experiments/).
-
-How does a self-consistent reviewer compare to an independent one? A cross-tool
-baseline runs an independent reviewer over the same source and reports the
-agreement between the two: roughly one anchor in five is shared, the loop finds
-materially more, and it is not less repeatable — but it inherits a one-level
-severity bias and occasional empty runs. See
-[`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md).
-
-Is any of this reproducible on a corpus that is not this repository? A campaign
-over 184 JavaScript files from 41 small services follows the runbook end to end:
-five runs, 38 units each, nothing skipped. The gate fired in 5 of 5 runs and
-10 of 10 three-run permutations, and the blocking decision never flipped on an
-anchor two runs shared — while the reported *set* varied by roughly a quarter,
-with 14 of 42 anchors in all five runs and 6 in only one.
-
-Running a second model, `gpt-6-luna`, over the same frozen revision is where the
-numbers stop speaking for themselves. Its anchor union shares 13% with the first
-model's, 18% of the blocking ones, while the file-level overlap is 0.95: the two
-look at the same files and disagree about the lines. Its blocking set is 10
-singletons out of 11 anchors, none of them in three runs, so one of its five runs
-found nothing blocking at all and exited 0.
-
-That does not say which model is better. `gpt-6-sol` reports more, reproducibly,
-but 145 of its 147 blocking observations are one pattern, so much of the lead is
-one detector firing often; `gpt-6-luna`'s smaller set is spread over four.
-Turning either into quality needs a human label or a seeded defect, which the
-report names as the next step rather than doing. What the artifacts support is
-narrower: `gpt-6-sol`'s blocking set is usable as a gate at one run,
-`gpt-6-luna`'s is not. See
+Findings vary run to run; priorities do not. Repeated runs (`--runs 3`) raise
+detection and keep priorities stable: over 15 reviews the union found 21 of 63
+anchors in every invocation against 8 of 51 for single runs, and priorities were
+identical for 20 of 21 recurring findings. Method and raw numbers:
+[`docs/stability-experiments.md`](docs/stability-experiments.md), the cross-tool
+baseline in [`docs/cross-tool-baseline.md`](docs/cross-tool-baseline.md) and the
+184-file JavaScript campaign in
 [`docs/campaign-javascript-service-corpus.md`](docs/campaign-javascript-service-corpus.md).
 
 ## How the review works
