@@ -1,6 +1,8 @@
 # Working modes: exploration, review, curation
 
-Status: proposal. Names, schemas and flags here are not implemented yet.
+Status: proposal. Names, schemas and flags here are not implemented yet, with one exception:
+`errwise exploration` exists (`src/exploration.rs`) and writes the artefact described below. The
+rest — `review` with a rule file, and `curate` — is still a design.
 
 ## Terms
 

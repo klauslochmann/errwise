@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
-use errwise::model::{ProviderKind, ReviewInput};
+use errwise::model::{Priority, ProviderKind, ReviewInput};
 use errwise::policy::Policy;
 use errwise::review::multi::DedupMode;
 use errwise::review::{
@@ -33,6 +33,12 @@ enum Command {
     Review {
         #[command(subcommand)]
         mode: Box<ReviewCommand>,
+    },
+    /// Look at code and write exploration.json: what was seen, and how uncertain
+    /// it was. Never gates, and never exits non-zero for a finding.
+    Exploration {
+        #[command(subcommand)]
+        mode: Box<ExplorationCommand>,
     },
     /// Re-score an existing findings.raw.json without calling an LLM.
     Score(ScoreArgs),
@@ -185,8 +191,21 @@ enum ReviewCommand {
     Repo(ReviewArgs),
 }
 
+#[derive(Debug, Subcommand)]
+enum ExplorationCommand {
+    /// Explore changed lines between the merge base and head.
+    Diff(ExplorationArgs),
+    /// Explore all tracked files.
+    Repo(ExplorationArgs),
+}
+
+/// Flags shared by `review` and `exploration`.
+///
+/// Both commands run the same pipeline and differ only in what they do with the
+/// result. Keeping the shared flags here is what stops the two command lines
+/// from drifting apart.
 #[derive(Debug, Args, Clone)]
-struct ReviewArgs {
+struct ReviewCommon {
     /// Git base ref. The diff starts at merge-base(base, head).
     #[arg(long, default_value = "origin/main", env = "ERRWISE_BASE")]
     base: String,
@@ -212,18 +231,6 @@ struct ReviewArgs {
     /// Policy YAML; defaults to the built-in policy of the selected scope.
     #[arg(long)]
     policy: Option<PathBuf>,
-    /// Output directory for JSON, Markdown and SARIF artifacts.
-    #[arg(long, default_value = ".errwise")]
-    output: PathBuf,
-    /// Existing baseline JSON.
-    #[arg(long)]
-    baseline: Option<PathBuf>,
-    /// Only block on new/changed findings when a baseline is active.
-    #[arg(long)]
-    baseline_aware: bool,
-    /// Priorities that fail the build.
-    #[arg(long, default_value = "P0,P1")]
-    fail_on: String,
     /// Provider.
     #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
     provider: ProviderKind,
@@ -302,6 +309,38 @@ struct ReviewArgs {
     /// submits; this is the primary cost control.
     #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
     max_steps: usize,
+}
+
+#[derive(Debug, Args, Clone)]
+struct ReviewArgs {
+    #[command(flatten)]
+    common: ReviewCommon,
+    /// Output directory for JSON, Markdown and SARIF artifacts.
+    #[arg(long, default_value = ".errwise")]
+    output: PathBuf,
+    /// Existing baseline JSON.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Only block on new/changed findings when a baseline is active.
+    #[arg(long)]
+    baseline_aware: bool,
+    /// Priorities that fail the build.
+    #[arg(long, default_value = "P0,P1")]
+    fail_on: String,
+}
+
+/// Flags of `exploration`.
+///
+/// The gate flags are absent on purpose: exploration never gates, so there is no
+/// `--fail-on` and no baseline. Everything else is shared with `review` through
+/// `ReviewCommon`, so the two command lines cannot drift apart.
+#[derive(Debug, Args, Clone)]
+struct ExplorationArgs {
+    #[command(flatten)]
+    common: ReviewCommon,
+    /// Output directory for `exploration.json` and the pipeline's own artefacts.
+    #[arg(long, default_value = ".errwise-exploration")]
+    output: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -442,6 +481,53 @@ fn usage_summary(usage: &[serde_json::Value]) -> String {
     text
 }
 
+/// The pipeline options both commands build.
+///
+/// `exploration` and `review` run the same pipeline and differ in what they do
+/// with the result, so the gate settings are parameters: exploration passes its
+/// own (it never gates), review takes them from the command line.
+fn pipeline_options(
+    common: &ReviewCommon,
+    output: PathBuf,
+    mode: ReviewMode,
+    fail_on: Vec<Priority>,
+    baseline_path: Option<PathBuf>,
+    baseline_aware: bool,
+    sampling: errwise::providers::SamplingOptions,
+) -> ReviewOptions {
+    let exclude = if common.exclude.is_empty() {
+        default_excludes()
+    } else {
+        common.exclude.clone()
+    };
+    ReviewOptions {
+        repo: common.repo.clone(),
+        mode,
+        scope: Some(common.scope),
+        extend_prompt: common.extend_prompt.clone(),
+        policy_path: common.policy.clone(),
+        output_dir: output,
+        baseline_path,
+        include: common.include.clone(),
+        exclude,
+        max_file_bytes: common.max_file_bytes,
+        max_unit_chars: common.max_unit_chars,
+        context_lines: common.context_lines,
+        max_units: common.max_units,
+        fail_on,
+        baseline_aware,
+        max_repairs: common.max_repairs,
+        sampling,
+        max_steps: common.max_steps,
+        refute: errwise::review::RefuteOptions {
+            mode: common.refute,
+            max: common.refute_max,
+            steps: common.refute_steps,
+            cache_path: common.refute_cache.clone(),
+        },
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match run(Cli::parse()).await {
@@ -459,13 +545,25 @@ async fn run(cli: Cli) -> Result<i32> {
             let (review_mode, args) = match *mode {
                 ReviewCommand::Diff(args) => (
                     ReviewMode::Diff {
-                        base: args.base.clone(),
-                        head: args.head.clone(),
+                        base: args.common.base.clone(),
+                        head: args.common.head.clone(),
                     },
                     args,
                 ),
                 ReviewCommand::Repo(args) => (ReviewMode::Repo, args),
             };
+            let ReviewArgs {
+                common,
+                output,
+                baseline,
+                baseline_aware,
+                fail_on,
+            } = args;
+            // `args` keeps naming the shared flags: the rest of this arm reads
+            // them, and only the gate settings differ from `exploration`.
+            let args = common;
+            let fail_on = parse_fail_on(&fail_on)?;
+
             // Validate the prompt extension before anything else: a bad file
             // must fail once, up front, and not after a multi-run has already
             // announced itself and created output directories.
@@ -484,37 +582,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 args.model.clone(),
                 sampling.clone(),
             )?;
-            let exclude = if args.exclude.is_empty() {
-                default_excludes()
-            } else {
-                args.exclude.clone()
-            };
-            let options = ReviewOptions {
-                repo: args.repo,
-                mode: review_mode,
-                scope: Some(args.scope),
-                extend_prompt: args.extend_prompt,
-                policy_path: args.policy,
-                output_dir: args.output.clone(),
-                baseline_path: args.baseline,
-                include: args.include,
-                exclude,
-                max_file_bytes: args.max_file_bytes,
-                max_unit_chars: args.max_unit_chars,
-                context_lines: args.context_lines,
-                max_units: args.max_units,
-                fail_on: parse_fail_on(&args.fail_on)?,
-                baseline_aware: args.baseline_aware,
-                max_repairs: args.max_repairs,
+            let options = pipeline_options(
+                &args,
+                output.clone(),
+                review_mode,
+                fail_on,
+                baseline,
+                baseline_aware,
                 sampling,
-                max_steps: args.max_steps,
-                refute: errwise::review::RefuteOptions {
-                    mode: args.refute,
-                    max: args.refute_max,
-                    steps: args.refute_steps,
-                    cache_path: args.refute_cache.clone(),
-                },
-            };
+            );
 
             // The counter-check may use a different (usually cheaper) model.
             let refute_provider = match &args.refute_model {
@@ -539,7 +615,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     "errwise: {} finding(s), exit {} — artifacts in {}",
                     outcome.report.findings.len(),
                     outcome.run.exit_code,
-                    args.output.display()
+                    output.display()
                 );
                 print_findings(&outcome.report);
                 return Ok(outcome.run.exit_code);
@@ -581,7 +657,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 outcome.run.findings_total_across_runs,
                 outcome.run.dedup.merged_away,
                 outcome.run.exit_code,
-                args.output.display()
+                output.display()
             );
             println!(
                 "errwise: dedup {} — {}",
@@ -605,6 +681,120 @@ async fn run(cli: Cli) -> Result<i32> {
             print_refutation(&outcome.run.refutation);
             print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
+        }
+        Command::Exploration { mode } => {
+            let (review_mode, args) = match *mode {
+                ExplorationCommand::Diff(args) => (
+                    ReviewMode::Diff {
+                        base: args.common.base.clone(),
+                        head: args.common.head.clone(),
+                    },
+                    args,
+                ),
+                ExplorationCommand::Repo(args) => (ReviewMode::Repo, args),
+            };
+
+            // Same up-front validation as `review`: a bad prompt extension has
+            // to fail once, before the run creates output directories.
+            errwise::scope::ReviewPrompt::load(
+                args.common.scope.profile(),
+                args.common.extend_prompt.as_deref(),
+            )?;
+            let sampling = errwise::providers::sampling_from_env(
+                args.common.provider,
+                args.common.temperature,
+                args.common.provider_slug.clone(),
+                args.common.no_reasoning,
+            )?;
+            let provider = errwise::providers::make_provider(
+                args.common.provider,
+                args.common.model.clone(),
+                sampling.clone(),
+            )?;
+
+            // `fail_on` does not gate anything here: it selects which findings
+            // the counter-check looks at, and a counter-check verdict is a label
+            // curation reads, not a build decision. It stays P0/P1 while the
+            // pipeline still speaks in priorities, and disappears with the
+            // two-level gate.
+            let options = pipeline_options(
+                &args.common,
+                args.output.clone(),
+                review_mode,
+                parse_fail_on("P0,P1")?,
+                None,
+                false,
+                sampling,
+            );
+
+            let refute_provider = match &args.common.refute_model {
+                Some(model) if args.common.refute != errwise::review::RefuteMode::Off => {
+                    Some(errwise::providers::make_provider(
+                        args.common.provider,
+                        model.clone(),
+                        options.sampling.clone(),
+                    )?)
+                }
+                _ => None,
+            };
+
+            let dedup_options = DedupOptions {
+                mode: args.common.dedup,
+                window: args.common.dedup_window,
+                batch: args.common.dedup_batch,
+                cache_path: args.common.dedup_cache.clone(),
+            };
+            let multi_options = MultiReviewOptions {
+                review: options,
+                runs: args.common.runs,
+                dedup: dedup_options,
+            };
+            let dedup_provider = match (&args.common.dedup_model, args.common.dedup) {
+                (Some(model), DedupMode::Llm) => Some(errwise::providers::make_provider(
+                    args.common.provider,
+                    model.clone(),
+                    multi_options.review.sampling.clone(),
+                )?),
+                _ => None,
+            };
+
+            let mut reviewer = MultiReviewer::new(&provider);
+            if let Some(dedup_provider) = &dedup_provider {
+                reviewer = reviewer.with_dedup_provider(dedup_provider);
+            }
+            if let Some(refute_provider) = &refute_provider {
+                reviewer = reviewer.with_refute_provider(refute_provider);
+            }
+
+            let outcome = reviewer.run(&multi_options).await?;
+
+            let document = errwise::exploration::ExplorationDocument::from_outcome(
+                &outcome.report,
+                &outcome.runs,
+                &outcome.run,
+            );
+            let path = document.write(&args.output)?;
+
+            println!(
+                "errwise: explored {} run(s), {} observation(s) ({} before dedup, {} merged) — {}",
+                outcome.run.runs_completed,
+                outcome.report.findings.len(),
+                outcome.run.findings_total_across_runs,
+                outcome.run.dedup.merged_away,
+                path.display()
+            );
+            if outcome.run.runs_failed > 0 {
+                eprintln!(
+                    "errwise: warning: {} of {} run(s) failed; the support count rests on the {} completed run(s)",
+                    outcome.run.runs_failed,
+                    outcome.run.runs_requested,
+                    outcome.run.runs_completed
+                );
+            }
+            // Exploration never gates: a finding is not a result here, it is raw
+            // material for curation. The exit code says whether the exploration
+            // completed, and nothing else.
+            Ok(EXIT_OK)
         }
         Command::Score(args) => {
             let profile = args.scope.profile();
