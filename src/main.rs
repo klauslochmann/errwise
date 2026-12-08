@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{Priority, ProviderKind, ReviewInput};
+// The curation call goes through the provider trait, not the concrete type.
 use errwise::policy::Policy;
+use errwise::providers::ReviewProvider as _;
 use errwise::review::multi::DedupMode;
 use errwise::review::{
     default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
@@ -40,6 +42,9 @@ enum Command {
         #[command(subcommand)]
         mode: Box<ExplorationCommand>,
     },
+    /// Turn exploration files into a rule file. Writes a candidate; a human
+    /// accepts it.
+    Curate(CurateArgs),
     /// Re-score an existing findings.raw.json without calling an LLM.
     Score(ScoreArgs),
     /// Validate a findings JSON file against the schema and source evidence.
@@ -351,6 +356,43 @@ struct ExplorationArgs {
     /// Output directory for `exploration.json` and the pipeline's own artefacts.
     #[arg(long, default_value = ".errwise-exploration")]
     output: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct CurateArgs {
+    /// The rule file to revise. Omitted starts an empty one.
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
+    /// Exploration files to learn from. Repeatable.
+    #[arg(long = "from", value_name = "FILE", required = true)]
+    sources: Vec<PathBuf>,
+    /// Scope the curated rule file is written for.
+    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
+    scope: ReviewScope,
+    /// Where the candidate rule file is written. Defaults to `<rules>.next.yaml`,
+    /// or `<scope>.rules.next.yaml` when there is no rule file yet.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Accept the candidate in place: replace the rule file with it. Without
+    /// this the candidate is written but the rule file is left alone.
+    #[arg(long)]
+    write: bool,
+    /// Provider for the curation call. Curation is the one step that wants a
+    /// frontier model: it authors, rather than samples or applies.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
+    provider: ProviderKind,
+    /// Provider model ID; may also be set with ERRWISE_MODEL.
+    #[arg(long, env = "ERRWISE_MODEL")]
+    model: String,
+    #[arg(long)]
+    temperature: Option<f64>,
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
+    /// Largest material one curation call may send, in bytes.
+    #[arg(long, default_value_t = errwise::curate::MAX_MATERIAL_BYTES)]
+    max_material_bytes: usize,
 }
 
 #[derive(Debug, Args)]
@@ -855,6 +897,102 @@ async fn run(cli: Cli) -> Result<i32> {
             // Exploration never gates: a finding is not a result here, it is raw
             // material for curation. The exit code says whether the exploration
             // completed, and nothing else.
+            Ok(EXIT_OK)
+        }
+        Command::Curate(args) => {
+            let existing = errwise::curate::load_or_start(args.rules.as_deref(), args.scope)?;
+            let material = errwise::curate::load_material(&args.sources, args.max_material_bytes)?;
+            // The cheap check the curation job runs first: no material, no call.
+            if material.observations.is_empty() {
+                println!(
+                    "errwise: nothing to curate — the {} exploration file(s) carry no observation",
+                    args.sources.len()
+                );
+                return Ok(EXIT_OK);
+            }
+
+            let sampling = errwise::providers::sampling_from_env(
+                args.provider,
+                args.temperature,
+                args.provider_slug.clone(),
+                args.no_reasoning,
+            )?;
+            let provider =
+                errwise::providers::make_provider(args.provider, args.model.clone(), sampling)?;
+            let contract = errwise::providers::curation_contract()?;
+            let prompt = errwise::curate::prompt(&existing, &material, &args.sources)?;
+            let completion = provider.submit_contract(&contract, &prompt).await?;
+            let submission: errwise::curate::Submission =
+                serde_json::from_value(completion.payload.clone()).with_context(|| {
+                    format!(
+                        "curation submission is not a rule set: {}",
+                        serde_json::to_string(&completion.payload)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(400)
+                            .collect::<String>()
+                    )
+                })?;
+
+            let observations: std::collections::BTreeMap<_, _> = material
+                .observations
+                .iter()
+                .map(|observation| (observation.key.clone(), observation.clone()))
+                .collect();
+            let curation = errwise::curate::Curation::apply(submission, &existing, &observations)?;
+            let text = curation.render(&args.sources)?;
+
+            let candidate = args.out.clone().unwrap_or_else(|| match &args.rules {
+                Some(path) => path.with_extension("next.yaml"),
+                None => PathBuf::from(format!("{}.rules.next.yaml", args.scope.as_str())),
+            });
+            std::fs::write(&candidate, &text)
+                .with_context(|| format!("write {}", candidate.display()))?;
+
+            println!(
+                "errwise: curated {} rule(s) from {} observation(s) — {}",
+                curation.file.rules.len(),
+                curation.report.observations_used,
+                candidate.display()
+            );
+            println!(
+                "errwise: added {} · updated {} · kept {} · retired {} · corrected {} · dropped {}",
+                curation.report.added.len(),
+                curation.report.updated.len(),
+                curation.report.kept.len(),
+                curation.report.retired.len(),
+                curation.report.corrected.len(),
+                curation.report.dropped.len()
+            );
+            for correction in curation
+                .report
+                .corrected
+                .iter()
+                .chain(&curation.report.dropped)
+            {
+                println!(
+                    "errwise:   {} {} — {}",
+                    correction.kind, correction.rule_id, correction.detail
+                );
+            }
+            if let Some(usage) = &completion.usage {
+                println!(
+                    "errwise: curation {}",
+                    usage_summary(std::slice::from_ref(usage))
+                );
+            }
+            if args.write {
+                let Some(path) = &args.rules else {
+                    anyhow::bail!("--write needs --rules: there is no rule file to replace");
+                };
+                std::fs::copy(&candidate, path)
+                    .with_context(|| format!("replace {}", path.display()))?;
+                println!("errwise: accepted — {} replaced", path.display());
+            } else {
+                println!(
+                    "errwise: candidate written; review it and re-run with --write to accept it"
+                );
+            }
             Ok(EXIT_OK)
         }
         Command::Score(args) => {

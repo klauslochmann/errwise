@@ -23,6 +23,8 @@ pub const TOOL_NAME: &str = "submit_findings";
 pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
 pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
+/// The schema a curation call submits its rule set against.
+pub const CURATION_SCHEMA: &str = include_str!("../../schemas/rules.schema.json");
 /// The third, independent model contract: the adversarial counter-check of a
 /// blocking finding. Kept in its own tool so a refutation call can never submit
 /// a finding or a severity.
@@ -551,6 +553,17 @@ pub fn findings_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
         tool_name: TOOL_NAME,
         description,
         parameters: tool_parameters_for(profile.schema)?,
+    })
+}
+
+/// The contract of a curation call: one tool, and the rule set as its payload.
+pub fn curation_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: crate::curate::SYSTEM_PROMPT,
+        tool_name: crate::curate::TOOL_NAME,
+        description: "Submit the curated rule set. Cite the observations each rule was learned \
+                      from. Never invent an observation, never assign severity.",
+        parameters: schema_parameters(CURATION_SCHEMA)?,
     })
 }
 
@@ -1902,6 +1915,7 @@ mod reliability_schema_tests {
                 search_contract_for(&profile).unwrap(),
                 findings_contract_for(&profile).unwrap(),
                 dedup_contract().unwrap(),
+                curation_contract().unwrap(),
             ] {
                 check_strict_object(contract.tool_name, &contract.parameters, "parameters");
                 checked += 1;

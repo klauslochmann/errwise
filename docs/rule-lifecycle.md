@@ -16,7 +16,19 @@ Status: proposal, partly implemented on `feat/rule-lifecycle`.
   `--fail-on` is gone from `review`: with two levels there is nothing to choose. A run given no rule
   file keeps the historical P0/P1 band and says so on stderr, so an existing pipeline does not go
   silent on the day the flag disappears.
-- `curate` is still a design.
+- `errwise curate` exists (`src/curate.rs`), primitive by design. It follows thegan's memory
+  principle: one model call, capped material, and the model rewrites the rule file *whole* rather
+  than proposing a diff. It reads one or more `exploration.json` plus the current rule file and
+  writes a **candidate**; `--write` accepts it. The cheap check runs first: no observations, no call.
+
+  What the model proposes, the harness checks, and every check is reported rather than applied
+  silently. A rule must cite the observations it was learned from and they must exist; a rule whose
+  observations were all refuted is dropped; a rule that asks to block without naming an idiom is
+  demoted to `advisory`; ids must be unique and statements non-empty. Evidence is assembled from the
+  cited observations, not written by the model.
+
+  Deliberately out of scope for this first version: the gym, the analysers, and the promotion
+  threshold. Nothing here measures a rule — a human reads the candidate.
 
 ## Terms
 

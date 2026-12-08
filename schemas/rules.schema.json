@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Errwise rule curation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rules"],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/rule" }
+    }
+  },
+  "definitions": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "statement",
+        "default",
+        "gym_labels",
+        "idiom_hints",
+        "observation_ids",
+        "benign_twins"
+      ],
+      "properties": {
+        "id": { "type": "string", "description": "Stable id of the rule. Keep the id of a rule you are only revising." },
+        "statement": { "type": "string", "description": "The rule as prose, in the terms of the code." },
+        "default": { "type": "string", "enum": ["blocking", "advisory"], "description": "blocking only if this project would not ship the defect." },
+        "gym_labels": { "type": "array", "items": { "type": "string" }, "description": "The old taxonomy labels this rule corresponds to, for measurement." },
+        "idiom_hints": { "type": "array", "items": { "type": "string" }, "description": "Literal strings that occur in the source, not patterns. Required for a blocking rule." },
+        "observation_ids": { "type": "array", "items": { "type": "string" }, "description": "The keys of the observations this rule was learned from. At least one." },
+        "benign_twins": { "type": "array", "items": { "$ref": "#/definitions/twin" } }
+      }
+    },
+    "twin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "lines", "why"],
+      "properties": {
+        "path": { "type": "string" },
+        "lines": { "type": ["string", "null"], "description": "Line range, or null when unknown." },
+        "why": { "type": "string", "description": "Why this code looks like the rule and is not a defect." }
+      }
+    }
+  }
+}

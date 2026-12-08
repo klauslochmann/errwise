@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{ScoredFinding, ScoredReport};
 use crate::review::multi::MultiRunReport;
@@ -34,9 +34,12 @@ const KIND: &str = "errwise-exploration";
 /// `advisory`, a quorum flag — anything whose value could be read as "this
 /// should stop a build". The agreement is recorded as `support`, which says how
 /// many runs reported something without saying whether that is enough.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExplorationDocument {
-    pub kind: &'static str,
+    /// Always `errwise-exploration`. A `String` rather than a `&'static str`,
+    /// because curation reads these files back and a borrowed literal cannot be
+    /// deserialized.
+    pub kind: String,
     pub schema_version: u32,
     pub started_at: String,
     pub finished_at: String,
@@ -53,7 +56,7 @@ pub struct ExplorationDocument {
 }
 
 /// Which commit and tree the runs read, when the repository is a git work tree.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoRef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -62,7 +65,7 @@ pub struct RepoRef {
 }
 
 /// One completed run, without its verdicts.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRef {
     pub index: usize,
     pub status: String,
@@ -72,7 +75,7 @@ pub struct RunRef {
 }
 
 /// Which files a review unit held.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnitCoverage {
     pub unit: usize,
     pub files: Vec<String>,
@@ -80,7 +83,7 @@ pub struct UnitCoverage {
 }
 
 /// One observation: what the model reported, and the labels curation reads.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub id: String,
     pub fingerprint: String,
@@ -100,7 +103,7 @@ pub struct Observation {
 
 /// What the model reported: a location it can be held to, a quote that is
 /// checked against the line, and prose nothing machine-reads.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reported {
     pub path: String,
     pub line_start: usize,
@@ -115,14 +118,14 @@ pub struct Reported {
 /// the only facts left that a rule can be softened by: `exposure`,
 /// `data_class` and `blast_radius` only ever drove `P0`/`P1`, and the two-level
 /// gate does not need them.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DerivedFacts {
     pub observability: FactView,
     pub test_covers_path: FactView,
     pub recoverability: FactView,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactView {
     pub value: String,
     /// The analyser that established the value, or `None` for `unknown`.
@@ -136,14 +139,14 @@ pub struct FactView {
 /// empty when the dedup clustered findings of different shapes together and the
 /// membership can no longer be read off. Nothing here says whether the count is
 /// enough — that is a gate decision and does not belong in this artefact.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Support {
     pub runs: Vec<usize>,
     pub seen: usize,
     pub of: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefutationView {
     pub attempted: bool,
     pub verdict: String,
@@ -196,7 +199,7 @@ impl ExplorationDocument {
             .collect();
 
         Self {
-            kind: KIND,
+            kind: KIND.to_string(),
             schema_version: SCHEMA_VERSION,
             started_at: environment.started_at.clone(),
             finished_at: environment.finished_at.clone(),
@@ -339,7 +342,7 @@ mod tests {
     #[test]
     fn the_artefact_carries_no_verdict() {
         let document = ExplorationDocument {
-            kind: KIND,
+            kind: KIND.to_string(),
             schema_version: SCHEMA_VERSION,
             started_at: "2026-12-08T18:45:33Z".into(),
             finished_at: "2026-12-08T18:48:52Z".into(),
