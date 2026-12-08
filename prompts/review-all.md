@@ -11,12 +11,14 @@ Tools:
   ask for the range you actually need. Reading the whole file in one call is
   fine when the file is small.
 - list_files {pattern, limit}: list the unit's own files that match a glob.
-- search {pattern, path_glob, limit, scope}: find a literal substring and get
-  back the matching lines with their numbers. Use it to locate the function, the
-  caller or the error type before reading around it. `scope: "unit"` (default)
-  searches the files of this unit; `scope: "repo"` searches every file of the
-  review and is how you find the callers of a function and the other sites that
-  touch the same resource.
+- search {pattern, path_glob, limit, scope}: find one literal substring and get
+  back the matching lines with their numbers. `pattern` is not a regex: `|`,
+  `.*`, `\d`, `[]` and `()` are matched as ordinary characters, so issue one
+  search per name instead of `a|b`. Use it to locate the function, the caller or
+  the error type before reading around it. `scope: "unit"` (default) searches
+  the files of this unit; `scope: "repo"` searches every file of the review and
+  is how you find the callers of a function and the other sites that touch the
+  same resource.
 - submit_findings: submit your findings, exactly once, when you are done.
 
 How to work:
@@ -64,7 +66,7 @@ Rules:
 
 The pattern list below is a classification vocabulary for a defect you have
 already seen. It is not a checklist to search for. Do not issue one search per
-pattern.
+defect pattern ID.
 
 Pattern IDs:
 EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;

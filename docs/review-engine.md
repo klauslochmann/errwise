@@ -43,9 +43,10 @@ control arm. The code path is gone; the measurements are not.
 - `search {pattern, path_glob, limit, scope}` finds a literal substring and
   returns the matching lines with their numbers. It is the locate step: a model
   that has to guess line ranges from the inventory alone browses blind, while one
-  that can search goes straight at the code under review. `scope: "repo"` widens
-  it to the whole run, which is how the callers of a function are found; see
-  [Caller context](#caller-context).
+  that can search goes straight at the code under review. Unlike a regex, `|`,
+  `.*` and `()` are ordinary characters, so a model looking for several names
+  issues one search each. `scope: "repo"` widens it to the whole run, which is
+  how the callers of a function are found; see [Caller context](#caller-context).
 - A finding may only cite a file the model actually read. A submission before the
   first read, or one citing a file that was named but never opened, is an ordinary
   invalid submission: it goes back through the repair path, so the model can still
@@ -151,7 +152,10 @@ Reachability:
   through its `scope` (`"unit"` or `"repo"`) and `path_glob`. A path outside
   both is refused and reported back to the model, which may recover.
 - `search` is a literal substring match, not a regex: a regex invites a model to
-  search for the defect it expects rather than the construct in the code.
+  search for the defect it expects rather than the construct in the code. A
+  pattern that carries regex syntax and matches nothing is answered with that
+  fact, so the model corrects itself instead of treating the miss as a wrong
+  symbol name.
 - Line ranges are clamped to the file; a range that starts past the end is an
   error, a range that runs past the end is truncated.
 - There is no shell, no network, no write and no repository-wide listing beyond

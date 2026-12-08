@@ -399,11 +399,13 @@ or score them with the error-handling contract.
   generic EH rules are explicitly bounded to EH01–EH12 so they cannot preempt
   the RE rules.
 
-`run.json` records the scope, the prompt id (`error-handling-v2`,
-`reliability-v2`, `all-v2`) and the hashes of the prompt, schema and policy that
-were actually used. The id moved to `-v2` with the caller-context protocol: a
-v1 run could not read a caller, so a v2 finding set must never be compared with
-a v1 one as if only the model had changed. `--scope` is available on
+`run.json` records the scope, the prompt id (`error-handling-v3`,
+`reliability-v3`, `all-v3`) and the hashes of the prompt, schema and policy that
+were actually used. The id moved to `-v2` with the caller-context protocol (a
+v1 run could not read a caller) and to `-v3` when the search tool was spelled
+out as a literal substring rather than a regex, so a v3 finding set must never
+be compared with a v2 or v1 one as if only the model had changed. `--scope` is
+available on
 `review diff`, `review repo`, `validate`, `score`, `baseline create`, `policy`
 and `gym`; `gym score`
 defaults to `all` because an existing report may contain either vocabulary.

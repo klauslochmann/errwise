@@ -2477,7 +2477,7 @@ mod tests {
         let record: Value =
             serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
                 .unwrap();
-        assert_eq!(record["prompt_id"], "error-handling-v2+ext");
+        assert_eq!(record["prompt_id"], "error-handling-v3+ext");
         assert_eq!(
             record["agentic_prompt_sha256"],
             outcome.run.environment.agentic_prompt_sha256
@@ -2527,8 +2527,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(plain.run.environment.prompt_id, "error-handling-v2");
-        assert_eq!(extended.run.environment.prompt_id, "error-handling-v2+ext");
+        assert_eq!(plain.run.environment.prompt_id, "error-handling-v3");
+        assert_eq!(extended.run.environment.prompt_id, "error-handling-v3+ext");
         assert_ne!(
             plain.run.environment.agentic_prompt_sha256,
             extended.run.environment.agentic_prompt_sha256
