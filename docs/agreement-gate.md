@@ -1,113 +1,115 @@
-# Konzept: Übereinstimmungs-Gate („Quorum“) für blockierende Findings
+# Design: agreement gate ("quorum") for blocking findings
 
-Status: umgesetzt. Dieses Dokument hält die getroffenen Entscheidungen fest.
+Status: implemented. This document records the decisions that were taken.
 
-## 1. Ausgangslage
+## 1. Starting point
 
-`errwise review` führt mit `--runs N` mehrere unabhängige Reviews aus, vereinigt
-ihre Findings und dedupliziert sie (`src/review/multi.rs`). Die
-Blocking-Entscheidung fällt danach allein über die Priorität:
+`errwise review` runs several independent reviews with `--runs N`, unions their
+findings and deduplicates them (`src/review/multi.rs`). The blocking decision
+then rests on priority alone:
 
 ```
-blocking = priority in fail_on  und  (nicht baseline_aware oder new/changed)
+blocking = priority in fail_on  and  (not baseline_aware or new/changed)
 ```
 
-`ScoredReport::blocks` (`src/model.rs:377`) prüft genau das. Für jede
-Priorität in `--fail-on` (Default `P0,P1`) blockiert ein Finding, sobald es in
-der Union **irgendeines** Laufs auftaucht.
+`ScoredReport::blocks` (`src/model.rs`) checks exactly that. For every priority
+in `--fail-on` (default `P0,P1`) a finding blocks as soon as it appears in the
+union of **any** run.
 
-Das Problem ist in `docs/agentic-vs-baseline.md` (Abschnitt „The blocking set:
-what `--runs 3` actually stabilises“) vermessen: Das Gate feuert zuverlässig,
-aber **der Grund wiederholt sich nicht**. In der Kampagne waren 9 von 10
-blockierenden Ankern Einzeltreffer in einem von fünf Läufen. Ein `--runs 3`-Gate
-blockiert also regelmäßig einen PR wegen eines Findings, das kein anderer Lauf
-desselben Codes produziert hat.
+The problem is measured in `docs/agentic-vs-baseline.md` (section "The blocking
+set: what `--runs 3` actually stabilises"): the gate fires reliably, but **the
+reason does not repeat**. In the campaign nine of ten blocking anchors were
+single hits in one of five runs. A `--runs 3` gate therefore regularly blocks a
+PR for a finding no other run of the same code produced.
 
-Ziel dieser Änderung: **Ein P0/P1-Finding blockiert nur, wenn die Läufe
-übereinstimmen.** Alles darunter bleibt sichtbar, wird aber als Hinweis
-(advisory) statt als Block gemeldet.
+Goal of this change: **a P0/P1 finding blocks only when the runs agree.**
+Everything below that stays visible but is reported as a hint (advisory)
+instead of a block.
 
-## 2. Normative Regel
+## 2. Normative rule
 
-> Ein Finding blockiert genau dann, wenn es
-> 1. eine Priorität aus `--fail-on` trägt (Default `P0,P1`),
-> 2. die Baseline-Bedingung erfüllt (`--baseline-aware` ⇒ nur `new`/`changed`),
-> 3. und in **mehr als 50 %** der abgeschlossenen Läufe berichtet wurde.
+> A finding blocks exactly when it
+> 1. carries a priority from `--fail-on` (default `P0,P1`),
+> 2. satisfies the baseline condition (`--baseline-aware` ⇒ only `new`/`changed`),
+> 3. and was reported in **more than 50 %** of the completed runs.
 
-Formal mit `seen` = Anzahl Läufe, die das Finding berichtet haben, und
-`total` = Anzahl erfolgreich abgeschlossener Läufe:
+Formally, with `seen` = number of runs that reported the finding and
+`total` = number of successfully completed runs:
 
 ```
 quorum(seen, total)  ⇔  seen * 2 > total
 ```
 
-Das ist eine **strikte Mehrheit**. `seen == total/2` (bei geradem `total`) ist
-**kein** Quorum. `required` für die Anzeige ist `total / 2 + 1`:
+That is a **strict majority**. `seen == total/2` (for even `total`) is **not** a
+quorum. `required` for display is `total / 2 + 1`:
 
 | `total` | 1 | 2 | 3 | 4 | 5 | 6 |
 |---|---|---|---|---|---|---|
-| `required` (blockt ab) | 1 | 2 | 2 | 3 | 3 | 4 |
-| Beispiel blockiert | 1/1 | 2/2 | 2/3, 3/3 | 3/4, 4/4 | 3/5 … | 4/6 … |
-| Beispiel Hinweis | – | 1/2 | 1/3 | 1–2/4 | 1–2/5 | 1–3/6 |
+| `required` (blocks from) | 1 | 2 | 2 | 3 | 3 | 4 |
+| blocks, e.g. | 1/1 | 2/2 | 2/3, 3/3 | 3/4, 4/4 | 3/5 … | 4/6 … |
+| hint, e.g. | – | 1/2 | 1/3 | 1–2/4 | 1–2/5 | 1–3/6 |
 
-Nicht-Quorum-Findings bleiben im Report, behalten ihre **deterministische
-Priorität** und werden als **Hinweis** markiert. Die Produktaussage „Findings
-can vary. Priorities don’t.“ bleibt damit wahr: Das Gate ändert keine
-Priorität, es ändert nur die Blocking-Entscheidung.
+Findings below the quorum stay in the report, keep their **deterministic
+priority** and are marked as a **hint**. The product claim "Findings can vary.
+Priorities don't." therefore stays true: the gate changes no priority, it only
+changes the blocking decision.
 
-`unverified` (P2-unverified aus `policy.rs`) ist bereits P2 und damit außerhalb
-von `--fail-on`; es ändert sich nichts.
+`unverified` (P2-unverified from `policy.rs`) is already P2 and thus outside
+`--fail-on`; nothing changes there.
 
-## 3. Begriffsdefinitionen
+## 3. Definitions
 
-* **Lauf** = ein erfolgreich abgeschlossener innerer Review (`ReviewOutcome`
-  mit `run.status == "ok"`). Fehlgeschlagene Läufe tragen keine Findings bei
-  und zählen nicht in den Nenner (siehe § 7.1).
-* **Finding erscheint in Lauf r** = das gemergte Finding hat ein
-  Cluster-Mitglied aus Lauf r; das ist genau die vorhandene
-  `runs_seen`-Zählung aus `merged_runs` (`src/review/multi.rs:863`).
+* **Run** = a successfully completed inner review (`ReviewOutcome` with
+  `run.status == "ok"`). Failed runs contribute no findings and do not count in
+  the denominator (see § 7.1).
+* **Finding appears in run r** = the merged finding has a cluster member from
+  run r; that is exactly the existing `runs_seen` count from `merged_runs`
+  (`src/review/multi.rs`).
 * **Quorum** = `seen * 2 > total`.
-* **Hinweis / advisory** = Finding mit Priorität in `--fail-on`, das das
-  Quorum nicht erreicht. Es blockiert nicht, wird aber gemeldet.
+* **Hint / advisory** = a finding with a priority in `--fail-on` that does not
+  reach the quorum. It does not block but is reported.
 
-## 4. Datenmodell
+## 4. Data model
 
-Die Agreement-Information ist **kein Rohfinding-Attribut** (sie gehört nicht in
-`ReviewInput`/`Finding`), sondern ein Gate-Attribut des Scoring-Ergebnisses. Sie
-muss in `ScoredFinding` wandern, weil Renderer und `blocks()` sie sehen müssen.
+The agreement information is **not a raw-finding attribute** (it does not belong
+in `ReviewInput`/`Finding`) but a gate attribute of the scoring result. It has
+to move into `ScoredFinding` because renderers and `blocks()` need to see it.
 
 ### 4.1 `src/model.rs`
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreement {
-    /// Läufe, die dieses Finding berichtet haben.
+    /// Runs that reported this finding.
     pub runs_seen: usize,
-    /// Erfolgreich abgeschlossene Läufe (Nenner).
+    /// Successfully completed runs (the denominator).
     pub runs_total: usize,
-    /// `runs_total / 2 + 1`; für Anzeige und Tests.
+    /// `runs_total / 2 + 1`; for display and tests.
     pub required: usize,
     /// `runs_seen * 2 > runs_total`.
     pub quorum: bool,
+    /// The priority is in `fail_on`, the baseline does not exclude the finding,
+    /// and the quorum is not met: reported, never blocking.
+    pub advisory: bool,
 }
 ```
 
-`ScoredFinding` bekommt:
+`ScoredFinding` gains:
 
 ```rust
-/// Nur im Multi-Run-Modus gesetzt. `None` heißt Einzellauf oder
-/// Nach-Scoring und verhält sich wie bisher (blockt).
+/// Set only in multi-run mode. `None` means a single run or re-scoring and
+/// behaves as before (blocks).
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub agreement: Option<Agreement>,
 ```
 
-`#[serde(default)]` hält bereits geschriebene `findings.scored.json` lesbar.
-Die drei Konstruktionsstellen in `policy.rs` (Z. 364, 393, 417) und die
-Testhilfe `gym.rs:715` setzen `agreement: None`.
+`#[serde(default)]` keeps already written `findings.scored.json` readable. The
+three construction sites in `policy.rs` and the test helper in `gym.rs` set
+`agreement: None`.
 
 ### 4.2 `blocks()`
 
-Die Signatur bleibt unverändert; die Quorum-Prüfung wird ergänzt:
+The signature stays unchanged; the quorum check is added:
 
 ```rust
 pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
@@ -115,35 +117,42 @@ pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
         fail_on.contains(&f.priority)
             && (!baseline_aware
                 || matches!(f.baseline_status, BaselineStatus::New | BaselineStatus::Changed))
-            && f.agreement.as_ref().map_or(true, |a| a.quorum)
+            && f.agreement.as_ref().is_none_or(|a| a.quorum)
     })
 }
 ```
 
-Damit ist der bestehende Pfad ohne Agreement bitgenau wie heute. Betroffen sind
-nur Multi-Run-Reports, die zuvor annotiert wurden.
+`ScoredFinding::blocks` is the single gate; `ScoredReport::blocks` delegates to
+it. The existing path without agreement is bit-for-bit as before. Only
+multi-run reports that were annotated are affected.
 
 ### 4.3 `MultiRunReport` (`src/review/multi.rs`)
 
-Neue Felder für Diagnose und Reproduzierbarkeit:
+New fields for diagnostics and reproducibility:
 
 ```rust
-pub agreement: AgreementSummary, // { rule, threshold, runs_completed, required,
-                                 //   blocking, advisory }
+pub agreement: AgreementSummary, // { rule, threshold, runs_requested,
+                                 //   runs_completed, runs_failed, required,
+                                 //   blocking, advisory, reason, warning }
 ```
 
-`blocking` bleibt das quorum-bewusste Ergebnis. `runs_blocking` (Anzahl Läufe,
-die für sich blockiert hätten) bleibt als Diagnose erhalten.
+`blocking` stays the quorum-aware result. `runs_blocking` (number of runs that
+would have blocked on their own) is kept as a diagnostic. `runs_failed` and the
+`warning` make the shrunken denominator visible (see § 7.1).
 
-## 5. Integration in den Ablauf (`multi.rs`)
+## 5. Integration into the flow (`multi.rs`)
 
-`build_union` liefert `runs_seen` bereits als drittes Rückgabeelement
-(`BTreeMap<Fingerprint, BTreeSet<RunIndex>>`). Es fehlt nur die Annotation:
+`build_union` returns, besides the union and the dedup report, the run sets of
+the merged findings (`runs_seen`) and the run sets the gate sees
+(`agreement_runs`, which also links pairs the adjudicator called `unsure`). The
+annotation runs **after** the baseline so that `advisory` can see the final
+baseline status:
 
 ```rust
-let mut report = policy.score(&union_input);   // unverändert
-annotate_agreement(&mut report, &run_runs, runs_total); // NEU
-// baseline / blocks / Artefakte unverändert
+let mut report = policy.score(&union_input);
+let baseline_diff = ...;                                   // apply baseline first
+annotate_agreement(&mut report, &agreement_runs, runs_total,
+                   &options.review.fail_on, options.review.baseline_aware); // NEW
 let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
 ```
 
@@ -152,151 +161,161 @@ fn annotate_agreement(
     report: &mut ScoredReport,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     runs_total: usize,
+    fail_on: &[Priority],
+    baseline_aware: bool,
 ) {
     let required = runs_total / 2 + 1;
     for finding in &mut report.findings {
         let seen = runs_seen.get(&finding.fingerprint).map_or(0, BTreeSet::len);
+        let quorum = seen * 2 > runs_total;
+        let baseline_blocks = !baseline_aware
+            || matches!(finding.baseline_status,
+                        BaselineStatus::New | BaselineStatus::Changed);
         finding.agreement = Some(Agreement {
             runs_seen: seen,
             runs_total,
             required,
-            quorum: seen * 2 > runs_total,
+            quorum,
+            advisory: fail_on.contains(&finding.priority) && baseline_blocks && !quorum,
         });
     }
 }
 ```
 
-Der Lookup ist über `Finding::fingerprint()` (`path:pattern:start-end`)
-eindeutig, weil `merged_runs` unter genau diesem Schlüssel einsortiert.
+The lookup via `Finding::fingerprint()` (`path:pattern:start-end`) is exact,
+because `merged_runs` sorts under precisely this key.
 
-**Robustheitsfix:** `merged_runs` überschreibt heute bei gleichem Fingerprint
-(possible bei `--dedup off`, wenn zwei Läufe dasselbe Finding liefern) den
-früheren Eintrag. Stattdessen die Run-Mengen vereinigen, sonst hängt die
-Agreement vom Zufall ab.
+**Robustness fix:** `merged_runs` used to overwrite an earlier entry on a
+fingerprint collision (possible with `--dedup off` when two runs report the same
+finding). The run sets are now unioned instead, otherwise agreement would hang
+on chance.
 
-`--runs 1` läuft nie durch `MultiReviewer`, sondern durch `Reviewer::run`
-(`src/main.rs:472`) → `agreement = None` → 1/1-Semantik, unverändert.
+`--runs 1` never goes through `MultiReviewer` but through `Reviewer::run`
+(`src/main.rs`) → `agreement = None` → 1/1 semantics, unchanged.
 
-## 6. Berichterstattung
+## 6. Reporting
 
 ### `findings.scored.json`
-Enthält pro Finding das `agreement`-Objekt (durch Serde automatisch).
+Contains the `agreement` object per finding (automatically, through Serde).
 
 ### `findings.jsonl`
-`runs_seen`/`runs_total` existieren bereits (`write_union_artifacts`). Ergänzen:
-`required`, `quorum`, `advisory` (`priority in fail_on && !quorum`).
+`runs_seen`/`runs_total` already exist (`write_union_artifacts`). Added:
+`runs_required`, `agreement_quorum`, `advisory`. `runs_seen` prefers the
+agreement count, so it also links findings the adjudicator called `unsure`.
 
 ### `run.json` (MultiRunReport)
-`agreement`-Summary (§ 4.3). `blocking`/`exit_code` bleiben quorum-bewusst.
+`agreement` summary (§ 4.3). `blocking`/`exit_code` stay quorum-aware.
 
 ### `review.md`
-* Kopfzeile ergänzt: „N blocking · M advisory“.
-* Findings behalten ihre Prioritätsgruppe; Hinweise werden inline markiert:
-  `Agreement: 1/3 runs (required 2) — **advisory, not blocking**`.
-* Optional eigener Abschnitt „Advisory (not blocking)“ am Ende. Empfehlung:
-  inline markieren, Gruppen nicht umsortieren.
+* Findings keep their priority group; hints are marked inline:
+  `Agreement: 1/3 runs (required 2) · no quorum · **advisory, not blocking**`.
+* A summary line above the findings: `N finding(s) did not reach the run
+  quorum and are reported as hints; they do not block.`
 
 ### `results.sarif`
-* `properties.agreement = { runs_seen, runs_total, required, quorum }`,
+* `properties.agreement = { runsSeen, runsTotal, required, quorum }`,
   `properties.advisory = true/false`.
-* `level` für advisory P0/P1 auf `"warning"` setzen (statt `"error"`), damit
-  Code-Scanning/IDE die Anzeige nicht strenger führt als das Gate.
+* `level` for advisory P0/P1 is `"warning"` (instead of `"error"`), so code
+  scanning/IDE does not surface it more strictly than the gate.
 
-### Exit-Code
-`1` nur bei echtem quorum-erfülltem Block; nur Hinweise ⇒ `0`. Ein separater
-Code für „nur Hinweise“ wurde verworfen.
+### Exit code
+`1` only for a real quorum-met block; hints alone ⇒ `0`. A separate code for
+"hints only" was rejected.
 
-## 7. Randfälle
+## 7. Edge cases
 
-### 7.1 Fehlgeschlagene Läufe
-Nenner = `runs_completed` (konsistent mit dem vorhandenen `runs_total` im
-JSONL). Restrisiko: Bei 2 von 3 fehlgeschlagenen Läufen blockiert ein Finding
-mit 1/1. Empfehlung:
-* Nenner bleibt `runs_completed`,
-* `run.json` warnt bei `runs_failed > 0`,
-* optional das Gate bei `runs_completed < 2` deaktivieren (dann greift die
-  Einzellauf-Semantik, also ebenfalls blockieren). Beide Varianten sind
-  identisch im Ergebnis; die Warnung ist der eigentliche Nutzen.
+### 7.1 Failed runs
+Denominator = `runs_completed` (consistent with the existing `runs_total` in the
+JSONL). Residual risk: with 5 requested runs and only 3 completed, `required`
+drops to 2, so a finding in 2/5 runs blocks; with 2 of 3 failed, a 1/1 finding
+blocks on its own. Decision:
+* denominator stays `runs_completed`,
+* `run.json` carries `runs_requested`, `runs_completed`, `runs_failed` and a
+  `warning` when `runs_failed > 0`,
+* the CLI additionally prints the warning to stderr.
 
-Alternative (verworfen): Nenner = `runs_requested`; fehlgeschlagene
-Läufe zählen als „nicht gesehen“. Dann blockiert 1/3 nicht mehr. Nachteil: Ein
-technischer Fehler verwässert die Agreement.
+Disabling the gate when `runs_completed < 2` was considered and rejected: 1/1
+blocks anyway, so it changes no result; the warning is the actual benefit.
 
-### 7.2 `--dedup off` und `--dedup exact`
-* `off`: jede Beobachtung ist ein eigener Cluster ⇒ `runs_seen = 1` ⇒ **jedes**
-  P0/P1 wird Hinweis. Das Gate ist in diesem Modus faktisch aus.
-* `exact`: merged nur identische `path:pattern:range`; gedriftete Zeilen
-  bleiben getrennt ⇒ Agreement wird **unterschätzt**.
+Rejected alternative: denominator = `runs_requested`; failed runs would count as
+"not seen". Then 1/3 no longer blocks. Drawback: a technical failure would water
+down agreement.
 
-Empfehlung: Das Gate setzt einen deduplizierten Union-Modus (`llm` oder
-`exact`) voraus. Bei `off` das Gate deaktivieren und warnen; bei `exact`
-dokumentieren, dass es konservativ ist. Ein `unsure`-Verdikt zählt **für das
-Agreement** als „gemeinsam gesehen“, ohne zu mergen (siehe § 7.7).
+### 7.2 `--dedup off` and `--dedup exact`
+* `off`: every observation is its own cluster ⇒ `runs_seen = 1` ⇒ **every**
+  P0/P1 would become a hint. The gate is effectively off in this mode, so it is
+  disabled explicitly and `run.json` records `agreement.rule = "disabled"`.
+* `exact`: merges only identical `path:pattern:range`; drifted lines stay
+  separate ⇒ agreement is **under**estimated.
+
+The gate therefore expects a deduplicated union mode (`llm` or `exact`). An
+`unsure` verdict counts **for agreement** as "seen together" without merging
+(see § 7.7).
 
 ### 7.3 Baseline
-Orthogonal: Ein `known`/`accepted`/`false_positive` P0 blockiert weiterhin nie;
-ein `new` P0 ohne Quorum ist Hinweis. Reihenfolge im Code: score → annotate →
-baseline → blocks.
+Orthogonal: a `known`/`accepted`/`false_positive` P0 never blocks; a `new` P0
+below the quorum is a hint. Order in the code: score → baseline → annotate →
+blocks. Because `advisory` is computed after the baseline, a finding the
+baseline already excludes is **not** reported as a quorum hint: the baseline,
+not the quorum, is the reason it does not block.
 
-### 7.4 `--fail-on` breiter als P0,P1
-Die Regel gilt für **jede** Priorität in `--fail-on`. Wer `P2` in `--fail-on`
-aufnimmt, macht auch P2 quorum-pflichtig. Default (`P0,P1`) entspricht der
-Anforderung.
+### 7.4 `--fail-on` wider than P0,P1
+The rule applies to **every** priority in `--fail-on`. Anyone who adds `P2` to
+`--fail-on` makes P2 quorum-bound too. The default (`P0,P1`) matches the
+requirement.
 
-### 7.5 `score`-Subcommand und Gym
-Beide erzeugen `ScoredReport` ohne Agreement (`None`) → unverändert. Das ist
-gewollt: Dort gibt es keine Läufe. Dokumentieren.
+### 7.5 `score` subcommand and gym
+Both produce a `ScoredReport` without agreement (`None`) → unchanged. That is
+intended: there are no runs there.
 
 ### 7.6 `--runs 2`
-Quorum = 2/2, also Einstimmigkeit. Das ist streng, aber korrekt nach „>50 %“.
-Hinweis in der Doku; `--runs 3` bleibt der Default.
+Quorum = 2/2, i.e. unanimity. That is strict, but correct under ">50 %". The
+default remains `--runs 3` (2/3 blocks).
 
-### 7.7 `unsure`-Verdikte
+### 7.7 `unsure` verdicts
 
-Für das *Merging* bleibt `unsure` bewusst keine Kante: ein falscher Merge
-versteckt ein Finding, ein verpasster Merge fügt nur eines hinzu. Für das
-*Agreement* zählt `unsure` dagegen als „gemeinsam gesehen“, ohne die Findings
-zu verschmelzen. Dafür wird eine zweite Union-Find-Menge über `same` **und**
-`unsure`-Kanten gebildet (`agreement_runs`); jedes gemergte Finding erbt die
-Läufe seines Agreement-Clusters. Das entkoppelt das Gate von der konservativen
-Dedup-Qualität, ohne die Union zu verändern.
+For *merging*, `unsure` deliberately stays a non-edge: a wrong merge hides a
+finding, a missed merge only adds one. For *agreement*, by contrast, `unsure`
+counts as "seen together", without merging the findings. A second union-find set
+is built over `same` **and** `unsure` edges (`agreement_runs`); every merged
+finding inherits the runs of its agreement cluster. That decouples the gate from
+the conservative dedup quality without changing the union.
 
-## 8. Getroffene Entscheidungen
+## 8. Decisions taken
 
-1. **Nenner bei Fehlläufen**: `runs_completed`, konsistent mit dem vorhandenen
-   `runs_total`. `run.json` warnt bei `runs_failed > 0`.
-2. **`--dedup off`**: Gate deaktiviert, `run.json` trägt
-   `agreement.rule = "disabled"` und einen Grund; stderr warnt.
-3. **`unsure`-Dedup-Verdikte**: zählen ab sofort für das Agreement (§ 7.7).
-4. **SARIF-Level** für advisory P0/P1: `warning`, plus `properties.advisory`
-   und `properties.agreement`.
-5. **Exit-Code**: nur Hinweise ⇒ `0`, kein separater Code.
-6. **Konfigurierbarkeit**: hartes `>50 %`, kein Schalter.
+1. **Denominator with failed runs**: `runs_completed`, consistent with the
+   existing `runs_total`. `run.json` warns when `runs_failed > 0`.
+2. **`--dedup off`**: gate disabled, `run.json` carries
+   `agreement.rule = "disabled"` and a reason; stderr warns.
+3. **`unsure` dedup verdicts**: now count towards agreement (§ 7.7).
+4. **SARIF level** for advisory P0/P1: `warning`, plus `properties.advisory`
+   and `properties.agreement`.
+5. **Exit code**: hints only ⇒ `0`, no separate code.
+6. **Configurability**: hard `>50 %`, no switch.
 
-## 9. Testplan
+## 9. Test plan
 
-Unit / Integration (`src/review/multi.rs`, `tests/`):
+Unit / integration (`src/review/multi.rs`, `tests/`):
 
-* 3 Läufe, Finding in 2/3 → `agreement.quorum == true`, `report.blocks()` true.
-* 3 Läufe, Finding in 1/3 → `quorum == false`, `blocks()` false, Finding bleibt
-  im Report und ist als advisory markiert.
-* 2 Läufe, 1/2 → kein Block; 2/2 → Block.
-* 4 Läufe, 2/4 → kein Block (Grenze!), 3/4 → Block.
-* 1 Lauf → `agreement == None`, Verhalten wie bisher.
-* Ein fehlgeschlagener Lauf: 1/1 aus dem verbleibenden Lauf (je Entscheidung
-  § 8.1) und `runs_failed == 1`.
-* Baseline-aware + Quorum kombiniert (`known` P0 blockt nie).
-* `--fail-on P0` ignoriert P1-Findings unverändert.
-* Artefakte: `findings.jsonl` enthält `quorum`/`required`/`advisory`;
-  `review.md` markiert Hinweise; SARIF-Property gesetzt.
-* `merged_runs`-Kollision bei `--dedup off`: Run-Mengen werden vereinigt.
+* 3 runs, finding in 2/3 → `agreement.quorum == true`, `report.blocks()` true.
+* 3 runs, finding in 1/3 → `quorum == false`, `blocks()` false, the finding
+  stays in the report and is marked advisory.
+* 2 runs, 1/2 → no block; 2/2 → block.
+* 4 runs, 2/4 → no block (boundary!), 3/4 → block.
+* 1 run → `agreement == None`, behaves as before.
+* One failed run: the denominator is the completed runs, `runs_failed == 1` and
+  `agreement.warning` is set (also in `run.json`).
+* Baseline-aware + quorum combined: a baseline-excluded P0 never blocks and is
+  not a quorum hint.
+* `--fail-on P0` keeps ignoring P1 findings.
+* Artifacts: `findings.jsonl` contains `runs_required`/`agreement_quorum`/
+  `advisory`; `review.md` marks hints; the SARIF property is set.
+* `merged_runs` collision under `--dedup off`: run sets are unioned.
 
-## 10. Dokumentation
+## 10. Documentation
 
-* `README.md`, Abschnitt „Repeated runs and deduplication“: Gate und
-  Hinweis-Begriff erklären, Tabelle aus § 2.
-* `docs/agentic-vs-baseline.md`: Die dort offene Frage („a required check that
-  blocks on `P0,P1` will sometimes block a PR for a finding no other run
-  produced“) ist mit dieser Änderung beantwortet — Querverweis ergänzen.
-* Release Notes / `CHANGELOG`, falls vorhanden: Verhaltensänderung
-  hervorheben (kann den Exit-Code von 1 auf 0 senken).
+* `README.md`, section "Repeated runs and deduplication": the gate, the hint
+  concept, the table from § 2 and the failed-run warning.
+* This document.
+* The behavior change (can lower the exit code from 1 to 0) is worth a release
+  note in a changelog, should one be introduced.

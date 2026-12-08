@@ -525,6 +525,14 @@ async fn run(cli: Cli) -> Result<i32> {
                 outcome.run.dedup.status,
                 usage_summary(&outcome.run.dedup.usage)
             );
+            if outcome.run.runs_failed > 0 {
+                eprintln!(
+                    "errwise: warning: {} of {} run(s) failed; the agreement quorum counts only the {} completed run(s)",
+                    outcome.run.runs_failed,
+                    outcome.run.runs_requested,
+                    outcome.run.runs_completed
+                );
+            }
             if outcome.run.agreement.advisory > 0 {
                 println!(
                     "errwise: {} advisory finding(s) missed the run quorum; reported, not blocking",

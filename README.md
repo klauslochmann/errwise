@@ -542,7 +542,10 @@ instead of an `error`. A hint never changes the exit code.
 The gate needs a deduplicated union, so it is disabled under `--dedup off`,
 which keeps every run's findings separate; `run.json` says so. A pair the
 dedup adjudicated as `unsure` counts towards agreement without merging the
-findings. `findings.jsonl` records `runs_seen`, `runs_total`, `runs_required`,
+findings. A failed run carries no findings and is not in the denominator, so
+the quorum rests on the completed runs; `run.json` and stderr warn when a run
+fails, because fewer completed runs lower the bar. `findings.jsonl` records
+`runs_seen`, `runs_total`, `runs_required`,
 `agreement_quorum` and `advisory` per finding, and `run.json` carries the
 `agreement` summary. With `--runs 1` there is no quorum question and a finding
 blocks on its priority as before.

@@ -20,7 +20,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::{Agreement, Evidence, Facts, Finding, ReviewInput, ScoredReport};
+use crate::model::{
+    Agreement, BaselineStatus, Evidence, Facts, Finding, ReviewInput, ScoredReport,
+};
 use crate::policy::Policy;
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
 use crate::validate::dedup_schema_errors;
@@ -135,7 +137,12 @@ pub struct AgreementSummary {
     pub rule: String,
     /// The threshold on the record: a strict majority, `0.5`.
     pub threshold: f64,
+    /// Runs the caller asked for.
+    pub runs_requested: usize,
     pub runs_completed: usize,
+    /// Runs that failed and therefore carry no findings. They are not in the
+    /// denominator, so a failure lowers the quorum bar; `warning` records it.
+    pub runs_failed: usize,
     /// Smallest `runs_seen` that blocks: `runs_completed / 2 + 1`.
     pub required: usize,
     /// Findings that met the quorum and block.
@@ -144,6 +151,10 @@ pub struct AgreementSummary {
     pub advisory: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Set when failed runs shrank the denominator: the quorum then rests on
+    /// fewer runs than were asked for, and a single survivor blocks on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,22 +326,6 @@ impl<'a> MultiReviewer<'a> {
             .await?;
 
         let mut report = policy.score(&union_input);
-        // `--dedup off` keeps every run's observations apart, so there is no
-        // cluster that could confirm a finding across runs. The gate is
-        // disabled there rather than turning every finding into a hint.
-        let gate_enabled = options.dedup.mode != DedupMode::Off;
-        if gate_enabled {
-            annotate_agreement(
-                &mut report,
-                &agreement_runs,
-                runs_total,
-                &options.review.fail_on,
-            );
-        } else {
-            eprintln!(
-                "errwise: agreement gate disabled: --dedup off keeps every run's findings separate"
-            );
-        }
         let baseline_diff = match &options.review.baseline_path {
             Some(path) if path.is_file() => {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
@@ -344,8 +339,29 @@ impl<'a> MultiReviewer<'a> {
             }
             None => None,
         };
+        // `--dedup off` keeps every run's observations apart, so there is no
+        // cluster that could confirm a finding across runs. The gate is
+        // disabled there rather than turning every finding into a hint.
+        let gate_enabled = options.dedup.mode != DedupMode::Off;
+        if gate_enabled {
+            // After the baseline, so `advisory` sees the final baseline
+            // status: a finding the baseline already excludes never blocks for
+            // a quorum reason, so it must not be reported as a quorum hint.
+            annotate_agreement(
+                &mut report,
+                &agreement_runs,
+                runs_total,
+                &options.review.fail_on,
+                options.review.baseline_aware,
+            );
+        } else {
+            eprintln!(
+                "errwise: agreement gate disabled: --dedup off keeps every run's findings separate"
+            );
+        }
         let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
+        let runs_failed = failures.len();
         let agreement = AgreementSummary {
             rule: if gate_enabled {
                 "strict_majority".into()
@@ -353,7 +369,9 @@ impl<'a> MultiReviewer<'a> {
                 "disabled".into()
             },
             threshold: 0.5,
+            runs_requested: runs,
             runs_completed: runs_total,
+            runs_failed,
             required: runs_total / 2 + 1,
             blocking: report
                 .findings
@@ -370,6 +388,11 @@ impl<'a> MultiReviewer<'a> {
             reason: (!gate_enabled).then(|| {
                 "--dedup off keeps every run's findings separate, so no finding can be confirmed by agreement"
                     .into()
+            }),
+            warning: (runs_failed > 0).then(|| {
+                format!(
+                    "{runs_failed} of {runs} run(s) failed; the quorum rests on the {runs_total} completed run(s), so a failure lowers the bar"
+                )
             }),
         };
 
@@ -1041,17 +1064,26 @@ fn annotate_agreement(
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     runs_total: usize,
     fail_on: &[crate::model::Priority],
+    baseline_aware: bool,
 ) {
     let required = runs_total / 2 + 1;
     for finding in &mut report.findings {
         let seen = runs_seen.get(&finding.fingerprint).map_or(0, BTreeSet::len);
         let quorum = seen * 2 > runs_total;
+        // A finding the baseline already excludes cannot block; the baseline,
+        // not the quorum, is why it is reported without blocking, so it is not
+        // a quorum hint either.
+        let baseline_blocks = !baseline_aware
+            || matches!(
+                finding.baseline_status,
+                BaselineStatus::New | BaselineStatus::Changed
+            );
         finding.agreement = Some(Agreement {
             runs_seen: seen,
             runs_total,
             required,
             quorum,
-            advisory: fail_on.contains(&finding.priority) && !quorum,
+            advisory: fail_on.contains(&finding.priority) && baseline_blocks && !quorum,
         });
     }
 }
@@ -2440,6 +2472,23 @@ mod tests {
             .contains("HTTP 500"));
         // The union still merged the two survivors.
         assert_eq!(outcome.report.findings.len(), 1);
+        // The failed run is not in the denominator, and the summary says so:
+        // the surviving finding was reported by both completed runs and blocks.
+        assert_eq!(outcome.run.agreement.runs_requested, 3);
+        assert_eq!(outcome.run.agreement.runs_completed, 2);
+        assert_eq!(outcome.run.agreement.runs_failed, 1);
+        assert!(outcome.run.agreement.warning.is_some());
+        let agreement = outcome.report.findings[0].agreement.unwrap();
+        assert_eq!((agreement.runs_seen, agreement.runs_total), (2, 2));
+        assert!(agreement.quorum);
+        // `run.json` carries the warning for the consumer that never sees the
+        // stderr line.
+        let run_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run_json["agreement"]["runs_requested"], 3);
+        assert_eq!(run_json["agreement"]["runs_failed"], 1);
+        assert!(run_json["agreement"]["warning"].is_string());
     }
 
     #[tokio::test]
@@ -2770,6 +2819,49 @@ mod tests {
         assert_eq!(run_indexes(&entries, &clusters)[&0].len(), 2);
     }
 
+    #[test]
+    fn merged_runs_unions_identical_fingerprints_across_off_clusters() {
+        // With `--dedup off` every entry is its own cluster, so two runs that
+        // report the same anchor share a fingerprint but not a cluster. The run
+        // sets must be unioned, not overwritten, or agreement would hang on the
+        // order the runs happened to finish.
+        let entries = vec![
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                1,
+            ),
+            entry(
+                finding(
+                    PatternId::EH02,
+                    17,
+                    19,
+                    "a",
+                    facts(
+                        FailureEffect::SilentWrongPersisted,
+                        Exposure::Unknown,
+                        TestCoverage::Unknown,
+                    ),
+                ),
+                2,
+            ),
+        ];
+        let clusters = vec![None, None];
+        let runs = merged_runs(&entries, &clusters);
+        assert_eq!(runs.len(), 1);
+        let seen: Vec<usize> = runs.values().next().unwrap().iter().copied().collect();
+        assert_eq!(seen, vec![1, 2]);
+    }
+
     fn finding_of(payload: Value) -> Value {
         payload["findings"][0].clone()
     }
@@ -2792,11 +2884,15 @@ mod tests {
         let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
         let fail_on = [crate::model::Priority::P0, crate::model::Priority::P1];
 
-        // 2 of 4 is not a majority: the finding is a hint, not a block.
+        // A single run or a re-scoring pass leaves agreement unset; the finding
+        // then blocks on priority alone, as before the gate existed.
         let mut report = policy.score(&input);
+        assert!(report.findings[0].agreement.is_none());
+
+        // 2 of 4 is not a majority: the finding is a hint, not a block.
         let fingerprint = report.findings[0].fingerprint.clone();
         let runs = BTreeMap::from([(fingerprint.clone(), BTreeSet::from([1, 2]))]);
-        annotate_agreement(&mut report, &runs, 4, &fail_on);
+        annotate_agreement(&mut report, &runs, 4, &fail_on, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert_eq!(
             (
@@ -2812,11 +2908,31 @@ mod tests {
 
         // 3 of 4 is: the finding blocks.
         let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2, 3]))]);
-        annotate_agreement(&mut report, &runs, 4, &fail_on);
+        annotate_agreement(&mut report, &runs, 4, &fail_on, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(agreement.quorum);
         assert!(!agreement.advisory);
         assert!(report.blocks(&fail_on, false));
+    }
+
+    #[test]
+    fn a_baseline_excluded_finding_is_not_a_quorum_hint() {
+        let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
+        let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
+        let fail_on = [crate::model::Priority::P0, crate::model::Priority::P1];
+
+        let mut report = policy.score(&input);
+        let fingerprint = report.findings[0].fingerprint.clone();
+        report.findings[0].baseline_status = BaselineStatus::Known;
+        // 2 of 4: no quorum, but the baseline already excludes the finding, so
+        // the baseline, not the quorum, is why it does not block. It must not
+        // be reported as a quorum hint.
+        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2]))]);
+        annotate_agreement(&mut report, &runs, 4, &fail_on, true);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert!(!agreement.quorum);
+        assert!(!agreement.advisory);
+        assert!(!report.blocks(&fail_on, true));
     }
 
     #[tokio::test]
