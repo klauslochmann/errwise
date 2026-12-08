@@ -507,6 +507,7 @@ fn pipeline_options(
         extend_prompt: common.extend_prompt.clone(),
         policy_path: common.policy.clone(),
         output_dir: output,
+        artefacts: errwise::review::ArtefactMode::Gate,
         baseline_path,
         include: common.include.clone(),
         exclude,
@@ -717,15 +718,20 @@ async fn run(cli: Cli) -> Result<i32> {
             // curation reads, not a build decision. It stays P0/P1 while the
             // pipeline still speaks in priorities, and disappears with the
             // two-level gate.
-            let options = pipeline_options(
+            // The pipeline's own artefacts go to a subdirectory of the output:
+            // an exploration's primary artefact is `exploration.json`, and the
+            // rest is the record of the runs for diagnosis. `Diagnosis` also
+            // suppresses the SARIF, the one file a CI scanner would consume.
+            let mut options = pipeline_options(
                 &args.common,
-                args.output.clone(),
+                args.output.join("diagnosis"),
                 review_mode,
                 parse_fail_on("P0,P1")?,
                 None,
                 false,
                 sampling,
             );
+            options.artefacts = errwise::review::ArtefactMode::Diagnosis;
 
             let refute_provider = match &args.common.refute_model {
                 Some(model) if args.common.refute != errwise::review::RefuteMode::Off => {

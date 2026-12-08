@@ -40,6 +40,27 @@ pub use multi::{
     RunSummary,
 };
 
+/// What a run writes into its output directory.
+///
+/// `Gate` is a check: its findings artefacts, SARIF included, are what a PR
+/// check consumes. `Diagnosis` is a run that is *not* a check — an exploration —
+/// and it leaves the SARIF out, so the output cannot be wired into a scanner by
+/// accident. The remaining artefacts stay as the record of what the run did.
+/// See `docs/rule-lifecycle.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtefactMode {
+    #[default]
+    Gate,
+    Diagnosis,
+}
+
+impl ArtefactMode {
+    /// Whether the run writes the SARIF a CI scanner reads.
+    pub fn writes_sarif(self) -> bool {
+        matches!(self, Self::Gate)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub repo: PathBuf,
@@ -52,6 +73,8 @@ pub struct ReviewOptions {
     pub extend_prompt: Option<PathBuf>,
     pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
+    /// What this run writes. `Gate` unless the caller says otherwise.
+    pub artefacts: ArtefactMode,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -1707,10 +1730,12 @@ fn write_artifacts(
         dir.join("review.md"),
         crate::report::render_markdown(report, baseline_diff),
     )?;
-    write_json(
-        &dir.join("results.sarif"),
-        &crate::report::render_sarif(report),
-    )?;
+    if options.artefacts.writes_sarif() {
+        write_json(
+            &dir.join("results.sarif"),
+            &crate::report::render_sarif(report),
+        )?;
+    }
     write_json(&dir.join("run.json"), run)?;
     if let Some(diff) = baseline_diff {
         write_json(&dir.join("baseline-diff.json"), diff)?;
@@ -1866,6 +1891,7 @@ mod tests {
             extend_prompt: None,
             policy_path: None,
             output_dir: output.to_path_buf(),
+            artefacts: ArtefactMode::default(),
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -2493,6 +2519,7 @@ mod tests {
             extend_prompt: None,
             policy_path: None,
             output_dir: output.path().to_path_buf(),
+            artefacts: ArtefactMode::default(),
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),

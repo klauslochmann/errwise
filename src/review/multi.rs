@@ -493,6 +493,7 @@ impl<'a> MultiReviewer<'a> {
             &run,
             baseline_diff.as_ref(),
             &run_runs,
+            options.review.artefacts,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -1389,6 +1390,7 @@ fn write_union_artifacts(
     run: &MultiRunReport,
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
+    artefacts: crate::review::ArtefactMode,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
     write_json(&output.join("findings.union.json"), union)?;
@@ -1420,10 +1422,12 @@ fn write_union_artifacts(
         output.join("review.md"),
         crate::report::render_markdown(report, baseline_diff),
     )?;
-    write_json(
-        &output.join("results.sarif"),
-        &crate::report::render_sarif(report),
-    )?;
+    if artefacts.writes_sarif() {
+        write_json(
+            &output.join("results.sarif"),
+            &crate::report::render_sarif(report),
+        )?;
+    }
     Ok(())
 }
 
@@ -2272,6 +2276,7 @@ mod tests {
                 extend_prompt: None,
                 policy_path: None,
                 output_dir: output.to_path_buf(),
+                artefacts: crate::review::ArtefactMode::default(),
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
