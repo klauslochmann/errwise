@@ -1,6 +1,6 @@
 # Konzept: Gegencheck (Refutation) für blockierende Findings
 
-Status: Entwurf. Noch nicht implementiert.
+Status: Konzept finalisiert, Entscheidungen getroffen. Noch nicht implementiert.
 Branch: `feat/refute-blocking`.
 
 ## 1. Ziel und Hebel
@@ -18,36 +18,50 @@ wenig und entfernt die Blockade, die den Nutzer am meisten stört.
 
 Die Prioritätsentscheidung selbst bleibt deterministisch (`Policy::score`). Der
 Gegencheck ist eine **explizite, evidenzgebundene Korrektur** an genau dieser
-Entscheidung – er kann sie nur senken, nie heben, und nur mit Beleg.
+Entscheidung – er kann sie nur entschärfen, nie verschärfen, und nur mit Beleg.
+Er ändert **keine Priorität**; er setzt ein Nicht-blockierend-Flag, genau wie
+das Agreement-Gate es tut. Die Aussage „Findings can vary. Priorities don’t.“
+bleibt damit unverändert wahr.
 
 ## 2. Normative Regel
 
-> Ein Finding ist **refutierbar**, wenn es blockieren würde. Es wird auf **P2
-> herabgestuft oder verworfen**, wenn ein zweiter, adversarialer Durchgang es
-> anhand des Codes mit belegter Evidenz widerlegt.
+> Ein Finding ist **refutierbar**, wenn es blockieren würde. Ein zweiter,
+> adversarialer Durchgang prüft es anhand des Codes. Widerlegt er es mit
+> belegter Evidenz, wird es **nicht blockierend** gemeldet; die Priorität
+> bleibt.
 
 Kandidatenmenge:
 
 ```
-refutable(f) = fail_on.contains(f.priority)
+refutable(f) = fail_on.contains(f.priority)                    // P0 und P1
             && (!baseline_aware || f.baseline_status ∈ {new, changed})
             && f.agreement.as_ref().is_none_or(|a| a.quorum)   // Multi-Run-Gate
 ```
 
-Verdikte:
+Verdikte und Wirkung:
 
-| Verdikt   | Bedingung                                   | Aktion (Default)                         |
-|-----------|---------------------------------------------|------------------------------------------|
-| `refuted` | mindestens ein **gültiges** Evidenz-Zitat   | Priorität → P2 (oder entfernen)          |
-| `stands`  | Widerlegung scheitert                       | Priorität bleibt, blockt weiter          |
-| `unsure`  | Evidenz reicht nicht / Validierung scheitert| Priorität bleibt, blockt weiter          |
+| Verdikt   | Bedingung                                    | Wirkung                              |
+|-----------|----------------------------------------------|--------------------------------------|
+| `refuted` | mindestens ein **gültiges** Evidenz-Zitat    | Priorität bleibt, blockt **nicht**   |
+| `stands`  | Widerlegung scheitert                        | blockt wie bisher                    |
+| `unsure`  | Evidenz reicht nicht / Validierung scheitert | blockt wie bisher                    |
+
+`blocks()` wird damit:
+
+```
+blocks(f) = fail_on.contains(f.priority)
+          && baseline-eligible
+          && agreement.quorum (oder kein Gate)
+          && f.refutation.verdict != "refuted"
+```
 
 Grundsätze:
 
 * **Beweislast liegt beim Widerleger.** `refuted` ohne gültiges
   `path:line`-Zitat ist ungültig und wird zu `unsure`.
-* **Nur abwärts.** Der Gegencheck kann eine Priorität senken oder unverändert
-  lassen, niemals erhöhen und niemals ein neues Finding erzeugen.
+* **Nur entschärfen.** Der Gegencheck kann eine Blockade entfernen oder
+  unverändert lassen, niemals eine Priorität erhöhen und niemals ein neues
+  Finding erzeugen.
 * **Fail-safe blockierend.** Fehler, Timeout, Budget-Erschöpfung oder
   Provider-Ausfall ⇒ `unsure` ⇒ das Finding blockt wie bisher. Der Gegencheck
   darf eine Blockade nur entfernen, wenn er erfolgreich war.
@@ -103,21 +117,25 @@ pub struct Refutation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Value>,
 }
+
+impl Refutation {
+    pub fn refuted(&self) -> bool {
+        self.verdict == "refuted"
+    }
+}
 ```
 
 `ScoredFinding` bekommt:
 
 ```rust
-/// Priorität vor dem Gegencheck, nur gesetzt wenn er sie geändert hat.
-#[serde(default, skip_serializing_if = "Option::is_none")]
-pub priority_before_refutation: Option<Priority>,
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub refutation: Option<Refutation>,
 ```
 
 `None` bei `score`, `gym` und wenn der Gegencheck aus ist – das Verhalten ist
-dann exakt wie heute. Die `blocks`-Logik ändert sich **nicht**: Ein
-herabgestuftes Finding ist P2 und fällt damit aus `fail_on`.
+dann exakt wie heute. Die Priorität wird **nicht** verändert, es gibt also kein
+`priority_before_refutation`. `blocks()` bekommt nur die zusätzliche Bedingung
+`refutation.as_ref().is_none_or(|r| !r.refuted())`.
 
 ### 4.2 Summaries
 
@@ -134,11 +152,11 @@ pub struct RefutationSummary {
     pub model: String,
     pub candidates: usize,
     pub refuted: usize,
-    pub dropped: usize,
     pub stands: usize,
     pub unsure: usize,
     /// Kandidaten, deren Evidenz die Validierung nicht bestanden hat.
     pub invalid_evidence: usize,
+    pub cache_hits: usize,
     pub calls: usize,
     pub usage: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,7 +166,7 @@ pub struct RefutationSummary {
 
 `AgreementSummary.blocking` bleibt der Zähler des Gates; `blocking`/`exit_code`
 im Report werden **nach** dem Gegencheck berechnet und spiegeln damit das
-Endergebnis.
+Endergebnis: `blocking = gate_blocking − refuted`.
 
 ## 5. Provider- und Tool-Vertrag
 
@@ -182,6 +200,9 @@ Neu daneben:
 * `refutation_tools_for(profile) -> Result<Value>` – `read_file`,
   `list_files`, `search` plus `submit_refutation`.
 
+Das Modell ist per Default das Review-Modell; ein eigenes `--refute-model` ist
+möglich.
+
 Schema (`schemas/refutation.schema.json`):
 
 ```json
@@ -212,7 +233,7 @@ Schema (`schemas/refutation.schema.json`):
 ## 6. Der Gegencheck-Loop
 
 Ein kleiner, harter agentischer Loop – dieselbe Form wie `run_round`
-(`src/review/round.rs:463`), aber viel enger:
+(`src/review/round.rs:463`), aber viel enger, und **ein Loop pro Finding**:
 
 ```
 messages = [system(refute.md), user(Finding + Evidenz + Auftrag)]
@@ -236,6 +257,7 @@ Guardrails analog zum Review-Loop:
   Stopps.
 * `refute_steps` (Default 8) begrenzt die Runden, `refute_max` (Default 10) die
   Anzahl Kandidaten pro Lauf.
+* Findings werden vor dem Loop dedupliziert (gleicher Fingerprint ⇒ ein Loop).
 
 Der Widerleger darf **nicht** auf die Reasoning-Kette des ursprünglichen
 Reviews zugreifen – nur auf das Finding. Das verhindert Verankerung.
@@ -249,23 +271,74 @@ existiert, Zitat kommt an dieser Zeile vor. Schlägt auch nur ein Zitat fehl,
 wird das Verdikt auf `unsure` gesetzt und `invalid_evidence` erhöht. Damit kann
 das Modell ein Finding nicht mit erfundener Evidenz wegdiskutieren.
 
-## 8. Cache und Reproduzierbarkeit
+## 8. Cache
 
-* `refute-cache.jsonl`, Schlüssel = SHA-256 über Finding-Inhalt **und**
-  Repo-Baum (`repo_tree`/`repo_head` aus `RunEnvironment`). Anders als beim
-  Dedup entscheidet Code außerhalb des Findings, also muss die Revision in den
-  Schlüssel. Ein zweiter Lauf über dieselbe Revision bekommt dieselben
-  Verdikte ohne Modellaufruf.
-* `refutation.jsonl` hält pro Kandidat Verdikt, Grund, Evidenz, Modell,
-  Prompt-/Schema-Hash und Usage – auch für verworfene oder fehlgeschlagene
-  Aufrufe, damit die Kosten nie verschwinden.
-* Prompt- und Schema-Hash werden in `run.json` festgehalten, wie beim Review
-  und beim Dedup.
+Der Cache speichert Verdikte, damit ein wiederholter Review über **dieselbe
+Revision** nicht erneut bezahlt.
+
+Ein Verdikt hängt von zwei Dingen ab:
+
+1. **dem Finding** – Pattern, Pfad, Zeilen, Facts, Nachricht, Evidenz (die
+   Frage),
+2. **dem Code, den der Widerleger lesen kann** – Aufrufer, Config, Sprache (die
+   Antwortgrundlage).
+
+Der Schlüssel enthält deshalb beide, plus die Identität der gestellten Frage und
+des antwortenden Modells:
+
+```
+key = sha256(
+  "errwise-refute-v1"        // Formatversion
+  finding_content_hash       // kanonisches JSON des Findings
+  source_revision_hash       // Code, den der Widerleger lesen kann
+  refute_prompt_sha256       // die gestellte Frage
+  refute_schema_sha256       // das erwartete Antwortformat
+  model                      // wer geantwortet hat
+)
+```
+
+**Warum die Revision hineinmuss.** Die Finding-Evidenz enthält nur die eigenen
+Zeilen, der Widerleger liest aber außerhalb. Bleibt `write_ledger` byte-identisch
+und wickelt der Aufrufer es jetzt in `try/except`, sieht das Finding gleich aus,
+das korrekte Verdikt kippt aber von `stands` zu `refuted`. Ohne Revision im
+Schlüssel würde ein alter `refuted`-Eintrag eine neue Revision stillschweigend
+freigeben. **Entscheidung: nur gleiche Revision, kein Wiederverwenden über
+Commits hinweg.**
+
+**`source_revision_hash`:**
+* Diff-Review: der aufgelöste Head-Commit (`repo_head`) – exakt und
+  unveränderlich.
+* Repo-Review: `repo_tree` (SHA-256 über die gelesenen Dateien). Strenger wäre
+  ein Hash über *alle* Dateien, die die `Source` liefern kann, weil der
+  Widerleger Aufrufer außerhalb der Review-Menge liest; `repo_tree` ist der
+  pragmatische Fallback.
+
+**Warum Prompt/Schema/Modell hineinmüssen.** Ändert sich `prompts/refute.md`
+oder das Schema, ist es eine andere Frage; ein günstigeres Zweitmodell gibt
+andere Antworten. Ohne diese Teile würde ein alter Eintrag eine Antwort auf eine
+nicht mehr gestellte Frage liefern.
+
+**Was gecacht wird – und was nicht:**
+* Gecacht: `refuted`, `stands`, `unsure`, sofern die Submission Schema **und**
+  Evidenz-Validierung bestanden hat.
+* **Nicht** gecacht: Transportfehler, Budget-Erschöpfung, ungültige Evidenz.
+  Diese werden zur Laufzeit zu `unsure` (blockt), dürfen aber den Cache nicht
+  vergiften – der nächste Lauf versucht es erneut.
+
+**Format und Ort:** `refute-cache.jsonl` (Default `<output>/refute-cache.jsonl`),
+eine Zeile pro Eintrag mit Key, Verdikt, Grund, Evidenz, Modell, Hashes und
+Revision. Treffer werden als `cache_hits` gezählt und kosten nichts. Die Datei
+wird wie der Dedup-Cache komplett neu geschrieben (`save_cache`-Muster).
+
+**Kompromiss:** „nur gleiche Revision“ heißt, nach jedem Commit werden die
+wenigen blockierenden Findings neu widerlegt. Das ist gewollt: Sicherheit vor
+Ersparnis, und die Menge ist klein.
 
 ## 9. Kosten
 
 * Nur blockierende Kandidaten, in der Regel 1–4 pro Lauf.
-* Ein Kandidat kostet 1–`refute_steps` Modellrunden mit kleinem Kontext.
+* Ein Kandidat kostet 1–`refute_steps` Modellrunden mit kleinem Kontext, ein
+  Loop pro Finding.
 * Eigene Usage-Summe in `run.json` und `refutation.jsonl`; die CLI druckt eine
   Zeile „refute: N candidate(s), X refuted, K tokens, $C“.
 * Harte Obergrenze `refute_max`; darüber wird nicht widerlegt (Finding bleibt
@@ -275,25 +348,24 @@ das Modell ein Finding nicht mit erfundener Evidenz wegdiskutieren.
 
 | Artefakt | Zusatz |
 |---|---|
-| `findings.scored.json` | `refutation`, `priority_before_refutation` |
-| `findings.jsonl` | `refuted`, `refutation_verdict`, `priority_before_refutation` |
+| `findings.scored.json` | `refutation` |
+| `findings.jsonl` | `refuted`, `refutation_verdict`, `refutation_reason` |
 | `refutation.jsonl` | eine Zeile pro Kandidat |
 | `run.json` / `run-N/run.json` | `refutation`-Summary |
-| `review.md` | herabgestuftes Finding markiert: „refuted by counter-check — <reason>“ mit Beleg |
-| `results.sarif` | `properties.refutation`, `properties.priorityBeforeRefutation` |
-| CLI | ADVISORY/REFUTED-Marker und Kostenzeile |
+| `review.md` | Markierung „refuted by counter-check — <reason>“ mit Beleg, Priorität bleibt sichtbar |
+| `results.sarif` | `properties.refutation`, `properties.refuted` |
+| CLI | Marker und Kostenzeile |
 
-Ein herabgestuftes Finding bleibt sichtbar; es verschwindet nur bei
-`--refute-action drop`.
+Ein widerlegtes Finding bleibt sichtbar; es verschwindet nie aus dem Report. Die
+Priorität bleibt P0/P1, es blockt nur nicht.
 
 ## 11. CLI
 
 ```
 --refute <blocking|off>     Default blocking (nur blockierende Kandidaten)
---refute-model <MODEL>      Default: Review-Modell; ein günstigeres ist erlaubt
+--refute-model <MODEL>      Default: Review-Modell
 --refute-max <N>            Default 10 Kandidaten pro Lauf
 --refute-steps <N>          Default 8 Runden pro Kandidat
---refute-action <downgrade|drop>   Default downgrade (P2)
 --refute-cache <FILE>       Default <output>/refute-cache.jsonl
 ```
 
@@ -308,13 +380,14 @@ Gegencheck; `--runs 1` widerlegt die blockierenden Findings des einen Laufs.
    Kandidat.
 4. **Agreement-Gate**: nur Quorum-Findings sind Kandidaten; ein advisory P1
    wird nicht widerlegt.
-5. **`--refute-action drop`**: Finding wird entfernt, aber der Vorgang bleibt in
-   `refutation.jsonl` und `run.json` nachvollziehbar.
+5. **`unsure` blockt** – es gibt keinen Tie-Break-Aufruf.
 6. **Evidenz zeigt auf gelöschte/verschobene Zeile** (Diff-Review): Validierung
    schlägt fehl ⇒ `unsure`.
 7. **Modell widerspricht der Policy ohne Beleg** ⇒ `unsure`.
 8. **Doppelte Kandidaten** (identischer Fingerprint) werden dedupliziert, bevor
    widerlegt wird.
+9. **Cache-Treffer** liefert das alte Verdikt, aber nur bei identischer Revision
+   und identischem Prompt/Schema/Modell.
 
 ## 13. Messplan (der eigentliche Hebel)
 
@@ -334,26 +407,25 @@ Der Nutzen muss belegt werden, nicht behauptet:
 
 * Kandidatenauswahl: P0/P1 + Baseline + Quorum; P2/P3 und advisory werden nicht
   angefasst.
-* `refuted` mit gültiger Evidenz ⇒ P2, `priority_before_refutation` gesetzt,
-  `blocks()` false.
+* `refuted` mit gültiger Evidenz ⇒ Priorität bleibt, `blocks()` false.
 * `refuted` mit ungültiger Evidenz ⇒ `unsure`, blockt.
 * `stands` ⇒ blockt.
 * Provider-Fehler/Budget ⇒ `unsure`, blockt.
 * `--refute off` ⇒ keine Felder, Output byte-identisch zu heute.
-* `--refute-action drop` ⇒ Finding entfernt, aber protokolliert.
-* Cache-Treffer ⇒ kein Modellaufruf, gleiches Verdikt.
+* Cache: Treffer bei gleicher Revision/Prompt/Schema/Modell ⇒ kein
+  Modellaufruf, gleiches Verdikt; andere Revision ⇒ Miss.
+* Fehlgeschlagene/ungültige Läufe werden nicht gecacht.
 * Schema- und Evidenz-Validierung des Refutation-Ergebnisses.
 * Usage wird in `refutation.jsonl` und `run.json` summiert.
 
-## 15. Offene Entscheidungen
+## 15. Getroffene Entscheidungen
 
-1. **Default**: `--refute blocking` an (Hebel, aber Kosten) oder opt-in?
-2. **Aktion**: P2-Downgrade (empfohlen, wie angefragt) vs. Drop vs.
-   Nicht-blockierend-Flag bei erhaltener P1 (konsistent zum Agreement-Gate)?
-3. **Umfang**: nur P1 oder P0+P1? (Der Titel sagt „blockierend“, die Anfrage
-   „P1“.)
-4. **Granularität**: ein Loop pro Finding (empfohlen) vs. Batching pro Datei.
-5. **Modell**: Review-Modell (empfohlen) oder günstigeres Zweitmodell?
-6. **Cache über Revisionen**: nur gleiche Revision (empfohlen) oder global?
-7. **Tie-Break**: bei `unsure` ein dritter Aufruf (nein, zu teuer) oder blocken
-   (empfohlen)?
+1. **Default**: `--refute blocking` ist an; `--refute off` schaltet ab.
+2. **Aktion**: Nicht-blockierend-Flag, Priorität bleibt erhalten (konsistent zum
+   Agreement-Gate); kein Downgrade, kein Drop.
+3. **Umfang**: P0 **und** P1.
+4. **Granularität**: ein Loop pro Finding.
+5. **Modell**: das Review-Modell (optional überschreibbar).
+6. **Cache**: nur gleiche Revision, kein Wiederverwenden über Commits hinweg
+   (§ 8).
+7. **`unsure`**: blockt; kein dritter Tie-Break-Aufruf.
