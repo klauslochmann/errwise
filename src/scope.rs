@@ -167,7 +167,7 @@ mod tests {
         assert!(!profile.prompt.contains("RE13 non-idempotent"));
         assert!(profile.schema.contains("EH12"));
         assert!(!profile.schema.contains("RE13"));
-        assert!(profile.policy.contains("version: 0.1.0"));
+        assert!(profile.policy.contains("version: 0.2.0"));
         assert!(!profile.policy.contains("RE13"));
         assert_eq!(profile.patterns.len(), 12);
     }

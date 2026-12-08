@@ -66,13 +66,169 @@ fn unknown_exposure_never_becomes_external() {
 
 #[test]
 fn silent_default_is_p1_and_stable() {
+    // EH03 "silent wrong default" produces `silent_wrong_value`, which no P0
+    // rule accepts — eh-r01 lists `silent_wrong_persisted`, not this. Without
+    // the middle band the finding fell through to eh-r99 and was reported as
+    // non-blocking P2, so a wrong value computed on a real error path never
+    // failed a build. It is a concrete defect and now grades P1, blocking.
     let first = score("tests/fixtures/valid/silent-default.json");
     let second = score("tests/fixtures/valid/silent-default.json");
     assert_eq!(first, second);
     let finding = &first.findings[0];
     assert_eq!(finding.pattern_id, PatternId::EH03);
+    assert_eq!(finding.priority, Priority::P1);
+    assert_eq!(finding.matched_rule.as_deref(), Some("eh-r11"));
+    assert!(!finding.unverified);
+}
+
+#[test]
+fn the_middle_band_grades_concrete_defects_p1() {
+    let policy = Policy::from_yaml(BUILTIN_POLICY).unwrap();
+    // Every effect the rule names, with facts that satisfy no P0 rule (no
+    // external exposure, no material data class) and no downgrade rule (not
+    // tested, not observed). Each must reach eh-r11 rather than eh-r99.
+    for effect in [
+        "crash",
+        "hang",
+        "silent_wrong_value",
+        "silent_wrong_persisted",
+        "data_loss",
+        "partial_write",
+        "auth_bypass",
+        "leak",
+    ] {
+        let input = middle_band_input("EH01", effect, "neither", "unknown");
+        let report = policy.score(&input);
+        let finding = &report.findings[0];
+        assert_eq!(
+            finding.priority,
+            Priority::P1,
+            "{effect} should be P1, got {} via {:?}",
+            finding.priority.as_str(),
+            finding.matched_rule
+        );
+        assert_eq!(finding.matched_rule.as_deref(), Some("eh-r11"));
+        assert!(!finding.unverified, "{effect} should not be unverified");
+        assert_eq!(
+            finding.facts_used,
+            vec!["failure_effect=".to_string() + effect]
+        );
+        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+    }
+}
+
+#[test]
+fn the_middle_band_excludes_the_weak_and_the_unknown_effect() {
+    let policy = Policy::from_yaml(BUILTIN_POLICY).unwrap();
+
+    // `degraded_only` is the weakest effect: eh-r06 grades a tested, observed
+    // path P3 for it, so the middle band must not promote it to blocking P1.
+    let degraded = middle_band_input("EH01", "degraded_only", "neither", "unknown");
+    let report = policy.score(&degraded);
+    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
+
+    // `unknown` is not evidence: it is not in the rule's effect list, so the
+    // finding stays P2 and does not block. (eh-r99 is a rule, not the dead
+    // fallback, so `unverified` is false here — the point is the priority.)
+    let unknown = middle_band_input("EH01", "unknown", "neither", "unknown");
+    let report = policy.score(&unknown);
+    let finding = &report.findings[0];
     assert_eq!(finding.priority, Priority::P2);
     assert_eq!(finding.matched_rule.as_deref(), Some("eh-r99"));
+    assert!(!report.blocks(&[Priority::P0, Priority::P1], false));
+}
+
+#[test]
+fn the_middle_band_never_preempts_a_more_specific_rule() {
+    let policy = Policy::from_yaml(BUILTIN_POLICY).unwrap();
+
+    // Externally reachable data damage is still P0 (eh-r01), not P1: the
+    // middle band sits below the P0 rules.
+    let mut value =
+        serde_json::to_value(middle_band_input("EH01", "data_loss", "neither", "unknown")).unwrap();
+    value["findings"][0]["facts"]["exposure"] = "external_untrusted".into();
+    let input: ReviewInput = serde_json::from_value(value).unwrap();
+    let report = policy.score(&input);
+    assert_eq!(report.findings[0].priority, Priority::P0);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r01"));
+
+    // A tested, observed path still downgrades (eh-r05) even though its effect
+    // is one the middle band would otherwise claim.
+    let observed = middle_band_input("EH01", "crash", "propagated", "true");
+    let report = policy.score(&observed);
+    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r05"));
+}
+
+#[test]
+fn no_error_handling_pattern_falls_through_to_the_default() {
+    let policy = Policy::from_yaml(BUILTIN_POLICY).unwrap();
+    // The original bug was a gap: an EH pattern with a concrete effect and no
+    // P0 gate matched no rule and landed on eh-r99. EH02/EH04/EH10 legitimately
+    // hit the more specific eh-r03 first, so the assertion is that the pattern
+    // is claimed by *some* real rule, never by the catch-all.
+    for index in 1..=12 {
+        let pattern = format!("EH{index:02}");
+        let input = middle_band_input(&pattern, "crash", "neither", "unknown");
+        let report = policy.score(&input);
+        let rule = report.findings[0].matched_rule.as_deref();
+        assert_ne!(
+            rule,
+            Some("eh-r99"),
+            "{pattern} fell through to the catch-all"
+        );
+        assert!(rule.is_some(), "{pattern} matched nothing at all");
+    }
+}
+
+#[test]
+fn the_reliability_policy_is_untouched_by_the_middle_band() {
+    // The reliability profile has no EH patterns, so the middle band does not
+    // belong there and must not appear.
+    let policy = Policy::from_yaml(RELIABILITY_POLICY).unwrap();
+    assert!(policy.rules.iter().all(|rule| rule.id != "eh-r11"));
+    // An RE pattern with a concrete effect still goes through eh-r99, not the
+    // middle band.
+    let input = reliability_input(
+        "RE15",
+        serde_json::json!({"failure_effect": "hang", "blast_radius": "request"}),
+    );
+    let report = policy.score(&input);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
+    assert_eq!(report.findings[0].priority, Priority::P2);
+}
+
+#[test]
+fn the_combined_policy_carries_the_middle_band_and_a_new_version() {
+    let policy = Policy::from_yaml(ALL_POLICY).unwrap();
+    assert_eq!(policy.version, "0.3.0");
+    assert!(policy.rules.iter().any(|rule| rule.id == "eh-r11"));
+    let input = middle_band_input("EH01", "crash", "neither", "unknown");
+    let report = policy.score(&input);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r11"));
+}
+
+/// A finding whose facts satisfy no P0 rule and no downgrade rule, so only the
+/// middle band can claim it. Everything except the three varied facts is held
+/// at the values that keep the P0 gates closed.
+fn middle_band_input(
+    pattern: &str,
+    effect: &str,
+    observability: &str,
+    test_covers_path: &str,
+) -> ReviewInput {
+    let mut value =
+        serde_json::to_value(load("tests/fixtures/valid/swallowed-commit.json")).unwrap();
+    value["findings"][0]["pattern_id"] = pattern.into();
+    let facts = value["findings"][0]["facts"].as_object_mut().unwrap();
+    facts.insert("failure_effect".into(), effect.into());
+    facts.insert("observability".into(), observability.into());
+    facts.insert("test_covers_path".into(), test_covers_path.into());
+    // Closed P0 gates: no external exposure, no material data class.
+    facts.insert("exposure".into(), "operator_only".into());
+    facts.insert("data_class".into(), "none".into());
+    serde_json::from_value(value).unwrap()
 }
 
 #[test]
@@ -118,7 +274,7 @@ fn report_contains_rule_policy_and_facts() {
     assert_eq!(finding.priority, Priority::P1);
     assert_eq!(finding.matched_rule.as_deref(), Some("eh-r03"));
     assert_eq!(report.policy, "error-handling");
-    assert_eq!(report.policy_version, "0.1.0");
+    assert_eq!(report.policy_version, "0.2.0");
     assert!(!finding.facts_used.is_empty());
     assert!(finding
         .facts_used
@@ -130,8 +286,12 @@ fn report_contains_rule_policy_and_facts() {
 fn blocks_on_p0_p1_by_default_not_on_p2_p3() {
     let report = score("tests/fixtures/valid/swallowed-commit.json");
     assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+    // A middle-band P1 blocks too: the default `--fail-on P0,P1` is what makes
+    // the new rule visible in CI rather than a quieter P2.
     let report = score("tests/fixtures/valid/silent-default.json");
-    assert!(!report.blocks(&[Priority::P0, Priority::P1], false));
+    assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+    // And it is still not P0.
+    assert!(!report.blocks(&[Priority::P0], false));
 }
 
 #[test]
