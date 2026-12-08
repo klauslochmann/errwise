@@ -30,6 +30,18 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             let _ = writeln!(out, "Baseline: {}", parts.join(", "));
         }
     }
+    let advisory = report
+        .findings
+        .iter()
+        .filter(|finding| finding.agreement.is_some_and(|a| a.advisory))
+        .count();
+    if advisory > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{advisory} finding(s) did not reach the run quorum and are reported as hints; they do not block."
+        );
+    }
     if report.findings.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "No error-handling or reliability findings.");
@@ -73,6 +85,25 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             );
             if !finding.facts_used.is_empty() {
                 let _ = writeln!(out, "- Facts: {}", finding.facts_used.join(", "));
+            }
+            if let Some(agreement) = &finding.agreement {
+                let _ = writeln!(
+                    out,
+                    "- Agreement: {}/{} runs (required {}){}{}",
+                    agreement.runs_seen,
+                    agreement.runs_total,
+                    agreement.required,
+                    if agreement.quorum {
+                        ""
+                    } else {
+                        " · no quorum"
+                    },
+                    if agreement.advisory {
+                        " · **advisory, not blocking**"
+                    } else {
+                        ""
+                    }
+                );
             }
             let _ = writeln!(out, "- Baseline: `{}`", finding.baseline_status.as_str());
             for evidence in &finding.evidence {

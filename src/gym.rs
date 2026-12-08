@@ -739,6 +739,7 @@ mod tests {
             suggestion: None,
             evidence: Vec::<Evidence>::new(),
             confidence: 0.5,
+            agreement: None,
         }
     }
 

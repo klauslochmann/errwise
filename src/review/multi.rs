@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::{Evidence, Facts, Finding, ReviewInput, ScoredReport};
+use crate::model::{Agreement, Evidence, Facts, Finding, ReviewInput, ScoredReport};
 use crate::policy::Policy;
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
 use crate::validate::dedup_schema_errors;
@@ -128,6 +128,24 @@ pub struct DedupReport {
     pub reason: Option<String>,
 }
 
+/// The agreement gate as it was applied to this union.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgreementSummary {
+    /// `strict_majority` when enforced, `disabled` otherwise.
+    pub rule: String,
+    /// The threshold on the record: a strict majority, `0.5`.
+    pub threshold: f64,
+    pub runs_completed: usize,
+    /// Smallest `runs_seen` that blocks: `runs_completed / 2 + 1`.
+    pub required: usize,
+    /// Findings that met the quorum and block.
+    pub blocking: usize,
+    /// Findings in `fail_on` that missed the quorum and are reported as hints.
+    pub advisory: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiRunReport {
     pub tool: String,
@@ -145,6 +163,7 @@ pub struct MultiRunReport {
     pub exit_code: i32,
     pub duration_ms: u128,
     pub dedup: DedupReport,
+    pub agreement: AgreementSummary,
     /// SHA-256 over the union findings and the effective policy: the identity of
     /// the reviewed input, so two aggregates can be compared without diffing
     /// every finding by hand.
@@ -291,11 +310,27 @@ impl<'a> MultiReviewer<'a> {
         let profile = options.review.scope.unwrap_or_default().profile();
         let policy = Policy::load_profile(options.review.policy_path.as_deref(), &profile)?;
         let runs_total = outcomes.len();
-        let (union_input, dedup_report, run_runs) = self
+        let (union_input, dedup_report, run_runs, agreement_runs) = self
             .build_union(options, &outcomes, runs_total, &output)
             .await?;
 
         let mut report = policy.score(&union_input);
+        // `--dedup off` keeps every run's observations apart, so there is no
+        // cluster that could confirm a finding across runs. The gate is
+        // disabled there rather than turning every finding into a hint.
+        let gate_enabled = options.dedup.mode != DedupMode::Off;
+        if gate_enabled {
+            annotate_agreement(
+                &mut report,
+                &agreement_runs,
+                runs_total,
+                &options.review.fail_on,
+            );
+        } else {
+            eprintln!(
+                "errwise: agreement gate disabled: --dedup off keeps every run's findings separate"
+            );
+        }
         let baseline_diff = match &options.review.baseline_path {
             Some(path) if path.is_file() => {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
@@ -311,6 +346,32 @@ impl<'a> MultiReviewer<'a> {
         };
         let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
+        let agreement = AgreementSummary {
+            rule: if gate_enabled {
+                "strict_majority".into()
+            } else {
+                "disabled".into()
+            },
+            threshold: 0.5,
+            runs_completed: runs_total,
+            required: runs_total / 2 + 1,
+            blocking: report
+                .findings
+                .iter()
+                .filter(|finding| {
+                    finding.blocks(&options.review.fail_on, options.review.baseline_aware)
+                })
+                .count(),
+            advisory: report
+                .findings
+                .iter()
+                .filter(|finding| finding.agreement.is_some_and(|a| a.advisory))
+                .count(),
+            reason: (!gate_enabled).then(|| {
+                "--dedup off keeps every run's findings separate, so no finding can be confirmed by agreement"
+                    .into()
+            }),
+        };
 
         let environment = outcomes[0].run.environment.clone();
         // The union fingerprint carries the same domain tag as the runs it was
@@ -338,6 +399,7 @@ impl<'a> MultiReviewer<'a> {
             exit_code,
             duration_ms: started.elapsed().as_millis(),
             dedup: dedup_report,
+            agreement,
             input_fingerprint,
             environment,
             run_reports: summaries,
@@ -375,15 +437,22 @@ impl<'a> MultiReviewer<'a> {
     }
 
     /// Merge the findings of every completed run into one union, deduplicated
-    /// according to `options.dedup`. Returns the union, the dedup report and the
-    /// run index set of every merged finding.
+    /// according to `options.dedup`. Returns the union, the dedup report, the
+    /// run index set of every merged finding (cluster membership), and the run
+    /// index set the agreement gate sees (which also links pairs the
+    /// adjudicator called `unsure`).
     async fn build_union(
         &self,
         options: &MultiReviewOptions,
         outcomes: &[ReviewOutcome],
         runs_total: usize,
         output: &Path,
-    ) -> Result<(ReviewInput, DedupReport, BTreeMap<String, BTreeSet<usize>>)> {
+    ) -> Result<(
+        ReviewInput,
+        DedupReport,
+        BTreeMap<String, BTreeSet<usize>>,
+        BTreeMap<String, BTreeSet<usize>>,
+    )> {
         let mut entries: Vec<UnionEntry> = Vec::new();
         for (offset, outcome) in outcomes.iter().enumerate() {
             for finding in &outcome.raw.findings {
@@ -396,16 +465,31 @@ impl<'a> MultiReviewer<'a> {
         sort_entries(&mut entries);
 
         let exact = exact_clusters(&entries);
-        let (clusters, report) = match options.dedup.mode {
+        let (clusters, agreement_clusters, report) = match options.dedup.mode {
             DedupMode::Off => (
+                entries.iter().map(|_| None).collect::<Vec<_>>(),
                 entries.iter().map(|_| None).collect::<Vec<_>>(),
                 DedupReport::disabled(DedupMode::Off),
             ),
-            DedupMode::Exact => (exact, DedupReport::disabled(DedupMode::Exact)),
+            DedupMode::Exact => (
+                exact.clone(),
+                exact,
+                DedupReport::disabled(DedupMode::Exact),
+            ),
             DedupMode::Llm => self.adjudicate(options, &entries, &exact, output).await,
         };
 
         let runs_seen = merged_runs(&entries, &clusters);
+        // The agreement gate also counts a pair the adjudicator called `unsure`
+        // as "both runs saw this defect", without merging the findings: an
+        // unsure merge would hide one, a missed agreement would hide a block.
+        // `--dedup off` has no adjudication, so the gate is disabled there and
+        // this map stays empty.
+        let agreement_seen = if options.dedup.mode == DedupMode::Off {
+            BTreeMap::new()
+        } else {
+            agreement_runs(&entries, &clusters, &agreement_clusters)
+        };
         let mut merged = merge_clusters(&entries, &clusters);
         merged.sort_by(|a, b| {
             (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
@@ -421,7 +505,12 @@ impl<'a> MultiReviewer<'a> {
         report.clusters = merged.len();
         let _ = runs_total;
         write_json(&output.join("dedup-report.json"), &report)?;
-        Ok((ReviewInput { findings: merged }, report, runs_seen))
+        Ok((
+            ReviewInput { findings: merged },
+            report,
+            runs_seen,
+            agreement_seen,
+        ))
     }
 
     /// Adjudicate candidate pairs with the model, with an exact-key fallback.
@@ -431,21 +520,21 @@ impl<'a> MultiReviewer<'a> {
         entries: &[UnionEntry],
         exact: &[Option<usize>],
         output: &Path,
-    ) -> (Vec<Option<usize>>, DedupReport) {
+    ) -> (Vec<Option<usize>>, Vec<Option<usize>>, DedupReport) {
         let candidates = candidate_pairs(entries, options.dedup.window);
         let provider = self.dedup_provider.unwrap_or(self.provider);
         let mut report = DedupReport::disabled(DedupMode::Llm);
         report.model = provider.model().to_string();
         report.candidates = candidates.len();
         if candidates.is_empty() {
-            return (exact.to_vec(), report);
+            return (exact.to_vec(), exact.to_vec(), report);
         }
         let contract = match dedup_contract() {
             Ok(contract) => contract,
             Err(error) => {
                 report.status = "fallback".into();
                 report.reason = Some(format!("dedup contract is unavailable: {error:#}"));
-                return (exact.to_vec(), report);
+                return (exact.to_vec(), exact.to_vec(), report);
             }
         };
 
@@ -458,6 +547,8 @@ impl<'a> MultiReviewer<'a> {
 
         let mut audit: Vec<Value> = Vec::new();
         let mut edges: Vec<(usize, usize)> = Vec::new();
+        // `same` or `unsure`: the gate's view of which runs saw the same defect.
+        let mut agreement_edges: Vec<(usize, usize)> = Vec::new();
         let batch_size = options.dedup.batch.max(1);
         for (batch_index, chunk) in candidates.chunks(batch_size).enumerate() {
             let mut pending: Vec<(usize, usize)> = Vec::new();
@@ -466,8 +557,13 @@ impl<'a> MultiReviewer<'a> {
                 match cache.get(&key) {
                     Some(hit) => {
                         report.cache_hits += 1;
-                        if hit.verdict == "same" {
-                            edges.push((*i, *j));
+                        match hit.verdict.as_str() {
+                            "same" => {
+                                edges.push((*i, *j));
+                                agreement_edges.push((*i, *j));
+                            }
+                            "unsure" => agreement_edges.push((*i, *j)),
+                            _ => {}
                         }
                         audit.push(audit_line(
                             entries,
@@ -514,8 +610,13 @@ impl<'a> MultiReviewer<'a> {
                                 reason: reason.clone(),
                             },
                         );
-                        if verdict == "same" {
-                            edges.push((*i, *j));
+                        match verdict.as_str() {
+                            "same" => {
+                                edges.push((*i, *j));
+                                agreement_edges.push((*i, *j));
+                            }
+                            "unsure" => agreement_edges.push((*i, *j)),
+                            _ => {}
                         }
                         audit.push(audit_line(
                             entries,
@@ -542,7 +643,7 @@ impl<'a> MultiReviewer<'a> {
                         "adjudication failed, fell back to exact keys: {error:#}"
                     ));
                     eprintln!("errwise: dedup fell back to exact keys: {error:#}");
-                    return (exact.to_vec(), report);
+                    return (exact.to_vec(), exact.to_vec(), report);
                 }
             }
         }
@@ -556,11 +657,14 @@ impl<'a> MultiReviewer<'a> {
         }
         save_cache(&cache_path, &cache).ok();
 
-        // Union-find over the `same` edges. `unsure` is deliberately not an
-        // edge: a wrong merge hides a finding, a missed merge only adds one.
+        // Union-find over the `same` edges. `unsure` is deliberately not a
+        // merge edge: a wrong merge hides a finding, a missed merge only adds
+        // one. The gate, however, does count an `unsure` pair: two runs that
+        // probably saw the same defect is exactly the agreement it measures.
         let clusters = components(entries.len(), &edges);
+        let agreement_clusters = components(entries.len(), &agreement_edges);
         write_audit(output, &audit, entries, &clusters).ok();
-        (clusters, report)
+        (clusters, agreement_clusters, report)
     }
 
     async fn call_adjudication(
@@ -871,7 +975,7 @@ fn merged_runs(
             .or_default()
             .push(index);
     }
-    let mut result = BTreeMap::new();
+    let mut result: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for members in groups.values() {
         let mut runs = BTreeSet::new();
         for index in members {
@@ -882,9 +986,74 @@ fn merged_runs(
         } else {
             merge_group(entries, members)
         };
-        result.insert(merged.fingerprint(), runs);
+        // Two identical findings from different runs can land in different
+        // clusters when dedup is off. They share a fingerprint, so the run sets
+        // are unioned rather than overwritten.
+        result.entry(merged.fingerprint()).or_default().extend(runs);
     }
     result
+}
+
+/// Runs the agreement gate counts for each merged finding.
+///
+/// Like [`merged_runs`], keyed by the merged fingerprint, but the runs are
+/// gathered per agreement cluster: two findings the adjudicator called `unsure`
+/// stay separate in the union while sharing the runs that saw either of them.
+fn agreement_runs(
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+    agreement_clusters: &[Option<usize>],
+) -> BTreeMap<String, BTreeSet<usize>> {
+    let mut by_agreement: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (index, agreement) in agreement_clusters.iter().enumerate() {
+        by_agreement
+            .entry(agreement.unwrap_or(index))
+            .or_default()
+            .extend(entries[index].runs.iter().copied());
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut result: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for members in groups.values() {
+        let merged = if members.len() == 1 {
+            entries[members[0]].finding.clone()
+        } else {
+            merge_group(entries, members)
+        };
+        // A `same` cluster is a refinement of an agreement cluster, so any
+        // member names the same agreement root.
+        let root = agreement_clusters[members[0]].unwrap_or(members[0]);
+        let runs = by_agreement.get(&root).cloned().unwrap_or_default();
+        result.entry(merged.fingerprint()).or_default().extend(runs);
+    }
+    result
+}
+
+/// Attach the run-agreement record to every scored finding. The union findings
+/// and the scored findings share the fingerprint, so the lookup is exact.
+fn annotate_agreement(
+    report: &mut ScoredReport,
+    runs_seen: &BTreeMap<String, BTreeSet<usize>>,
+    runs_total: usize,
+    fail_on: &[crate::model::Priority],
+) {
+    let required = runs_total / 2 + 1;
+    for finding in &mut report.findings {
+        let seen = runs_seen.get(&finding.fingerprint).map_or(0, BTreeSet::len);
+        let quorum = seen * 2 > runs_total;
+        finding.agreement = Some(Agreement {
+            runs_seen: seen,
+            runs_total,
+            required,
+            quorum,
+            advisory: fail_on.contains(&finding.priority) && !quorum,
+        });
+    }
 }
 
 /// Runs that reported each merged finding, keyed by the cluster root. Used for
@@ -1137,12 +1306,20 @@ fn write_union_artifacts(
     write_json(&output.join("run.json"), run)?;
     let mut jsonl = String::new();
     for finding in &report.findings {
+        let agreement = finding.agreement;
         let extra = json!({
-            "runs_seen": runs_seen
-                .get(&finding.fingerprint)
-                .map(|runs| runs.len())
+            // Prefer the agreement count: it also links findings the adjudicator
+            // called `unsure` without merging them.
+            "runs_seen": agreement
+                .map(|a| a.runs_seen)
+                .or_else(|| runs_seen.get(&finding.fingerprint).map(BTreeSet::len))
                 .unwrap_or(0),
-            "runs_total": run.runs_completed,
+            "runs_total": agreement
+                .map(|a| a.runs_total)
+                .unwrap_or(run.runs_completed),
+            "runs_required": agreement.map(|a| a.required),
+            "agreement_quorum": agreement.map(|a| a.quorum),
+            "advisory": agreement.map(|a| a.advisory).unwrap_or(false),
         });
         jsonl.push_str(&serde_json::to_string(&finding_record(finding, extra))?);
         jsonl.push('\n');
@@ -2092,6 +2269,13 @@ mod tests {
         assert_eq!(outcome.run.dedup.status, "llm");
         assert_eq!(outcome.run.dedup.same, 3);
         assert_eq!(outcome.run.dedup.merged_away, 2);
+        // Each run reported the defect, so the union finding is 3/3 and blocks.
+        let agreement = outcome.report.findings[0].agreement.unwrap();
+        assert_eq!((agreement.runs_seen, agreement.runs_total), (3, 3));
+        assert!(agreement.quorum && !agreement.advisory);
+        assert!(outcome.run.blocking);
+        assert_eq!(outcome.run.agreement.blocking, 1);
+        assert_eq!(outcome.run.agreement.advisory, 0);
         // Each run reported the defect, so the union finding is 3/3.
         let record: Value = serde_json::from_str(
             std::fs::read_to_string(output.path().join("findings.jsonl"))
@@ -2177,6 +2361,14 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.run.dedup.unsure, 2);
         assert_eq!(outcome.report.findings.len(), 2);
+        // The unsure pair does not merge, but it does count as agreement: run 1
+        // and run 3 reported the defect directly, and run 2's unsure verdict
+        // links its run to them. Both findings are seen by all three runs.
+        for finding in &outcome.report.findings {
+            let agreement = finding.agreement.unwrap();
+            assert_eq!((agreement.runs_seen, agreement.runs_total), (3, 3));
+            assert!(agreement.quorum);
+        }
     }
 
     #[tokio::test]
@@ -2338,6 +2530,17 @@ mod tests {
         assert_eq!(outcome.report.findings.len(), 3);
         assert_eq!(outcome.run.dedup.status, "off");
         assert_eq!(outcome.run.dedup.calls, 0);
+        // `--dedup off` has no adjudication, so the gate is disabled rather
+        // than turning every run's finding into a hint.
+        assert!(outcome
+            .report
+            .findings
+            .iter()
+            .all(|f| f.agreement.is_none()));
+        assert_eq!(outcome.run.agreement.rule, "disabled");
+        assert!(outcome.run.agreement.reason.is_some());
+        assert_eq!(outcome.run.agreement.advisory, 0);
+        assert!(outcome.run.blocking);
     }
 
     #[tokio::test]
@@ -2521,6 +2724,11 @@ mod tests {
         assert_eq!(records[0]["runs_seen"], 2, "{records:?}");
         assert_eq!(records[1]["runs_seen"], 2, "{records:?}");
         assert_eq!(records[0]["runs_total"], 4);
+        // 2 of 4 is not a strict majority: both are hints, neither blocks.
+        assert!(!outcome.run.blocking);
+        assert_eq!(outcome.run.agreement.required, 3);
+        assert_eq!(outcome.run.agreement.advisory, 2);
+        assert_eq!(outcome.run.agreement.blocking, 0);
     }
 
     #[tokio::test]
@@ -2560,5 +2768,199 @@ mod tests {
         let clusters = exact_clusters(&entries);
         assert_eq!(clusters, vec![None, Some(0)]);
         assert_eq!(run_indexes(&entries, &clusters)[&0].len(), 2);
+    }
+
+    fn finding_of(payload: Value) -> Value {
+        payload["findings"][0].clone()
+    }
+
+    fn by_anchor<'a>(
+        report: &'a ScoredReport,
+        path: &str,
+        line_start: usize,
+    ) -> &'a crate::model::ScoredFinding {
+        report
+            .findings
+            .iter()
+            .find(|finding| finding.path == path && finding.line_start == line_start)
+            .unwrap_or_else(|| panic!("no finding for {path}:{line_start}"))
+    }
+
+    #[test]
+    fn the_agreement_gate_is_a_strict_majority() {
+        let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
+        let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
+        let fail_on = [crate::model::Priority::P0, crate::model::Priority::P1];
+
+        // 2 of 4 is not a majority: the finding is a hint, not a block.
+        let mut report = policy.score(&input);
+        let fingerprint = report.findings[0].fingerprint.clone();
+        let runs = BTreeMap::from([(fingerprint.clone(), BTreeSet::from([1, 2]))]);
+        annotate_agreement(&mut report, &runs, 4, &fail_on);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert_eq!(
+            (
+                agreement.runs_seen,
+                agreement.runs_total,
+                agreement.required
+            ),
+            (2, 4, 3)
+        );
+        assert!(!agreement.quorum);
+        assert!(agreement.advisory);
+        assert!(!report.blocks(&fail_on, false));
+
+        // 3 of 4 is: the finding blocks.
+        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2, 3]))]);
+        annotate_agreement(&mut report, &runs, 4, &fail_on);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert!(agreement.quorum);
+        assert!(!agreement.advisory);
+        assert!(report.blocks(&fail_on, false));
+    }
+
+    #[tokio::test]
+    async fn a_finding_two_of_three_runs_reported_blocks_and_one_is_advisory() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let x = finding_of(payload(17, 19, "commit failure is swallowed"));
+        let y = finding_of(payload_in(
+            "ledger.py",
+            "EH02",
+            3,
+            5,
+            "swallowed commit",
+            "pass",
+        ));
+        // A third defect, far enough from X in a different pattern that only
+        // the adjudication keeps them apart.
+        let z = finding_of(payload_in(
+            "payment.py",
+            "EH03",
+            23,
+            28,
+            "silent default",
+            "return 1000",
+        ));
+        let provider = ScriptedProvider::new(
+            vec![
+                json!({"findings": [x.clone(), y.clone()]}),
+                json!({"findings": [x.clone()]}),
+                json!({"findings": [z.clone()]}),
+            ],
+            vec![json!({"verdicts": [
+                {"pair_id": "p000", "verdict": "same", "reason": "same commit call"},
+                {"pair_id": "p001", "verdict": "different", "reason": "different defects"},
+                {"pair_id": "p002", "verdict": "different", "reason": "different defects"}
+            ]})],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.findings.len(), 3);
+
+        let x = by_anchor(&outcome.report, "payment.py", 17)
+            .agreement
+            .unwrap();
+        assert_eq!((x.runs_seen, x.required), (2, 2));
+        assert!(x.quorum && !x.advisory);
+
+        let y = by_anchor(&outcome.report, "ledger.py", 3)
+            .agreement
+            .unwrap();
+        assert_eq!((y.runs_seen, y.required), (1, 2));
+        assert!(!y.quorum && y.advisory);
+
+        let z = by_anchor(&outcome.report, "payment.py", 23)
+            .agreement
+            .unwrap();
+        assert_eq!((z.runs_seen, z.required), (1, 2));
+        assert!(!z.quorum && z.advisory);
+
+        assert!(outcome.run.blocking);
+        assert_eq!(outcome.run.agreement.blocking, 1);
+        assert_eq!(outcome.run.agreement.advisory, 2);
+        assert_eq!(outcome.run.agreement.rule, "strict_majority");
+        assert_eq!(outcome.run.agreement.required, 2);
+
+        // The hints are visible in every report, and the blocking finding stays
+        // an error.
+        let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
+        assert!(markdown.contains("did not reach the run quorum"));
+        assert!(markdown.contains("advisory, not blocking"));
+        let sarif: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("results.sarif")).unwrap(),
+        )
+        .unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let find = |uri: &str, line: i64| {
+            results
+                .iter()
+                .find(|result| {
+                    result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == uri
+                        && result["locations"][0]["physicalLocation"]["region"]["startLine"] == line
+                })
+                .unwrap_or_else(|| panic!("no SARIF result for {uri}:{line}"))
+        };
+        let x = find("payment.py", 17);
+        assert_eq!(x["level"], "error");
+        assert_eq!(x["properties"]["advisory"], false);
+        assert_eq!(x["properties"]["agreement"]["runsSeen"], 2);
+        let z = find("payment.py", 23);
+        assert_eq!(z["level"], "warning");
+        assert_eq!(z["properties"]["advisory"], true);
+        assert_eq!(find("ledger.py", 3)["level"], "warning");
+    }
+
+    #[tokio::test]
+    async fn a_lone_finding_is_a_hint_and_the_exit_code_stays_zero() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // One run finds a defect in payment.py, the other a different defect in
+        // ledger.py. Neither is confirmed by the other run.
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload_in("ledger.py", "EH02", 3, 5, "swallowed commit", "pass"),
+            ],
+            vec![],
+        );
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                2,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.report.findings.len(), 2);
+        for finding in &outcome.report.findings {
+            let agreement = finding.agreement.unwrap();
+            assert_eq!((agreement.runs_seen, agreement.required), (1, 2));
+            assert!(agreement.advisory);
+        }
+        assert!(!outcome.run.blocking);
+        assert_eq!(outcome.run.exit_code, 0);
+        assert_eq!(outcome.run.agreement.advisory, 2);
+
+        let records: Vec<Value> = std::fs::read_to_string(output.path().join("findings.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert_eq!(record["runs_seen"], 1);
+            assert_eq!(record["runs_required"], 2);
+            assert_eq!(record["agreement_quorum"], false);
+            assert_eq!(record["advisory"], true);
+        }
     }
 }

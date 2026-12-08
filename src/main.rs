@@ -360,8 +360,11 @@ fn default_include() -> Vec<String> {
 
 fn print_findings(report: &errwise::model::ScoredReport) {
     for finding in &report.findings {
+        let advisory = finding
+            .agreement
+            .is_some_and(|agreement| agreement.advisory);
         println!(
-            "{} {} {}:{}-{} {} [{}] {}",
+            "{} {} {}:{}-{} {} [{}]{} {}",
             finding.priority,
             finding.pattern_id,
             finding.path,
@@ -369,6 +372,7 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             finding.line_end,
             finding.baseline_status.as_str(),
             finding.matched_rule.as_deref().unwrap_or("default"),
+            if advisory { " ADVISORY" } else { "" },
             finding.message
         );
     }
@@ -521,6 +525,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 outcome.run.dedup.status,
                 usage_summary(&outcome.run.dedup.usage)
             );
+            if outcome.run.agreement.advisory > 0 {
+                println!(
+                    "errwise: {} advisory finding(s) missed the run quorum; reported, not blocking",
+                    outcome.run.agreement.advisory
+                );
+            }
             print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
         }
