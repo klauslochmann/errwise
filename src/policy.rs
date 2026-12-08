@@ -388,6 +388,7 @@ impl Policy {
                             evidence: finding.evidence.clone(),
                             confidence: finding.confidence,
                             agreement: None,
+                            refutation: None,
                         };
                     }
                 }
@@ -413,6 +414,7 @@ impl Policy {
                     evidence: finding.evidence.clone(),
                     confidence: finding.confidence,
                     agreement: None,
+                    refutation: None,
                 };
             }
         }
@@ -434,6 +436,7 @@ impl Policy {
             evidence: finding.evidence.clone(),
             confidence: finding.confidence,
             agreement: None,
+            refutation: None,
         }
     }
 }

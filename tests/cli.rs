@@ -1466,6 +1466,8 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
                 "payment.py",
                 "--output",
                 &output_path,
+                "--refute",
+                "off",
                 "--runs",
                 "1",
             ])
@@ -1808,4 +1810,120 @@ fn rejecting_server(
         }
     });
     (format!("http://{address}/v1/chat/completions"), handle)
+}
+
+/// A refutation round: one `submit_refutation` verdict with valid evidence.
+fn refutation_body() -> String {
+    tool_call_round(
+        "submit_refutation",
+        serde_json::json!({
+            "verdict": "refuted",
+            "reason": "the caller checks the result",
+            "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}]
+        }),
+    )
+}
+
+/// The counter-check clears a blocking finding: the priority stays P1, the
+/// finding stops blocking, and the run exits 0.
+#[test]
+fn the_counter_check_can_clear_a_blocking_finding() {
+    let (url, _requests, _handle) = mock_server(vec![
+        read_body(),
+        submission_body(),
+        read_body(),
+        refutation_body(),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+            "--runs",
+            "1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(run["refutation"]["mode"], "blocking");
+    assert_eq!(run["refutation"]["refuted"], 1);
+    assert_eq!(run["refutation"]["candidates"], 1);
+
+    let scored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(output_dir.path().join("findings.scored.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(scored["findings"][0]["priority"], "P1", "{scored:#}");
+    assert_eq!(scored["findings"][0]["refutation"]["verdict"], "refuted");
+
+    let sarif: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(output_dir.path().join("results.sarif")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["properties"]["refuted"],
+        true
+    );
+    assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
+    assert!(output_dir.path().join("refutation.jsonl").is_file());
+}
+
+/// With the counter-check off, the same finding keeps blocking.
+#[test]
+fn refute_off_keeps_the_block() {
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+            "--refute",
+            "off",
+            "--runs",
+            "1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    // `--refute off` is byte-identical to before the pass existed: no refutation
+    // summary in the run record and no counter-check fields on the findings.
+    assert!(run.get("refutation").is_none(), "{run:#}");
+    let findings = std::fs::read_to_string(output_dir.path().join("findings.jsonl")).unwrap();
+    let record: serde_json::Value = serde_json::from_str(findings.lines().next().unwrap()).unwrap();
+    assert!(record.get("refuted").is_none(), "{record:#}");
+    assert!(!output_dir.path().join("refutation.jsonl").exists());
 }

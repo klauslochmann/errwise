@@ -328,6 +328,32 @@ pub struct Agreement {
     pub advisory: bool,
 }
 
+/// The adversarial counter-check of one blocking finding.
+///
+/// The priority gate and the agreement gate can block a finding; this is a
+/// third, evidence-bound gate that can only ever *remove* a block. A `refuted`
+/// verdict is a claim about the code, so it carries the evidence it rests on and
+/// is validated against the source before it is accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refutation {
+    /// `refuted`, `stands` or `unsure`.
+    pub verdict: String,
+    pub reason: String,
+    /// The source lines the refutation rests on. Empty for `stands`/`unsure`.
+    pub evidence: Vec<Evidence>,
+    pub model: String,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
+}
+
+impl Refutation {
+    pub fn refuted(&self) -> bool {
+        self.verdict == "refuted"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredFinding {
     pub fingerprint: String,
@@ -349,12 +375,16 @@ pub struct ScoredFinding {
     pub confidence: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreement: Option<Agreement>,
+    /// Set only when the refutation pass ran on this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refutation: Option<Refutation>,
 }
 
 impl ScoredFinding {
     /// Whether this single finding blocks under the given gate. A finding with
     /// no agreement record (single run, `score`, `gym`) blocks on priority and
-    /// baseline alone, as before the agreement gate existed.
+    /// baseline alone, as before the agreement gate existed; a refuted finding
+    /// keeps its priority but no longer blocks.
     pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
         if !fail_on.contains(&self.priority) {
             return false;
@@ -368,6 +398,10 @@ impl ScoredFinding {
             return false;
         }
         self.agreement.as_ref().is_none_or(|a| a.quorum)
+            && !self
+                .refutation
+                .as_ref()
+                .is_some_and(|refutation| refutation.refuted())
     }
 }
 

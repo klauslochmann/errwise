@@ -171,7 +171,9 @@ Artifacts are written to `.errwise/` by default:
 - `findings.scored.json`: priorities, matched rules and explanations,
 - `findings.jsonl`: one flat scored finding per line; a multi-run review adds
   `runs_seen`, `runs_total`, `runs_required`, `agreement_quorum` and
-  `advisory`,
+  `advisory`, and a counter-checked review adds `refuted`, `refutation_verdict`
+  and `refutation_reason`,
+- `refutation.jsonl`: one line per counter-checked blocking finding,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
   hashes, the provider endpoint and the names of extra headers, plus
@@ -203,8 +205,9 @@ export ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'
   `ERRWISE_HEADERS_OPENROUTER`. For the same header name the provider-specific
   value wins.
 - The headers are sent with every call of the run, including the deduplication
-  calls. An `Authorization` header set this way replaces the bearer token built
-  from the API key variable, so a gateway can use its own credential format.
+  and counter-check calls. An `Authorization` header set this way replaces the
+  bearer token built from the API key variable, so a gateway can use its own
+  credential format.
 - A URL that is empty, unparsable or not `http`/`https` fails before the first
   request, as does a malformed header list or an empty header value. Exit code
   `2`, like any other configuration error.
@@ -324,8 +327,8 @@ errwise review repo --repo . --include 'src/**'
 
 Every request and its answer land in that directory as
 `0001-request.json`, `0001-response.json`, `0002-request.json`, … in the order
-they were sent — review rounds, the dedup adjudication and `errwise health`
-alike, because all of them use the same transport.
+they were sent — review rounds, the dedup adjudication, the counter-check and
+`errwise health` alike, because all of them use the same transport.
 
 - The request file holds the URL, the full body and the header *names*.
   Credentials are not written: the bearer token and an `Authorization` header
@@ -489,6 +492,11 @@ This makes priorities repeatable for identical findings and policy input. It
 does **not** make detection repeatable, and it does not prove that a finding is
 true. A wrong observation can be stably wrong.
 
+The counter-check is the one deliberate exception, and it only moves in one
+direction: it can turn a blocking finding into a reported, non-blocking one when
+the code proves it wrong, but it never raises a priority. See
+[Counter-checking blocking findings](#counter-checking-blocking-findings).
+
 Every submission is validated before scoring:
 
 - unknown fields and severity leaks are rejected,
@@ -554,6 +562,35 @@ Use `--provider-slug` to pin an OpenRouter upstream. `--temperature` is omitted
 unless you set it, so the provider default applies. `run.json` records the
 model, sampling parameters, provider slug, policy/schema/prompt hashes and
 repository head/tree.
+
+## Counter-checking blocking findings
+
+A blocking finding is the most expensive mistake the tool can make: it stops a
+merge, and if it is wrong it costs trust. Before the report is written, every
+finding that would block gets one adversarial second opinion: a bounded agentic
+call that tries to refute it from the code — the caller, the configuration, the
+language. A finding is refuted only with a quoted source line that shows the
+defect cannot happen or is already handled.
+
+A refuted finding keeps its priority (the policy stays deterministic) but is
+reported as **not blocking**: `review.md` marks it, SARIF raises it as a
+`warning`, and it does not change the exit code. A refutation whose evidence does
+not validate, a provider error, or an exhausted budget leaves the finding
+blocking.
+
+The check runs on the union once, only on the findings that would block, so it
+costs little. It is on by default:
+
+- `--refute blocking` (default) checks every blocking finding,
+- `--refute off` disables it,
+- `--refute-model` uses a different (usually cheaper) model,
+- `--refute-max` caps the findings checked per run,
+- `--refute-steps` caps the rounds per finding.
+
+Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source
+revision, the prompt, the schema and the model: a verdict never survives a code
+change. `refutation.jsonl` records one line per candidate, and `run.json`
+carries a `refutation` summary. Design notes: `docs/refutation-pass.md`.
 
 ### OpenRouter parameter filtering
 
@@ -684,9 +721,10 @@ schema and built-in policy directly instead of passing `--scope` on the CLI.
 - Selected source code and prompts are sent to the configured model provider.
   Check that provider's data policy before reviewing private code.
 - Cost depends on repository size, model and `--runs`. Review usage is recorded
-  in `run-N/run.json` (or `run.json` with `--runs 1`), and dedup usage in
-  `dedup-report.json`, when the provider reports it. Start with `--runs 1` and
-  a narrow diff.
+  in `run-N/run.json` (or `run.json` with `--runs 1`), dedup usage in
+  `dedup-report.json`, and counter-check usage in the `refutation` summary of
+  `run.json` and in `refutation.jsonl`, when the provider reports it. Start with
+  `--runs 1` and a narrow diff.
 - Errwise reviews error handling and selected reliability mechanisms. It is not a
   general AI reviewer.
 - Findings are not proof of a defect. Review them like any other automated

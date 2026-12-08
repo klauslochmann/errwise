@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    api_key, build_request_for, build_review_request_for_profile, debug_dir, extra_headers,
-    extract_tool_payload, http_client_for, insecure_tls, parameter_filter_rejected,
+    api_key, build_agentic_request, build_request_for, build_review_request_for_profile, debug_dir,
+    extra_headers, extract_tool_payload, http_client_for, insecure_tls, parameter_filter_rejected,
     relax_parameter_filter, requests_parameter_filter, Completion, ProviderEndpoint, ProviderError,
     ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, SendError, ToolContract,
     MAX_RESPONSE_BYTES,
@@ -251,6 +251,38 @@ impl OpenAiCompatible {
             profile,
         )
         .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        self.post_round(body).await
+    }
+
+    async fn agentic_round_inner(
+        &self,
+        system_prompt: &str,
+        tools: &Value,
+        messages: &[Value],
+    ) -> Result<Completion, ProviderError> {
+        let body = build_agentic_request(
+            self.kind,
+            &self.model,
+            system_prompt,
+            tools,
+            messages,
+            Some(&self.sampling),
+        )
+        .map_err(|error| ProviderError::request(format!("build request: {error:#}")))?;
+        self.post_round(body).await
+    }
+
+    /// POST a review-shaped body and turn the response into a `Completion`.
+    /// Shared by a review round and a refutation round: the request differs,
+    /// the transport and truncation handling do not.
+    ///
+    /// Truncation is detected here. A reasoning round can exhaust the provider's
+    /// output default before it emits the tool call, and OpenRouter may then
+    /// return a body that is not even valid JSON. Both cases become a typed
+    /// `Truncated` error so the loop can react instead of replaying the same
+    /// request. Errwise sends no completion cap, so this guards against the
+    /// provider's own default, not ours.
+    async fn post_round(&self, body: Value) -> Result<Completion, ProviderError> {
         let (status, text, sent) = self.post_raw_with_fallback(body, None).await?;
         if !status.is_success() {
             return Err(ProviderError::http(status.as_u16(), text).with_body(&sent));
@@ -544,6 +576,16 @@ impl ReviewProvider for OpenAiCompatible {
         profile: &ReviewProfile,
     ) -> Result<Completion, ProviderError> {
         self.review_round_with_profile_inner(messages, profile)
+            .await
+    }
+
+    async fn agentic_round(
+        &self,
+        system_prompt: &str,
+        tools: &Value,
+        messages: &[Value],
+    ) -> Result<Completion, ProviderError> {
+        self.agentic_round_inner(system_prompt, tools, messages)
             .await
     }
 

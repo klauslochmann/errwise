@@ -14,8 +14,8 @@ pub mod validate;
 pub use model::{PatternId, Priority};
 pub use policy::Policy;
 pub use review::{
-    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, ReviewOptions,
-    ReviewOutcome, Reviewer,
+    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, RefuteMode,
+    RefuteOptions, ReviewOptions, ReviewOutcome, Reviewer,
 };
 pub use scope::{ReviewProfile, ReviewScope};
 

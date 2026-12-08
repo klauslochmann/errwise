@@ -594,6 +594,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         max_repairs: 2,
         sampling,
         max_steps: options.max_steps,
+        refute: crate::review::RefuteOptions::default(),
     };
     let scored = if options.runs <= 1 {
         Reviewer::new(&provider).run(&review_options).await?.report
@@ -740,6 +741,7 @@ mod tests {
             evidence: Vec::<Evidence>::new(),
             confidence: 0.5,
             agreement: None,
+            refutation: None,
         }
     }
 
