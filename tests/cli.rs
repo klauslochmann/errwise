@@ -118,7 +118,7 @@ fn gym_prepare_creates_a_repo_and_counts_the_corpus() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("scope error-handling, 47 seeded defects, 19 benign cases"));
+    assert!(stdout.contains("scope error-handling, 78 seeded defects, 52 benign cases"));
     assert!(repo.join(".git").is_dir());
     assert!(repo.join("src/api.rs").is_file());
     assert!(repo.join("src/http_gateway.rs").is_file());
@@ -198,10 +198,10 @@ fn gym_score_works_offline_on_raw_findings() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     // One seeded defect (api-signature-ignored) and one benign case
     // (api-broadcast) were deliberately included.
-    assert!(stdout.contains("1 found, 51 missed"));
-    assert!(stdout.contains("1 wrongly flagged, 24 clean"));
+    assert!(stdout.contains("1 found, 82 missed"));
+    assert!(stdout.contains("1 wrongly flagged, 57 clean"));
     assert!(stdout.contains("precision 0.500"));
-    assert!(stdout.contains("recall 0.019"));
+    assert!(stdout.contains("recall 0.012"));
     let report = std::fs::read_to_string(dir.path().join("gym.json")).unwrap();
     assert!(report.contains("api-signature-ignored"));
     assert!(report.contains("api-broadcast"));
@@ -241,7 +241,7 @@ fn gym_score_accepts_an_already_scored_report() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("52 missed"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("83 missed"));
 }
 
 #[test]

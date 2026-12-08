@@ -12,6 +12,27 @@ conditions it was produced under.
 
 ## 1. Summary
 
+**Measured on the pre-hardening corpus and metric (2026-12-07).** This document
+records the run that prompted the gym hardening: the corpus then had 47 EH
+defects and 19 EH twins, and precision divided only by findings that overlapped
+a known case. Both changed the next day — `src/errors.rs` added 60 cases with
+multi-line, cross-function, cross-file and previously uncovered patterns, and
+findings on code no case labels count against precision. The artifact directories are
+unchanged. Re-scoring them with the current binary on the old corpus gives
+precision 0.974 (sol) and 0.975 (luna), because their four and five unscored
+findings sit on the reliability cases the error-handling scope does not grade,
+not on unlabelled code. A genuine re-run against the new corpus scores 78
+defects and 52 twins. Do not compare a new run against the numbers below
+without also changing the corpus and the formula.
+
+That re-run has since happened, and it is written up in
+[gym.md](gym.md#second-measurement-the-hardened-corpus-2026-12-08). On the
+hardened corpus the ordering reverses: `gpt-6-sol` leads by nine defect cases
+where it trails by one below. Read the two documents together — the earlier
+"luna is slightly ahead" reading does not survive the second run, and the second
+run is one sample as well.
+
+
 | | `openai/gpt-6-sol` | `openai/gpt-6-luna` |
 |---|---|---|
 | Findings | 42 | 44 |
