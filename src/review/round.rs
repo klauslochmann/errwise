@@ -1551,13 +1551,22 @@ fn search(
         }
     }
     if total == 0 {
+        // A miss on a pattern that carries regex syntax is usually the model
+        // writing `a|b` or `.*`, not a missing symbol. The terse "try a
+        // different spelling" hides that, so name it: the search is literal,
+        // and one search per name is the fix.
+        let hint = if looks_like_regex(pattern) {
+            "; note that search is a literal substring, not a regex, so `|`, `.*` and `\\d` match those characters \u{2014} to look for any of several names, issue one search per name"
+        } else {
+            ""
+        };
         return Ok(if repo_scope {
             format!(
-                "no line of this review contains {pattern:?}; try a different spelling, or scope \"unit\" for the files of this unit alone"
+                "no line of this review contains {pattern:?}{hint}; try a different spelling, or scope \"unit\" for the files of this unit alone"
             )
         } else {
             format!(
-                "no line of this unit contains {pattern:?}; search the unit's files with {LIST_FILES_TOOL_NAME} if you are unsure of the name, or scope \"repo\" to search the whole review"
+                "no line of this unit contains {pattern:?}{hint}; search the unit's files with {LIST_FILES_TOOL_NAME} if you are unsure of the name, or scope \"repo\" to search the whole review"
             )
         });
     }
@@ -1578,6 +1587,21 @@ fn search(
         *read_bytes += out.len();
     }
     Ok(out)
+}
+
+/// Does this pattern look like the model wrote regex syntax?
+///
+/// The search is a literal substring match, so `a|b` looks for those three
+/// characters, not for `a` or `b`. The signals here are the ones a model uses
+/// when it means a regex and a literal search almost never contains: `|` as an
+/// alternation, `.*`/`.+` as wildcards, and a backslash escape. Anything else
+/// stays literal — `(` and `[` are ordinary code characters and are not treated
+/// as regex syntax.
+fn looks_like_regex(pattern: &str) -> bool {
+    pattern.contains('|')
+        || pattern.contains(".*")
+        || pattern.contains(".+")
+        || pattern.contains('\\')
 }
 
 /// Shorten `text` in place to at most `max` bytes, never splitting a character.
@@ -2087,6 +2111,50 @@ mod tests {
         assert!(text.contains("no line of this unit contains"));
         // A miss costs no budget: nothing was returned.
         assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn a_regex_shaped_miss_is_explained_as_a_literal_search() {
+        // `a|b` is a literal substring to errwise, so this miss is the regex
+        // mistake and the result has to name it, not just say "try a different
+        // spelling".
+        let mut budget = 0;
+        let mut context_budget = 0;
+        let text = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "def charge|def write"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(text.contains("no line of this unit contains"), "{text}");
+        assert!(text.contains("literal substring, not a regex"), "{text}");
+        assert!(text.contains("one search per name"), "{text}");
+
+        // A plain miss keeps the terse hint: a zero hit is not a lesson on
+        // every search.
+        let plain = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "does_not_exist_anywhere"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(!plain.contains("literal substring, not a regex"), "{plain}");
+
+        // The repository scope carries the same note.
+        let repo = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "def charge|def write", "scope": "repo"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(repo.contains("no line of this review contains"), "{repo}");
+        assert!(repo.contains("literal substring, not a regex"), "{repo}");
     }
 
     #[test]

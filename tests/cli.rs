@@ -637,7 +637,7 @@ fn the_prompt_extension_reaches_the_provider_in_the_system_message() {
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    assert_eq!(run["prompt_id"], "error-handling-v2+ext");
+    assert_eq!(run["prompt_id"], "error-handling-v3+ext");
     assert!(run["prompt_extension"]["sha256"].is_string());
 }
 
@@ -687,6 +687,17 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
     assert!(
         !request.contains("nothing else exists for this review"),
         "the prompt still claims the unit is the whole world:\n{request}"
+    );
+    // The search is a literal substring, and both the prompt and the schema now
+    // say so: a model that reads `a|b` as alternation otherwise burns rounds on
+    // a pattern that is matched character-for-character.
+    assert!(
+        request.contains("`pattern` is not a regex"),
+        "the prompt never warns that search is a literal substring:\n{request}"
+    );
+    assert!(
+        request.contains("This is not a regular expression"),
+        "the search schema never warns that the pattern is literal:\n{request}"
     );
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())

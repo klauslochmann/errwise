@@ -7,7 +7,7 @@
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Plain substring to look for, matched literally against every line of the files in the chosen scope. Not a regular expression."
+      "description": "One literal substring to look for, matched against every line of the files in the chosen scope. This is not a regular expression: `|`, `.*`, `\\d`, `[]` and `()` have no special meaning, so a pattern like `a|b` matches the six characters literally. To look for any of several names, call search once per name."
     },
     "path_glob": {
       "type": ["string", "null"],
