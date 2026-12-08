@@ -117,7 +117,7 @@ impl ReviewScope {
         match self {
             Self::ErrorHandling => ReviewProfile {
                 scope: self,
-                prompt_id: "error-handling-v1",
+                prompt_id: "error-handling-v2",
                 prompt: ERROR_HANDLING_PROMPT,
                 schema: ERROR_HANDLING_SCHEMA,
                 policy: ERROR_HANDLING_POLICY,
@@ -125,7 +125,7 @@ impl ReviewScope {
             },
             Self::Reliability => ReviewProfile {
                 scope: self,
-                prompt_id: "reliability-v1",
+                prompt_id: "reliability-v2",
                 prompt: RELIABILITY_PROMPT,
                 schema: RELIABILITY_SCHEMA,
                 policy: RELIABILITY_POLICY,
@@ -133,7 +133,7 @@ impl ReviewScope {
             },
             Self::All => ReviewProfile {
                 scope: self,
-                prompt_id: "all-v1",
+                prompt_id: "all-v2",
                 prompt: ALL_PROMPT,
                 schema: ALL_SCHEMA,
                 policy: ALL_POLICY,
@@ -269,7 +269,7 @@ mod tests {
     fn default_scope_is_the_historical_error_handling_profile() {
         let profile = ReviewScope::default().profile();
         assert_eq!(ReviewScope::default(), ReviewScope::ErrorHandling);
-        assert_eq!(profile.prompt_id, "error-handling-v1");
+        assert_eq!(profile.prompt_id, "error-handling-v2");
         assert!(profile.prompt.contains("EH01..EH12 only"));
         assert!(!profile.prompt.contains("RE13 non-idempotent"));
         assert!(profile.schema.contains("EH12"));
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn reliability_profile_has_its_own_prompt_schema_and_policy() {
         let profile = ReviewScope::Reliability.profile();
-        assert_eq!(profile.prompt_id, "reliability-v1");
+        assert_eq!(profile.prompt_id, "reliability-v2");
         assert!(profile.prompt.contains("RE13..RE16 only"));
         assert!(!profile.prompt.contains("EH01..EH12 only"));
         assert!(profile.schema.contains("RE13"));
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn all_profile_is_combined_and_experimental() {
         let profile = ReviewScope::All.profile();
-        assert_eq!(profile.prompt_id, "all-v1");
+        assert_eq!(profile.prompt_id, "all-v2");
         for pattern in ["EH01", "EH12", "RE13", "RE16"] {
             assert!(profile.prompt.contains(pattern), "prompt lacks {pattern}");
             assert!(profile.schema.contains(pattern), "schema lacks {pattern}");
@@ -354,7 +354,7 @@ mod tests {
         assert!(prompt
             .text
             .ends_with("Extra rule: Rust error enums must be exhaustive.\n"));
-        assert_eq!(prompt.id, "error-handling-v1+ext");
+        assert_eq!(prompt.id, "error-handling-v2+ext");
         assert_eq!(prompt.extension_path.as_deref(), Some(path.as_path()));
         assert!(prompt.extension_sha256.unwrap().starts_with("sha256:"));
         if let Some(path) = prompt.extension_path {

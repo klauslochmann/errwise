@@ -40,16 +40,19 @@ control arm. The code path is gone; the measurements are not.
   The model calls `read_file` for every line it wants to see, the way a coding
   agent works instead of a reviewer that is handed the code.
 - `list_files` lists the unit's own files.
-- `search {pattern, path_glob, limit}` finds a literal substring across the unit
-  and returns the matching lines with their numbers. It is the locate step: a
-  model that has to guess line ranges from the inventory alone browses blind,
-  while one that can search goes straight at the code under review.
-- A finding may only cite a file the model actually read in this unit. A
-  submission before the first read, or one citing a file that was named but never
-  opened, is an ordinary invalid submission: it goes back through the repair
-  path, so the model can still read and resubmit. The check exists because a
-  model can write a plausible quote from memory; without it the review would be
-  a reviewer with a lucky memory.
+- `search {pattern, path_glob, limit, scope}` finds a literal substring and
+  returns the matching lines with their numbers. It is the locate step: a model
+  that has to guess line ranges from the inventory alone browses blind, while one
+  that can search goes straight at the code under review. `scope: "repo"` widens
+  it to the whole run, which is how the callers of a function are found; see
+  [Caller context](#caller-context).
+- A finding may only cite a file the model actually read. A submission before the
+  first read, or one citing a file that was named but never opened, is an ordinary
+  invalid submission: it goes back through the repair path, so the model can still
+  read and resubmit. The check exists because a model can write a plausible quote
+  from memory; without it the review would be a reviewer with a lucky memory. A
+  file read as caller context satisfies the read requirement for evidence, but not
+  for a finding's own location — that has to be a line under review.
 - A round cut off by the output budget is a typed `Truncated` error, not a
   missing tool call. The loop reacts differently: it compacts the conversation
   and tells the model to be concise, because replaying the identical request
@@ -78,6 +81,7 @@ These are enforced in `src/review/round.rs`, not requested in the prompt:
 | paths per `list_files` | 200 |
 | lines per `search` | 200 |
 | total bytes read per unit | 2 MiB |
+| bytes read outside the unit as caller context, per unit | 1 MiB |
 | identical repeated call before the unit fails | 3rd call |
 | rounds without a new source line before the submit nudge | 3 |
 | rounds without a new source line before the unit fails | 6 |
@@ -96,7 +100,8 @@ a line the model has not already seen counts as progress, so a run through
 `unwrap`, `let _`, `unwrap_or`, `.ok()`, `?`, … is recognised as the same spot
 standing still. Three dry rounds spend the one nudge, six fail the unit. The
 line memory is per path and clamped to what the result actually contained, so a
-re-read of a known range counts zero even when the arguments differ.
+re-read of a known range counts zero even when the arguments differ. Caller
+context has a line memory of its own; see [Caller context](#caller-context).
 
 No completion cap is sent: the provider default applies. A reasoning model can
 spend an entire cap on reasoning tokens and never reach the tool call, so
@@ -104,17 +109,49 @@ errwise sends neither `max_tokens` nor `max_completion_tokens` and lets the
 provider decide. A round cut off by that default is still a typed `Truncated`
 error, so the loop degrades instead of dying.
 
+## Caller context
+
+A unit is where a defect is *reported*; it is not the only place the model may
+look. Error handling cannot be judged from one function: whether a swallowed
+error is EH02 or a deliberate fallback, whether a retry is EH09 or RE13, depends
+on the caller. So the readable scope is the run while the reportable scope stays
+the unit.
+
+- `Unit.files` is the unit's own file list — the reportable scope. It is what
+  the inventory names and what `list_files` sees.
+- `Unit.context` is every readable path of the run, after `--include`/`--exclude`.
+  In repo mode that is the selected set. In diff mode it is the selected set plus
+  the rest of the tracked files the filters kept — because the caller of a
+  changed function is, by definition, a file the diff does not name. It is a
+  reach set, not a work set: nothing in it is inventoried, scored or reportable,
+  and the file and size guards still apply to what a unit may open.
+- `read_file` accepts a unit path and a context path. A context read is answered
+  with a `--- (context) <path> lines a-b ---` header and a trailing note that
+  says the lines are outside the reviewed unit. Anything else is refused with a
+  message that names the unit's files and points at `search` with
+  `scope: "repo"`.
+- `search` takes an optional `scope`: `"unit"` (the default) or `"repo"`.
+  `"repo"` searches the selected set, which is how a model finds callers.
+  `list_files` stays unit-local.
+- Context bytes are charged to their own 1 MiB ceiling. They do not count
+  against the unit's 2 MiB, and a context round is not progress inside the unit:
+  it neither adds to nor resets the stall counter, so walking callers forever
+  still fails the unit as "no progress".
+- A finding may not be located on a context path. Its evidence may cite one —
+  that is what "the caller makes this real" looks like — but the finding itself
+  has to sit on a line under review.
+
 Reachability:
 
-- `read_file` and `search` accept only a path that belongs to the unit's own
-  file list. A path outside it is refused and reported back to the model, which
-  may recover.
+- `read_file` and `search` accept a path that belongs to the unit's own file list
+  or, as caller context, to the run's selected set. A path outside both is
+  refused and reported back to the model, which may recover.
 - `search` is a literal substring match, not a regex: a regex invites a model to
   search for the defect it expects rather than the construct in the code.
 - Line ranges are clamped to the file; a range that starts past the end is an
   error, a range that runs past the end is truncated.
-- There is no shell, no network, no write and no repository-wide listing. The
-  unit is the whole scope of a review.
+- There is no shell, no network, no write and no repository-wide listing beyond
+  the selected set.
 
 Termination:
 

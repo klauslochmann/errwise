@@ -637,8 +637,62 @@ fn the_prompt_extension_reaches_the_provider_in_the_system_message() {
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    assert_eq!(run["prompt_id"], "error-handling-v1+ext");
+    assert_eq!(run["prompt_id"], "error-handling-v2+ext");
     assert!(run["prompt_extension"]["sha256"].is_string());
+}
+
+#[test]
+fn the_caller_rule_reaches_the_provider_in_the_system_message() {
+    // The second half of the change: the tools alone are not enough, the model
+    // has to be told that looking at a caller is part of the job. This reads the
+    // real HTTP request, so a prompt that never left the file is caught.
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let _ = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    // The instruction that names the callers and the search scope they need.
+    assert!(
+        request.contains("Caller analysis is part of error handling"),
+        "the caller rule never reached the provider:\n{request}"
+    );
+    // The scope argument is offered with its contract, not only described in
+    // prose: a model that never sees \"repo\" cannot use it.
+    assert!(
+        request.contains("\\\"repo\\\""),
+        "the search tool offers no repository scope:\n{request}"
+    );
+    // And the old claim that nothing exists beyond the unit is gone.
+    assert!(
+        !request.contains("nothing else exists for this review"),
+        "the prompt still claims the unit is the whole world:\n{request}"
+    );
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    // A run records the caller allowance, so two campaigns can be compared.
+    assert_eq!(run["max_context_read_bytes"], 1_048_576);
 }
 
 #[test]

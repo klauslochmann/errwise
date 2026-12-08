@@ -3,20 +3,25 @@
   "title": "Errwise search call",
   "type": "object",
   "additionalProperties": false,
-  "required": ["pattern", "path_glob", "limit"],
+  "required": ["pattern", "path_glob", "limit", "scope"],
   "properties": {
     "pattern": {
       "type": "string",
-      "description": "Plain substring to look for, matched literally against every line of the files that belong to the current review unit. Not a regular expression."
+      "description": "Plain substring to look for, matched literally against every line of the files in the chosen scope. Not a regular expression."
     },
     "path_glob": {
       "type": ["string", "null"],
-      "description": "Glob that restricts the search to the unit files whose path matches it, for example **/*.rs. Use null to search every file of the unit; that is the same as omitting it."
+      "description": "Glob that restricts the search to the files of the chosen scope whose path matches it, for example **/*.rs. Use null to search every file of the scope; that is the same as omitting it."
     },
     "limit": {
       "type": ["integer", "null"],
       "minimum": 1,
       "description": "Maximum number of matching lines to return. Use null for the default cap; that is the same as omitting it."
+    },
+    "scope": {
+      "type": ["string", "null"],
+      "enum": ["unit", "repo", null],
+      "description": "Where to search. \"unit\" (the default, same as null or omitted) searches only the files of the current review unit. \"repo\" searches every file of this review, which is how you find the callers of a function and the sites that handle an error it returns. A line found with scope \"repo\" is context: you may read it and cite it as further evidence, but a finding must stay on a line under review."
     }
   }
 }

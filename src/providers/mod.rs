@@ -546,7 +546,8 @@ pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
         tool_name: READ_FILE_TOOL_NAME,
-        description: "Read a line range of one file that belongs to the current review unit.",
+        description: "Read a line range of one file: a file of the current review unit, or a \
+                      file of the review read as caller context.",
         parameters: schema_parameters(READ_FILE_SCHEMA)?,
     })
 }
@@ -572,8 +573,10 @@ pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
         tool_name: SEARCH_TOOL_NAME,
-        description: "Search the files of the current review unit for a literal substring and \
-                      return the matching lines with their numbers.",
+        description: "Search for a literal substring and get the matching lines with their \
+                      numbers. The default scope is the current review unit; scope \"repo\" \
+                      searches every file of the review, which is how you find the callers of a \
+                      function.",
         parameters: schema_parameters(SEARCH_SCHEMA)?,
     })
 }

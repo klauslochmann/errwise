@@ -47,6 +47,11 @@ const MAX_SEARCH_HITS: usize = 200;
 /// Total bytes the model may pull out of the source in one unit. A unit is
 /// already in the prompt, so this is a ceiling on *additional* reading.
 const MAX_TOTAL_READ_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes the model may read *outside* the reviewed unit, as caller context, on
+/// top of the unit budget. Separate because it is a different claim: reading a
+/// caller is bounded work with a bound of its own, and it must not be able to
+/// starve the reading the unit itself needs.
+pub(super) const MAX_CONTEXT_READ_BYTES: usize = 1024 * 1024;
 /// How often the identical tool call may be repeated before the round fails.
 /// One repeat is tolerated (a model may re-read a line after a rejected
 /// submission); a third identical call means it is stuck.
@@ -59,7 +64,7 @@ const STALL_NUDGE_ROUNDS: usize = 3;
 /// Consecutive rounds without a new source line after which the unit fails.
 /// The nudge above is one chance to finish; a model that keeps searching after
 /// it has seen every line it is going to see is not going to submit.
-const STALL_FAIL_ROUNDS: usize = 6;
+pub(super) const STALL_FAIL_ROUNDS: usize = 6;
 /// Context budget for one unit, in estimated tokens (characters / 4). When the
 /// conversation grows past this the oldest inspection results are elided before
 /// the next round, so a long exploration does not keep inflating the prompt (and
@@ -112,7 +117,11 @@ pub(super) async fn submit_unit(
         steps: Vec::new(),
         seen_calls: BTreeMap::new(),
         read_bytes: 0,
+        context_bytes: 0,
         reads: 0,
+        context_reads: 0,
+        context_paths: BTreeSet::new(),
+        context_seen_lines: BTreeMap::new(),
         read_paths: BTreeSet::new(),
         seen_lines: BTreeMap::new(),
         stalled_rounds: 0,
@@ -166,12 +175,28 @@ struct State {
     steps: Vec<AgenticStep>,
     seen_calls: BTreeMap<String, usize>,
     read_bytes: usize,
+    /// Bytes read outside the reviewed unit, as caller context. Counted apart
+    /// from `read_bytes` so the unit budget stays comparable to the measured
+    /// campaigns and a context query cannot exhaust the unit's own reading.
+    context_bytes: usize,
     /// Successful `read_file` calls in this unit. A submission before the first
     /// read has no source behind it and is refused.
     reads: usize,
+    /// How many of those reads were caller context, outside the reviewed unit.
+    /// Recorded so a later comparison can tell how much of a run's reading was
+    /// the new contract and how much was the unit itself.
+    context_reads: usize,
     /// Every file the model actually read in this unit. A finding may only cite
     /// one of these: the inventory names the files, but naming is not seeing.
     read_paths: BTreeSet<String>,
+    /// Files the model read as caller context, outside the reviewed unit. Read
+    /// through the same tool, but not reportable: a finding has to sit on a
+    /// reviewed line.
+    context_paths: BTreeSet<String>,
+    /// Source lines seen outside the unit, per path, counted exactly like
+    /// `seen_lines` but kept apart from it: progress in a caller is progress,
+    /// yet it must not make the unit look further read than it is.
+    context_seen_lines: BTreeMap<String, BTreeSet<usize>>,
     /// Which source lines a successful `read_file` already returned, per path.
     /// A re-read of a range that is already in the conversation is not
     /// progress, however different the tool call looks.
@@ -275,7 +300,7 @@ impl State {
             .and_then(|metadata| metadata.finish_reason.clone())
             .unwrap_or_else(|| "-".into());
         let mut line = format!(
-            "errwise: round {}/{} {} {} {}B finish={} tokens={} (+{} cum) cost=${:.4} ctx={} read={}B/{}B {}ms",
+            "errwise: round {}/{} {} {} {}B finish={} tokens={} (+{} cum) cost=${:.4} ctx={} read={}B/{}B (+{}B context) {}ms",
             index,
             self.max_steps,
             step.tool,
@@ -288,6 +313,7 @@ impl State {
             estimate_tokens(messages),
             self.read_bytes,
             MAX_TOTAL_READ_BYTES,
+            self.context_bytes,
             duration_ms,
         );
         if let Some(rejected) = &step.rejected {
@@ -333,6 +359,9 @@ impl State {
             "cost_cumulative": cost,
             "context_tokens": estimate_tokens(messages),
             "read_bytes": self.read_bytes,
+            "context_bytes": self.context_bytes,
+            "context_reads": self.context_reads,
+            "context_read_paths": self.context_paths.iter().collect::<Vec<_>>(),
             "read_paths": self.read_paths.iter().collect::<Vec<_>>(),
             "reads": self.reads,
             "duration_ms": duration_ms,
@@ -341,6 +370,11 @@ impl State {
             "stalled_rounds": self.stalled_rounds,
             "distinct_lines_read": self
                 .seen_lines
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>(),
+            "distinct_context_lines_read": self
+                .context_seen_lines
                 .values()
                 .map(BTreeSet::len)
                 .sum::<usize>(),
@@ -485,6 +519,7 @@ async fn run_round(
                     usage: completion.usage.clone(),
                     metadata: Some(metadata.clone()),
                     rejected: Some("prose instead of a tool call".into()),
+                    context: false,
                 },
             );
             if state.soft_nudges < MAX_SOFT_NUDGES {
@@ -538,6 +573,7 @@ async fn run_round(
                 usage: completion.usage.clone(),
                 metadata: Some(metadata.clone()),
                 rejected: Some("identical tool call repeated".into()),
+                context: false,
             },
         );
         return Round::Fail(state.failure(format!(
@@ -565,6 +601,7 @@ async fn run_round(
                     usage: completion.usage.clone(),
                     metadata: Some(metadata),
                     rejected: Some(note.clone()),
+                    context: false,
                 },
             );
             push_tool_result(messages, &call.name, &call.arguments, &note);
@@ -592,6 +629,7 @@ async fn run_round(
                     usage: completion.usage.clone(),
                     metadata: Some(metadata),
                     rejected: Some(note.clone()),
+                    context: false,
                 },
             );
             push_tool_result(messages, &call.name, &call.arguments, &note);
@@ -603,26 +641,75 @@ async fn run_round(
     // A read-only round. The result goes back into the conversation as a tool
     // message; a rejected call goes back as plain error text so the model can
     // correct itself without a fake success.
+    let mut context = false;
     let (result, rejected) = match call.name.as_str() {
-        READ_FILE_TOOL_NAME => match read_file(unit, source, &arguments, &mut state.read_bytes) {
-            Ok(text) => {
-                state.reads += 1;
-                if let Some(path) = arguments.get("path").and_then(Value::as_str) {
-                    state.read_paths.insert(path.to_string());
+        READ_FILE_TOOL_NAME => {
+            let path = arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let in_unit = unit.files.iter().any(|file| file == &path);
+            match read_file(
+                unit,
+                source,
+                &arguments,
+                &mut state.read_bytes,
+                &mut state.context_bytes,
+            ) {
+                Ok(text) => {
+                    state.reads += 1;
+                    if in_unit {
+                        state.read_paths.insert(path);
+                        state.last_new_lines = count_new_lines(&mut state.seen_lines, &text);
+                    } else {
+                        context = true;
+                        // A caller read is progress of its own, but it must not
+                        // feed the stall guard: `seen_lines` measures the unit,
+                        // and a model that keeps opening callers forever looks
+                        // productive while it is not reviewing.
+                        state.context_reads += 1;
+                        state.context_paths.insert(path);
+                        // A caller read is progress of its own, and it is
+                        // progress only in *new* lines: opening the same caller
+                        // range again is standing still, and the stall guard has
+                        // to see that.
+                        state.last_new_lines =
+                            count_new_lines(&mut state.context_seen_lines, &text);
+                    }
+                    (text, None)
                 }
-                state.last_new_lines = count_new_lines(&mut state.seen_lines, &text);
-                (text, None)
+                Err(message) => (format!("error: {message}"), Some(message)),
             }
-            Err(message) => (format!("error: {message}"), Some(message)),
-        },
+        }
         LIST_FILES_TOOL_NAME => match list_files(unit, &arguments) {
             Ok(text) => (text, None),
             Err(message) => (format!("error: {message}"), Some(message)),
         },
-        SEARCH_TOOL_NAME => match search(unit, source, &arguments, &mut state.read_bytes) {
-            Ok(text) => (text, None),
-            Err(message) => (format!("error: {message}"), Some(message)),
-        },
+        SEARCH_TOOL_NAME => {
+            let in_unit = !matches!(arguments.get("scope").and_then(Value::as_str), Some("repo"));
+            match search(
+                unit,
+                source,
+                &arguments,
+                &mut state.read_bytes,
+                &mut state.context_bytes,
+            ) {
+                Ok(text) => {
+                    // A repository-wide search is context work and a locate
+                    // step at that: it points at a range, it does not read one.
+                    // Reading the range it found is the progress, and that read
+                    // is what resets the stall counter — a model cannot search
+                    // the repository forever and look productive.
+                    if !in_unit {
+                        context = true;
+                        state.context_reads += 1;
+                    }
+                    (text, None)
+                }
+                Err(message) => (format!("error: {message}"), Some(message)),
+            }
+        }
         other => {
             let message = format!(
                 "unknown tool {other}; allowed: {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME}, {SEARCH_TOOL_NAME}, {TOOL_NAME}"
@@ -641,6 +728,7 @@ async fn run_round(
             usage: completion.usage.clone(),
             metadata: Some(metadata),
             rejected,
+            context,
         },
     );
     push_tool_result(messages, &call.name, &call.arguments, &result);
@@ -652,12 +740,10 @@ async fn run_round(
         return round;
     }
 
-    // The read budget is a hard stop, checked after the call is recorded so the
-    // record shows which call exhausted it.
-    if state.read_bytes > MAX_TOTAL_READ_BYTES {
-        return Round::Fail(state.failure(format!(
-            "review read more than {MAX_TOTAL_READ_BYTES} bytes in one unit"
-        )));
+    // The budgets are hard stops, checked after the call is recorded so the
+    // record shows which call exhausted which one.
+    if let Some(round) = budget_round(state) {
+        return round;
     }
     // Keep the conversation from growing without bound: past the context budget
     // the oldest inspection results are elided before the next round.
@@ -726,6 +812,7 @@ fn provider_error_round(
                 usage: error.usage.as_deref().cloned(),
                 metadata: error.metadata.as_deref().cloned(),
                 rejected: Some("output budget exhausted".into()),
+                context: false,
             },
         );
         state.recorded_steps = state.steps.len();
@@ -760,6 +847,7 @@ fn provider_error_round(
                     "transport failure, retry {}/{}",
                     state.transport_retries, MAX_TRANSPORT_RETRIES
                 )),
+                context: false,
             },
         );
         return Round::Continue;
@@ -829,6 +917,7 @@ fn compact_messages(state: &mut State, messages: &mut [Value]) {
             usage: None,
             metadata: None,
             rejected: None,
+            context: false,
         },
     );
     state.recorded_steps = state.steps.len();
@@ -958,7 +1047,7 @@ fn submission_round(
     completion: crate::providers::Completion,
     arguments: Value,
 ) -> Round {
-    let mut errors = unread_citations(&arguments, &state.read_paths);
+    let mut errors = unread_citations(&arguments, &state.read_paths, &state.context_paths);
     errors.extend(validate_payload_for(
         &arguments,
         source,
@@ -985,6 +1074,7 @@ fn submission_round(
             usage: completion.usage.clone(),
             metadata: Some(completion.metadata.clone()),
             rejected: None,
+            context: false,
         },
     );
     let attempt = state.attempts.len() + 1;
@@ -1012,6 +1102,8 @@ fn submission_round(
             attempts: state.attempts.clone(),
             usage: state.usage.clone(),
             models: state.models.clone(),
+            context_rounds: state.context_reads,
+            context_bytes: state.context_bytes,
         });
     }
     if state.repairs < state.max_repairs {
@@ -1053,14 +1145,31 @@ fn submission_round(
 /// quote that happens to be right still has to come from a file that was read;
 /// otherwise the review is a reviewer with a lucky memory.
 /// Every cited path must therefore be one the model read in this unit.
-fn unread_citations(payload: &Value, read_paths: &BTreeSet<String>) -> Vec<String> {
+fn unread_citations(
+    payload: &Value,
+    read_paths: &BTreeSet<String>,
+    context_paths: &BTreeSet<String>,
+) -> Vec<String> {
     let mut errors = Vec::new();
     let Some(findings) = payload.get("findings").and_then(Value::as_array) else {
         return errors;
     };
     for (index, finding) in findings.iter().enumerate() {
+        // The location decides where the finding is reported; the evidence list
+        // may also name the caller, which is context rather than a second place
+        // to report. Both have to have been read, but a path read as context is
+        // acceptable in evidence and not as the location: reading a caller only
+        // ever supports a finding, it never holds one.
+        let location = finding.get("path").and_then(Value::as_str);
+        if let Some(path) = location {
+            if context_paths.contains(path) && !read_paths.contains(path) {
+                errors.push(format!(
+                    "findings[{index}]: {path} was only read as caller context, outside the reviewed unit; a finding must be located on a reviewed line (the caller line belongs in evidence, not in path)"
+                ));
+            }
+        }
         let mut paths: Vec<&str> = Vec::new();
-        if let Some(path) = finding.get("path").and_then(Value::as_str) {
+        if let Some(path) = location {
             paths.push(path);
         }
         if let Some(evidence) = finding.get("evidence").and_then(Value::as_array) {
@@ -1071,11 +1180,12 @@ fn unread_citations(payload: &Value, read_paths: &BTreeSet<String>) -> Vec<Strin
             }
         }
         for path in paths {
-            if !read_paths.contains(path) {
-                errors.push(format!(
-                    "findings[{index}]: {path} has not been read in this unit; call read_file on it before citing it"
-                ));
+            if read_paths.contains(path) || context_paths.contains(path) {
+                continue;
             }
+            errors.push(format!(
+                "findings[{index}]: {path} has not been read in this unit; call read_file on it before citing it"
+            ));
         }
     }
     errors
@@ -1103,6 +1213,28 @@ fn push_tool_result(messages: &mut Vec<Value>, name: &str, arguments: &str, resu
     }));
 }
 
+/// The two read budgets, as one check.
+///
+/// The unit budget covers the source of the reviewed unit; the context budget
+/// covers everything a unit read outside itself to decide whether a defect is
+/// real. They are separate ceilings because they bound different things: a
+/// caller query must not be able to starve the unit's own reading, and a unit
+/// that reads 2 MiB of *callers* has not read 2 MiB of the code it reports on.
+/// Each byte is charged to exactly one of them.
+fn budget_round(state: &mut State) -> Option<Round> {
+    if state.read_bytes > MAX_TOTAL_READ_BYTES {
+        return Some(Round::Fail(state.failure(format!(
+            "review read more than {MAX_TOTAL_READ_BYTES} bytes in one unit"
+        ))));
+    }
+    if state.context_bytes > MAX_CONTEXT_READ_BYTES {
+        return Some(Round::Fail(state.failure(format!(
+            "review read more than {MAX_CONTEXT_READ_BYTES} bytes outside the unit as caller context"
+        ))));
+    }
+    None
+}
+
 /// Decide whether a round made progress. A round that returned no new source
 /// line counts as a stall; after `STALL_NUDGE_ROUNDS` the model is told once to
 /// finish, after `STALL_FAIL_ROUNDS` the unit ends. Returns the round to take,
@@ -1114,6 +1246,7 @@ fn stall_round(state: &mut State, messages: &mut Vec<Value>) -> Option<Round> {
     }
     state.stalled_rounds += 1;
     let seen: usize = state.seen_lines.values().map(BTreeSet::len).sum();
+    let seen_context: usize = state.context_seen_lines.values().map(BTreeSet::len).sum();
     if state.stalled_rounds >= STALL_FAIL_ROUNDS {
         state.record(
             messages,
@@ -1123,24 +1256,26 @@ fn stall_round(state: &mut State, messages: &mut Vec<Value>) -> Option<Round> {
                 arguments: json!({
                     "rounds_without_new_lines": state.stalled_rounds,
                     "distinct_lines_read": seen,
+                    "distinct_context_lines_read": seen_context,
                 }),
                 result: "no new source line for too many rounds".into(),
                 model: None,
                 usage: None,
                 metadata: None,
                 rejected: Some("no progress".into()),
+                context: false,
             },
         );
         return Some(Round::Fail(state.failure(format!(
-            "review made no progress for {} round(s) ({} distinct source line(s) read); the model kept searching instead of calling {TOOL_NAME}",
-            state.stalled_rounds, seen
+            "review made no progress for {} round(s) ({} distinct line(s) of the unit and {} outside it, all read before); the model kept searching instead of calling {TOOL_NAME}",
+            state.stalled_rounds, seen, seen_context
         ))));
     }
     if state.stalled_rounds >= STALL_NUDGE_ROUNDS && !state.stall_nudged {
         state.stall_nudged = true;
         let note = format!(
-            "You have had {} round(s) without reading a source line you had not already seen ({} distinct line(s) read so far). Stop searching. If a specific line range is still missing, read exactly that range now; otherwise call {TOOL_NAME} now. Submitting {{\"findings\": []}} is a complete and correct review.",
-            state.stalled_rounds, seen
+            "You have had {} round(s) without reading a source line you had not already seen ({} distinct line(s) of the unit and {} outside it read so far). Stop searching. If a specific line range is still missing, read exactly that range now; otherwise call {TOOL_NAME} now. Submitting {{\"findings\": []}} is a complete and correct review.",
+            state.stalled_rounds, seen, seen_context
         );
         state.record(
             messages,
@@ -1150,12 +1285,14 @@ fn stall_round(state: &mut State, messages: &mut Vec<Value>) -> Option<Round> {
                 arguments: json!({
                     "rounds_without_new_lines": state.stalled_rounds,
                     "distinct_lines_read": seen,
+                    "distinct_context_lines_read": seen_context,
                 }),
                 result: note.clone(),
                 model: None,
                 usage: None,
                 metadata: None,
                 rejected: Some("no new source lines".into()),
+                context: false,
             },
         );
         messages.push(json!({"role": "user", "content": note}));
@@ -1175,6 +1312,12 @@ fn count_new_lines(seen: &mut BTreeMap<String, BTreeSet<usize>>, result: &str) -
     let Some(rest) = header.strip_prefix("--- ") else {
         return 0;
     };
+    // A read outside the reviewed unit carries a `(context)` marker. It is not
+    // progress inside the unit, so it must not reset the stall guard: a model
+    // that keeps walking callers would otherwise look busy forever.
+    if rest.starts_with("(context) ") {
+        return 0;
+    }
     let Some((path, range)) = rest.rsplit_once(" lines ") else {
         return 0;
     };
@@ -1194,23 +1337,32 @@ fn count_new_lines(seen: &mut BTreeMap<String, BTreeSet<usize>>, result: &str) -
     new
 }
 
-/// Read a line range of a file that belongs to this unit.
+/// Read a line range of a file of this unit, or of a file of the review as
+/// caller context.
 ///
 /// Three things are enforced here rather than trusted: the path must be one of
-/// the unit's files, the range is clamped to the file, and the answer is capped.
+/// the unit's files or one of the run's selected files, the range is clamped to
+/// the file, and the answer is capped. A read outside the unit is marked in the
+/// result, so the model can see that the lines it is looking at are not lines it
+/// may report on.
 fn read_file(
     unit: &Unit,
     source: &dyn Source,
     arguments: &Value,
     read_bytes: &mut usize,
+    context_bytes: &mut usize,
 ) -> std::result::Result<String, String> {
     let path = arguments
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "read_file requires a string path".to_string())?;
-    if !unit.files.iter().any(|file| file == path) {
+    let in_unit = unit.files.iter().any(|file| file == path);
+    if !in_unit && !unit.context.iter().any(|file| file == path) {
+        // The model can recover from this in exactly two ways, so the message
+        // names both: read a file of the unit, or use the repository scope when
+        // what it is looking for is a caller that lives elsewhere.
         return Err(format!(
-            "{path} is not part of this unit; readable files: {}",
+            "{path} is neither part of this unit nor a file of this review; files of this unit: {}. Use search with scope \"repo\" to find the callers of a file of this unit",
             unit.files.join(", ")
         ));
     }
@@ -1241,15 +1393,30 @@ fn read_file(
         ));
     }
     let end = end.min(start + MAX_READ_LINES - 1);
-    let mut out = format!("--- {path} lines {start}-{end} ---\n");
+    // The header keeps its shape for a read inside the unit, because
+    // `count_new_lines` and the archived traces parse it. A read outside the
+    // unit gets a marker instead: it is not progress inside the unit, and the
+    // model has to see at a glance that these lines are not reportable.
+    let mut out = if in_unit {
+        format!("--- {path} lines {start}-{end} ---\n")
+    } else {
+        format!("--- (context) {path} lines {start}-{end} ---\n")
+    };
     for line in start..=end {
         out.push_str(&format!("{line:6}\t{}\n", lines[line - 1]));
+    }
+    if !in_unit {
+        out.push_str("(caller context, outside the reviewed unit: read for the decision, never report on these lines)\n");
     }
     if out.len() > MAX_READ_BYTES {
         truncate_to(&mut out, MAX_READ_BYTES);
         out.push_str("\n[truncated by the read budget]\n");
     }
-    *read_bytes += out.len();
+    if in_unit {
+        *read_bytes += out.len();
+    } else {
+        *context_bytes += out.len();
+    }
     Ok(out)
 }
 
@@ -1287,19 +1454,25 @@ fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, Str
         .join("\n"))
 }
 
-/// Search the unit's own files for a literal substring and return the matching
-/// lines with their numbers. Never the repository: a unit is the entire scope of
-/// a review.
+/// Search for a literal substring and return the matching lines with their
+/// numbers.
+///
+/// `scope: "unit"` (the default) searches the unit's own files; `scope: "repo"`
+/// searches every file the run selected, which is how the model finds the callers
+/// of a function and the sites that handle the error it returns. The repository
+/// scope is still a bounded scope: the selected set, after `--include` and
+/// `--exclude`.
 ///
 /// A plain substring, not a regex: a regex would need a more forgiving schema
 /// and invites a model to search for the defect it expects rather than the
 /// construct in the code. The result is capped like a read, and counts against
-/// the same read budget.
+/// the read budget of whichever scope it searched.
 fn search(
     unit: &Unit,
     source: &dyn Source,
     arguments: &Value,
     read_bytes: &mut usize,
+    context_bytes: &mut usize,
 ) -> std::result::Result<String, String> {
     let pattern = arguments
         .get("pattern")
@@ -1308,6 +1481,20 @@ fn search(
     if pattern.trim().is_empty() {
         return Err("search requires a non-empty pattern".to_string());
     }
+    let repo_scope = match arguments.get("scope").and_then(Value::as_str) {
+        None | Some("unit") => false,
+        Some("repo") => true,
+        Some(other) => {
+            return Err(format!(
+                "search scope must be \"unit\" or \"repo\", not {other:?}"
+            ))
+        }
+    };
+    let scope_files: Vec<&String> = if repo_scope {
+        unit.context.iter().collect()
+    } else {
+        unit.files.iter().collect()
+    };
     // `limit` and `path_glob` are required *keys* under a strict tool schema,
     // and an optional argument is spelled as an explicit null there. Both null
     // and an absent key mean "use the default", so a model that omits one out
@@ -1318,13 +1505,13 @@ fn search(
         .map(|value| value as usize)
         .unwrap_or(MAX_SEARCH_HITS);
     let paths: Vec<&String> = match arguments.get("path_glob").and_then(Value::as_str) {
-        None => unit.files.iter().collect(),
+        None => scope_files,
         Some(glob) => {
             let glob = globset::Glob::new(glob)
                 .map_err(|error| format!("invalid path_glob {glob}: {error}"))?;
             let matcher = glob.compile_matcher();
-            unit.files
-                .iter()
+            scope_files
+                .into_iter()
                 .filter(|file| matcher.is_match(file.as_str()))
                 .collect()
         }
@@ -1352,9 +1539,15 @@ fn search(
         }
     }
     if total == 0 {
-        return Ok(format!(
-            "no line of this unit contains {pattern:?}; search the unit's files with {LIST_FILES_TOOL_NAME} if you are unsure of the name"
-        ));
+        return Ok(if repo_scope {
+            format!(
+                "no line of this review contains {pattern:?}; try a different spelling, or scope \"unit\" for the files of this unit alone"
+            )
+        } else {
+            format!(
+                "no line of this unit contains {pattern:?}; search the unit's files with {LIST_FILES_TOOL_NAME} if you are unsure of the name, or scope \"repo\" to search the whole review"
+            )
+        });
     }
     let mut out = hits.join("\n");
     if total > hits.len() {
@@ -1367,7 +1560,11 @@ fn search(
         truncate_to(&mut out, MAX_READ_BYTES);
         out.push_str("\n[truncated by the read budget]\n");
     }
-    *read_bytes += out.len();
+    if repo_scope {
+        *context_bytes += out.len();
+    } else {
+        *read_bytes += out.len();
+    }
     Ok(out)
 }
 
@@ -1399,10 +1596,49 @@ mod tests {
     use crate::providers::{Completion, ResponseMetadata};
     use crate::source::WorktreeSource;
 
+    /// A `State` with empty budgets, for the guard tests that only care about
+    /// the counters.
+    fn state_for_budget() -> State {
+        State {
+            prompt: crate::scope::ReviewPrompt::builtin(
+                crate::scope::ReviewScope::default().profile(),
+            ),
+            attempts: Vec::new(),
+            usage: Vec::new(),
+            models: Vec::new(),
+            protocol_retries: 0,
+            repairs: 0,
+            purpose: "agentic",
+            steps: Vec::new(),
+            seen_calls: BTreeMap::new(),
+            read_bytes: 0,
+            context_bytes: 0,
+            reads: 0,
+            context_reads: 0,
+            context_paths: BTreeSet::new(),
+            context_seen_lines: BTreeMap::new(),
+            read_paths: BTreeSet::new(),
+            seen_lines: BTreeMap::new(),
+            stalled_rounds: 0,
+            stall_nudged: false,
+            last_new_lines: 0,
+            recorded_steps: 0,
+            max_repairs: 0,
+            max_steps: 50,
+            soft_nudges: 0,
+            transport_retries: 0,
+            trace: None,
+            unit: 1,
+            last_round: std::time::Instant::now(),
+        }
+    }
+
     fn unit() -> Unit {
         Unit {
             id: 1,
             files: vec!["payment.py".into()],
+            // A second file, so a caller read has somewhere to go.
+            context: vec!["payment.py".into(), "ledger.py".into()],
             inventory: "review unit 1\n\npayment.py — whole file, 28 line(s)\n".into(),
         }
     }
@@ -1473,11 +1709,13 @@ mod tests {
     #[test]
     fn read_file_clamps_the_range_and_reports_the_real_lines() {
         let mut budget = 0;
+        let mut context_budget = 0;
         let text = read_file(
             &unit(),
             &source(),
             &json!({"path": "payment.py", "line_start": 17, "line_end": 19}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap();
         assert!(text.contains("db.commit()"));
@@ -1486,27 +1724,104 @@ mod tests {
     }
 
     #[test]
-    fn read_file_refuses_a_path_outside_the_unit() {
+    fn read_file_reads_a_caller_file_as_context_and_marks_it() {
         let mut budget = 0;
+        let mut context_budget = 0;
+        let text = read_file(
+            &unit(),
+            &source(),
+            &json!({"path": "ledger.py", "line_start": 6, "line_end": 10}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(text.contains("(context)"), "{text}");
+        assert!(text.contains("never report on these lines"), "{text}");
+        assert!(text.contains("db.commit()"), "{text}");
+        // The context read is charged to the context budget, not the unit's.
+        assert_eq!(budget, 0);
+        assert!(context_budget > 0);
+    }
+
+    #[test]
+    fn the_two_read_budgets_are_checked_separately() {
+        let mut state = state_for_budget();
+        assert!(budget_round(&mut state).is_none());
+        // A unit that read exactly its own budget is fine ...
+        state.read_bytes = MAX_TOTAL_READ_BYTES + 1;
+        let failure = match budget_round(&mut state).unwrap() {
+            Round::Fail(failure) => failure,
+            _ => panic!("over-reading the unit must fail the unit"),
+        };
+        assert!(
+            failure.message.contains("in one unit"),
+            "{}",
+            failure.message
+        );
+        // ... and one that read only callers is judged on the other budget.
+        state.read_bytes = 0;
+        state.context_bytes = MAX_CONTEXT_READ_BYTES + 1;
+        let failure = match budget_round(&mut state).unwrap() {
+            Round::Fail(failure) => failure,
+            _ => panic!("over-reading the callers must fail the unit"),
+        };
+        assert!(
+            failure
+                .message
+                .contains("outside the unit as caller context"),
+            "{}",
+            failure.message
+        );
+        // The context budget does not consume the unit budget: a unit may still
+        // read its own 2 MiB after spending the whole caller allowance.
+        state.read_bytes = MAX_TOTAL_READ_BYTES;
+        state.context_bytes = MAX_CONTEXT_READ_BYTES;
+        assert!(budget_round(&mut state).is_none());
+    }
+
+    #[test]
+    fn a_context_read_is_progress_of_its_own_and_not_the_units() {
+        // A caller read is progress — the model learned something — but it is
+        // not progress *inside the unit*, and the header must not be parsed as
+        // the unit's own range either.
+        let mut unit_lines = BTreeMap::new();
+        let mut context_lines = BTreeMap::new();
+        let read = "--- (context) ledger.py lines 1-2 ---\n     1\tdef write():\n";
+        assert_eq!(count_new_lines(&mut context_lines, read), 0);
+        assert!(
+            context_lines.is_empty(),
+            "the context marker must not be read as the unit's own range"
+        );
+        assert_eq!(count_new_lines(&mut unit_lines, read), 0);
+        assert!(unit_lines.is_empty());
+    }
+
+    #[test]
+    fn read_file_refuses_a_path_outside_the_review() {
+        let mut budget = 0;
+        let mut context_budget = 0;
         let error = read_file(
             &unit(),
             &source(),
-            &json!({"path": "ledger.py", "line_start": 1, "line_end": 2}),
+            &json!({"path": "outside.py", "line_start": 1, "line_end": 2}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap_err();
-        assert!(error.contains("not part of this unit"));
+        assert!(error.contains("neither part of this unit nor a file of this review"));
         assert_eq!(budget, 0);
     }
 
     #[test]
     fn read_file_clamps_beyond_the_end_of_the_file() {
         let mut budget = 0;
+        let mut context_budget = 0;
         let text = read_file(
             &unit(),
             &source(),
             &json!({"path": "payment.py", "line_start": 27, "line_end": 999}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap();
         assert!(text.contains("return 1000"));
@@ -1515,14 +1830,60 @@ mod tests {
     #[test]
     fn read_file_rejects_a_range_past_the_file() {
         let mut budget = 0;
+        let mut context_budget = 0;
         let error = read_file(
             &unit(),
             &source(),
             &json!({"path": "payment.py", "line_start": 500, "line_end": 600}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap_err();
         assert!(error.contains("only"));
+    }
+
+    #[test]
+    fn search_with_repo_scope_finds_a_caller_and_charges_the_context_budget() {
+        // `ledger.py` is not part of the unit, so a unit-scoped search cannot
+        // see it; the repository scope can, and the bytes go to the context
+        // budget.
+        let mut budget = 0;
+        let mut context_budget = 0;
+        let unit_only = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "def write(entry)", "scope": "unit"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(unit_only.contains("no line of this unit contains"));
+        let repo = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "def write(entry)", "scope": "repo"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap();
+        assert!(repo.contains("ledger.py:6:"), "{repo}");
+        assert_eq!(budget, 0, "a repo search must not spend the unit budget");
+        assert!(context_budget > 0);
+    }
+
+    #[test]
+    fn search_refuses_an_unknown_scope() {
+        let mut budget = 0;
+        let mut context_budget = 0;
+        let error = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "def charge", "scope": "everything"}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap_err();
+        assert!(error.contains("unit") && error.contains("repo"));
     }
 
     #[test]
@@ -1664,11 +2025,14 @@ mod tests {
     fn search_treats_an_explicit_null_as_the_default() {
         let mut omitted = 0;
         let mut nulled = 0;
+        let mut context_a = 0;
+        let mut context_b = 0;
         let with_null = search(
             &unit(),
             &source(),
             &json!({"pattern": "db.commit", "path_glob": null, "limit": null}),
             &mut nulled,
+            &mut context_a,
         )
         .unwrap();
         let without = search(
@@ -1676,6 +2040,7 @@ mod tests {
             &source(),
             &json!({"pattern": "db.commit"}),
             &mut omitted,
+            &mut context_b,
         )
         .unwrap();
         assert_eq!(with_null, without, "null must mean the same as omitted");
@@ -1684,11 +2049,13 @@ mod tests {
     #[test]
     fn search_returns_matching_lines_with_numbers() {
         let mut budget = 0;
+        let mut context_budget = 0;
         let text = search(
             &unit(),
             &source(),
             &json!({"pattern": "db.commit"}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap();
         assert!(text.contains("payment.py:17:         db.commit()"));
@@ -1698,11 +2065,13 @@ mod tests {
     #[test]
     fn search_without_a_match_says_so_instead_of_returning_nothing() {
         let mut budget = 0;
+        let mut context_budget = 0;
         let text = search(
             &unit(),
             &source(),
             &json!({"pattern": "does_not_exist_anywhere"}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap();
         assert!(text.contains("no line of this unit contains"));
@@ -1714,11 +2083,13 @@ mod tests {
     fn search_is_a_literal_not_a_regex() {
         // A dot must not match every character: the model asked for a literal.
         let mut budget = 0;
+        let mut context_budget = 0;
         let text = search(
             &unit(),
             &source(),
             &json!({"pattern": "d.commit"}),
             &mut budget,
+            &mut context_budget,
         )
         .unwrap();
         assert!(text.contains("no line of this unit contains"));
@@ -1727,7 +2098,15 @@ mod tests {
     #[test]
     fn search_refuses_an_empty_pattern() {
         let mut budget = 0;
-        let error = search(&unit(), &source(), &json!({"pattern": "  "}), &mut budget).unwrap_err();
+        let mut context_budget = 0;
+        let error = search(
+            &unit(),
+            &source(),
+            &json!({"pattern": "  "}),
+            &mut budget,
+            &mut context_budget,
+        )
+        .unwrap_err();
         assert!(error.contains("non-empty"));
     }
 
@@ -1746,7 +2125,11 @@ mod tests {
             steps: Vec::new(),
             seen_calls: BTreeMap::new(),
             read_bytes: 0,
+            context_bytes: 0,
             reads: 0,
+            context_reads: 0,
+            context_paths: BTreeSet::new(),
+            context_seen_lines: BTreeMap::new(),
             read_paths: BTreeSet::new(),
             seen_lines: BTreeMap::new(),
             stalled_rounds: 0,
@@ -1821,7 +2204,11 @@ mod tests {
             steps: Vec::new(),
             seen_calls: BTreeMap::new(),
             read_bytes: 0,
+            context_bytes: 0,
             reads: 1,
+            context_reads: 0,
+            context_paths: BTreeSet::new(),
+            context_seen_lines: BTreeMap::new(),
             read_paths: BTreeSet::new(),
             seen_lines: BTreeMap::from([("payment.py".into(), (1..=28).collect())]),
             stalled_rounds: 0,
@@ -1854,7 +2241,7 @@ mod tests {
         assert_eq!(messages.len(), 2);
         let note = messages[1]["content"].as_str().unwrap();
         assert!(note.contains("Stop searching"), "{note}");
-        assert!(note.contains("28 distinct line(s)"), "{note}");
+        assert!(note.contains("28 distinct line(s) of the unit"), "{note}");
 
         // A round that reads something new resets the counter, even after the
         // nudge: the guard is about progress, not about a fixed round count.
