@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -312,7 +313,7 @@ struct AgenticStep {
     /// repository-scoped search. Context work is charged to its own budget and
     /// does not count as progress inside the unit, so a run record has to show
     /// which rounds were which.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     context: bool,
 }
 
@@ -391,7 +392,9 @@ struct Unit {
     /// set is the bounded version of that. `read_file` reaches these,
     /// `list_files` does not, and a finding may not cite them as its own
     /// location.
-    context: Vec<String>,
+    /// Shared across the units of a run: the list is the same for every unit,
+    /// and cloning it per unit would make the run's memory O(units × files).
+    context: Arc<[String]>,
     /// The unit as the model sees it: a file inventory naming the lines under
     /// review, and no source text at all. The model has to call `read_file` for
     /// every line it wants to see, the way a coding agent works rather than a
@@ -606,27 +609,33 @@ impl<'a> Reviewer<'a> {
         if diff_scope.is_some() {
             // The reach set is the rest of the filtered repository, but it is
             // still subject to the same file and size guards as the selected
-            // set. One `ls-tree` gives every blob's size, so the guard does not
-            // turn the whole repository into an inventory.
+            // set. One `ls-tree` gives every blob at the reviewed revision and
+            // its size: the guard does not turn the whole repository into an
+            // inventory, and the reach set does not depend on what happens to be
+            // checked out, so a caller that exists at the reviewed revision but
+            // not in the current worktree is still reachable.
             let blob_sizes = match head.as_deref() {
                 Some(revision) => repo.blob_sizes(revision)?,
                 None => HashMap::new(),
             };
-            for path in repo.tracked_files()? {
-                if readable_paths.contains(&path) {
+            let known: HashSet<&str> = readable_paths.iter().map(String::as_str).collect();
+            let mut additions: Vec<String> = Vec::new();
+            for (path, size) in &blob_sizes {
+                if known.contains(path.as_str()) {
                     continue;
                 }
-                if !include.is_match(&path) || exclude.is_match(&path) {
+                if !include.is_match(path) || exclude.is_match(path) {
                     continue;
                 }
-                let Some(size) = blob_sizes.get(&path) else {
-                    continue;
-                };
                 if *size > options.max_file_bytes as u64 {
                     continue;
                 }
-                readable_paths.push(path);
+                additions.push(path.clone());
             }
+            // `ls-tree` walks the tree in order, but a HashMap does not: sort
+            // so the reach set, and anything that records it, is reproducible.
+            additions.sort();
+            readable_paths.extend(additions);
         }
         let units = build_units(
             &selected,
@@ -1457,6 +1466,9 @@ fn build_units(
     context_lines: usize,
     max_unit_chars: usize,
 ) -> Result<Vec<Unit>> {
+    // Built once and shared by every unit: the readable scope is the same list
+    // for all of them, and a per-unit clone would be O(units × files).
+    let context: Arc<[String]> = Arc::from(context.to_vec());
     let mut units = Vec::new();
     let mut current_files: Vec<String> = Vec::new();
     let mut current_lines: Vec<UnitInventoryLine> = Vec::new();
@@ -1479,7 +1491,7 @@ fn build_units(
                 units.push(make_unit(
                     units.len() + 1,
                     &current_files,
-                    context,
+                    Arc::clone(&context),
                     &current_lines,
                 ));
                 current_files.clear();
@@ -1495,7 +1507,12 @@ fn build_units(
     }
     if !current_lines.is_empty() {
         let id = units.len() + 1;
-        units.push(make_unit(id, &current_files, context, &current_lines));
+        units.push(make_unit(
+            id,
+            &current_files,
+            Arc::clone(&context),
+            &current_lines,
+        ));
     }
     Ok(units)
 }
@@ -1538,11 +1555,16 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
 /// report on.
 type UnitInventoryLine = (String, usize, usize, usize);
 
-fn make_unit(id: usize, files: &[String], context: &[String], lines: &[UnitInventoryLine]) -> Unit {
+fn make_unit(
+    id: usize,
+    files: &[String],
+    context: Arc<[String]>,
+    lines: &[UnitInventoryLine],
+) -> Unit {
     Unit {
         id,
         files: files.to_vec(),
-        context: context.to_vec(),
+        context,
         inventory: make_inventory(id, lines),
     }
 }
@@ -3116,6 +3138,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status["summary"]["context_rounds"], 1);
+    }
+
+    /// The reach set comes from the reviewed revision, not from what happens to
+    /// be checked out. A caller that exists at `--head` but has since been
+    /// deleted from the worktree is still reachable as context: the diff names
+    /// it as neither changed nor present, but the code at the revision under
+    /// review calls it.
+    #[tokio::test]
+    async fn a_diff_run_reaches_a_caller_the_worktree_no_longer_has() {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["tag", "before"]);
+        let payment = repo.path().join("payment.py");
+        std::fs::write(
+            &payment,
+            include_str!("../tests/fixtures/source/payment.py").replace(
+                "        db.commit()\n    except Exception:\n        pass",
+                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
+            ),
+        )
+        .unwrap();
+        git(&["add", "payment.py"]);
+        git(&["commit", "-q", "-m", "review revision"]);
+        git(&["tag", "review"]);
+        // The caller is gone from the checked-out tree, but it exists at the
+        // revision under review.
+        git(&["rm", "-q", "ledger.py"]);
+        git(&["commit", "-q", "-m", "delete the caller"]);
+
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("payment.py", 14, 21)),
+            Ok(read_round("ledger.py", 1, 3)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let options = ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "before".into(),
+                head: "review".into(),
+            },
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.findings, 0);
+        let joined = provider.tool_results().join("\n");
+        assert!(joined.contains("(context) ledger.py"), "{joined}");
     }
 
     /// The reach set is not a licence to open anything: a file the size guard

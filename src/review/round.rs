@@ -661,7 +661,7 @@ async fn run_round(
                     state.reads += 1;
                     if in_unit {
                         state.read_paths.insert(path);
-                        state.last_new_lines = count_new_lines(&mut state.seen_lines, &text);
+                        state.last_new_lines = count_new_lines(&mut state.seen_lines, &text, false);
                     } else {
                         context = true;
                         // A caller read is progress of its own, but it is kept
@@ -672,7 +672,7 @@ async fn run_round(
                         state.context_rounds += 1;
                         state.context_paths.insert(path);
                         state.last_new_lines =
-                            count_new_lines(&mut state.context_seen_lines, &text);
+                            count_new_lines(&mut state.context_seen_lines, &text, true);
                     }
                     (text, None)
                 }
@@ -1302,7 +1302,11 @@ fn stall_round(state: &mut State, messages: &mut Vec<Value>) -> Option<Round> {
 /// remember them. The result starts with `--- path lines start-end ---`, which
 /// is the clamped range the model actually received, so a re-read of the same
 /// range counts zero even when the model asked for it with different arguments.
-fn count_new_lines(seen: &mut BTreeMap<String, BTreeSet<usize>>, result: &str) -> usize {
+fn count_new_lines(
+    seen: &mut BTreeMap<String, BTreeSet<usize>>,
+    result: &str,
+    context_read: bool,
+) -> usize {
     let Some(header) = result.lines().next() else {
         return 0;
     };
@@ -1312,8 +1316,14 @@ fn count_new_lines(seen: &mut BTreeMap<String, BTreeSet<usize>>, result: &str) -
     // A read outside the reviewed unit carries a `(context)` marker. It is a
     // read of its own: its new lines are remembered in the caller's map, keyed
     // by the real path, and the marker is not part of the path. Only the
-    // caller decides which map the lines land in.
-    let rest = rest.strip_prefix("(context) ").unwrap_or(rest);
+    // caller decides which map the lines land in, and only a caller read may
+    // carry the marker: an in-unit file whose name literally starts with
+    // "(context) " is read under its real path.
+    let rest = if context_read {
+        rest.strip_prefix("(context) ").unwrap_or(rest)
+    } else {
+        rest
+    };
     let Some((path, range)) = rest.rsplit_once(" lines ") else {
         return 0;
     };
@@ -1640,7 +1650,7 @@ mod tests {
             id: 1,
             files: vec!["payment.py".into()],
             // A second file, so a caller read has somewhere to go.
-            context: vec!["payment.py".into(), "ledger.py".into()],
+            context: vec!["payment.py".into(), "ledger.py".into()].into(),
             inventory: "review unit 1\n\npayment.py — whole file, 28 line(s)\n".into(),
         }
     }
@@ -1789,11 +1799,11 @@ mod tests {
         // context read never lands in the unit's line memory.
         let mut context_lines = BTreeMap::new();
         let read = "--- (context) ledger.py lines 1-2 ---\n     1\tdef write():\n";
-        assert_eq!(count_new_lines(&mut context_lines, read), 2);
+        assert_eq!(count_new_lines(&mut context_lines, read, true), 2);
         assert_eq!(context_lines.keys().collect::<Vec<_>>(), vec!["ledger.py"]);
         assert_eq!(context_lines["ledger.py"].len(), 2);
         // Re-opening the same caller range is standing still.
-        assert_eq!(count_new_lines(&mut context_lines, read), 0);
+        assert_eq!(count_new_lines(&mut context_lines, read, true), 0);
     }
 
     #[test]
@@ -2174,19 +2184,19 @@ mod tests {
         let overlap =
             "--- payment.py lines 8-14 ---\n     8\t        receipt = gateway.charge(amount)\n";
         let again = "--- payment.py lines 1-10 ---\n     1\timport logging\n";
-        assert_eq!(count_new_lines(&mut seen, first), 10);
+        assert_eq!(count_new_lines(&mut seen, first, false), 10);
         // Lines 8-10 are already in the conversation; only 11-14 are new.
-        assert_eq!(count_new_lines(&mut seen, overlap), 4);
-        assert_eq!(count_new_lines(&mut seen, again), 0);
+        assert_eq!(count_new_lines(&mut seen, overlap, false), 4);
+        assert_eq!(count_new_lines(&mut seen, again, false), 0);
         assert_eq!(seen["payment.py"].len(), 14);
         // A different file is counted separately.
         assert_eq!(
-            count_new_lines(&mut seen, "--- ledger.py lines 1-3 ---\nx\n"),
+            count_new_lines(&mut seen, "--- ledger.py lines 1-3 ---\nx\n", false),
             3
         );
         // Garbage or a truncated header is not progress.
-        assert_eq!(count_new_lines(&mut seen, "no header at all"), 0);
-        assert_eq!(count_new_lines(&mut seen, ""), 0);
+        assert_eq!(count_new_lines(&mut seen, "no header at all", false), 0);
+        assert_eq!(count_new_lines(&mut seen, "", false), 0);
     }
 
     #[test]
