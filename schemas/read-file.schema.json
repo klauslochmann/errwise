@@ -7,7 +7,7 @@
   "properties": {
     "path": {
       "type": "string",
-      "description": "Path of a file that belongs to the current review unit, exactly as it appears in the unit header."
+      "description": "Path of a file of this review, exactly as it appears in the unit header. A file of the unit is read as reviewed source; a file of the review that is not part of this unit is read as caller context - read it to decide whether a defect is real, but a finding must sit on a line under review."
     },
     "line_start": {
       "type": "integer",

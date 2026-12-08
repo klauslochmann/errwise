@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -144,6 +145,20 @@ pub struct RunEnvironment {
     /// Model rounds allowed per unit. Recorded so a rerun cannot silently pick a
     /// different cap.
     pub max_steps: usize,
+    /// Bytes a unit may read *outside* the reviewed unit as caller context, on
+    /// top of the unit's own read budget. Recorded because a caller protocol
+    /// only means something if two runs used the same allowance.
+    #[serde(default)]
+    pub max_context_read_bytes: usize,
+    /// Bytes actually read outside the reviewed unit, summed over the units that
+    /// completed. A run that never looked at a caller reports 0.
+    #[serde(default)]
+    pub context_read_bytes: usize,
+    /// Rounds of the run that read outside the reviewed unit: a caller read or a
+    /// repository-scoped search. The count says whether the caller protocol was
+    /// used at all; the bytes say how heavily.
+    #[serde(default)]
+    pub context_rounds: usize,
     /// Conversation size in estimated tokens that triggers a compaction.
     pub compact_at_tokens: usize,
     /// Selected review scope (`error-handling`, `reliability`, `all`).
@@ -211,6 +226,18 @@ pub struct ReviewUnitInfo {
     pub repaired: bool,
     pub attempts: usize,
     pub protocol_retries: usize,
+    /// Rounds of this unit that read outside the reviewed unit: a caller read or
+    /// a repository-scoped search. Always present, because a comparison between
+    /// two prompt generations has to know how much of a run used the caller
+    /// protocol at all.
+    #[serde(default)]
+    pub context_rounds: usize,
+    /// Bytes this unit read outside itself as caller context.
+    #[serde(default)]
+    pub context_bytes: usize,
+    /// Files of the run this unit actually opened as caller context.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +309,16 @@ struct AgenticStep {
     /// against the budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     rejected: Option<String>,
+    /// Set when this round read outside the reviewed unit: a caller read or a
+    /// repository-scoped search. Context work is charged to its own budget and
+    /// does not count as progress inside the unit, so a run record has to show
+    /// which rounds were which.
+    #[serde(skip_serializing_if = "is_false")]
+    context: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Where a finding came from: which review unit submitted it and through which
@@ -302,6 +339,11 @@ struct UnitSuccess {
     attempts: Vec<UnitAttempt>,
     usage: Vec<Value>,
     models: Vec<String>,
+    /// Rounds that read outside the reviewed unit, and the bytes they read.
+    /// Carried out of the round loop because only the loop knows them, and the
+    /// run record has to be able to say whether the caller protocol was used.
+    context_rounds: usize,
+    context_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -343,6 +385,16 @@ pub struct ReviewOutcome {
 struct Unit {
     id: usize,
     files: Vec<String>,
+    /// The files the unit may *read* without reporting on them: every readable
+    /// path of the run, after the include/exclude, file and size guards. The
+    /// unit is where a defect is reported, not the only place the model may
+    /// look; caller analysis needs the surrounding code, and the whole readable
+    /// set is the bounded version of that. `read_file` reaches these,
+    /// `list_files` does not, and a finding may not cite them as its own
+    /// location.
+    /// Shared across the units of a run: the list is the same for every unit,
+    /// and cloning it per unit would make the run's memory O(units × files).
+    context: Arc<[String]>,
     /// The unit as the model sees it: a file inventory naming the lines under
     /// review, and no source text at all. The model has to call `read_file` for
     /// every line it wants to see, the way a coding agent works rather than a
@@ -546,8 +598,48 @@ impl<'a> Reviewer<'a> {
             selected.push(SelectedFile { path, bytes });
         }
 
+        // The readable scope of the run. In repo mode the selected set already
+        // is the repository, minus what the filters and the guards dropped. In
+        // diff mode it is only the changed files — and the caller of a changed
+        // function is precisely the file that did not change, so the rest of the
+        // filtered repository has to be reachable. Reportable scope stays the
+        // diff; the wider set is context, and `read_file` marks it as such.
+        let mut readable_paths: Vec<String> =
+            selected.iter().map(|file| file.path.clone()).collect();
+        if diff_scope.is_some() {
+            // The reach set is the rest of the filtered repository, but it is
+            // still subject to the same file and size guards as the selected
+            // set. One `ls-tree` gives every blob at the reviewed revision and
+            // its size: the guard does not turn the whole repository into an
+            // inventory, and the reach set does not depend on what happens to be
+            // checked out, so a caller that exists at the reviewed revision but
+            // not in the current worktree is still reachable.
+            let blob_sizes = match head.as_deref() {
+                Some(revision) => repo.blob_sizes(revision)?,
+                None => HashMap::new(),
+            };
+            let known: HashSet<&str> = readable_paths.iter().map(String::as_str).collect();
+            let mut additions: Vec<String> = Vec::new();
+            for (path, size) in &blob_sizes {
+                if known.contains(path.as_str()) {
+                    continue;
+                }
+                if !include.is_match(path) || exclude.is_match(path) {
+                    continue;
+                }
+                if *size > options.max_file_bytes as u64 {
+                    continue;
+                }
+                additions.push(path.clone());
+            }
+            // `ls-tree` walks the tree in order, but a HashMap does not: sort
+            // so the reach set, and anything that records it, is reproducible.
+            additions.sort();
+            readable_paths.extend(additions);
+        }
         let units = build_units(
             &selected,
+            &readable_paths,
             diff_scope.as_ref(),
             options.context_lines,
             options.max_unit_chars,
@@ -678,6 +770,9 @@ impl<'a> Reviewer<'a> {
                         repaired: success.repaired,
                         attempts: success.attempts.len(),
                         protocol_retries: success.protocol_retries,
+                        context_rounds: success.context_rounds,
+                        context_bytes: success.context_bytes,
+                        context_paths: context_paths(&success.attempts),
                     });
                     write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
                     let partial_coverage = CoverageReport {
@@ -840,6 +935,8 @@ impl<'a> Reviewer<'a> {
             skipped,
             units: unit_infos.clone(),
         });
+        let context_read_bytes: usize = unit_infos.iter().map(|info| info.context_bytes).sum();
+        let context_rounds: usize = unit_infos.iter().map(|info| info.context_rounds).sum();
         let repo_head = repo.head().ok();
         let repo_tree = Some(format!(
             "sha256:{}",
@@ -860,6 +957,9 @@ impl<'a> Reviewer<'a> {
             max_repairs: options.max_repairs,
             agentic: true,
             max_steps: options.max_steps,
+            max_context_read_bytes: round::MAX_CONTEXT_READ_BYTES,
+            context_read_bytes,
+            context_rounds,
             compact_at_tokens: round::COMPACT_AT_TOKENS,
             scope: profile.scope.as_str().into(),
             prompt_id: prompt.id.clone(),
@@ -1086,6 +1186,31 @@ fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
+/// Which files of the run a unit opened as caller context, folded over the
+/// unit's attempts by step number, the same way `round_summary` folds them. The
+/// round count and the byte count come from the unit's own state, which knows
+/// them exactly; this is only the path list.
+fn context_paths(attempts: &[UnitAttempt]) -> Vec<String> {
+    let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
+    for attempt in attempts {
+        for step in &attempt.agentic_steps {
+            by_step.insert(step.step, step);
+        }
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for step in by_step.values() {
+        if !step.context {
+            continue;
+        }
+        if let Some(path) = step.arguments.get("path").and_then(Value::as_str) {
+            if !paths.iter().any(|known| known == path) {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths
+}
+
 /// A compact, computed view of what a unit did, written next to the raw steps so
 /// a run can be judged without post-processing the JSON.
 ///
@@ -1118,6 +1243,7 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
     let mut transport_retries = 0usize;
     let mut stalls = 0usize;
     let mut rejected = 0usize;
+    let mut context_rounds = 0usize;
     let mut models: Vec<String> = Vec::new();
     let mut tokens = 0u64;
     let mut cost = 0f64;
@@ -1134,6 +1260,9 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
             "transport" => transport_retries += 1,
             "stall" => stalls += 1,
             _ => {}
+        }
+        if step.context {
+            context_rounds += 1;
         }
         if step.rejected.is_some() {
             rejected += 1;
@@ -1163,6 +1292,7 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
         "compactions": compactions,
         "transport_retries": transport_retries,
         "stalls": stalls,
+        "context_rounds": context_rounds,
         "rejected_rounds": rejected,
         "tokens": tokens,
     });
@@ -1331,10 +1461,14 @@ fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 
 fn build_units(
     files: &[SelectedFile],
+    context: &[String],
     diff_scope: Option<&DiffScope>,
     context_lines: usize,
     max_unit_chars: usize,
 ) -> Result<Vec<Unit>> {
+    // Built once and shared by every unit: the readable scope is the same list
+    // for all of them, and a per-unit clone would be O(units × files).
+    let context: Arc<[String]> = Arc::from(context.to_vec());
     let mut units = Vec::new();
     let mut current_files: Vec<String> = Vec::new();
     let mut current_lines: Vec<UnitInventoryLine> = Vec::new();
@@ -1354,7 +1488,12 @@ fn build_units(
             // so nothing can overflow — it simply gets a unit to itself.
             let section_chars = render_section(path, text, start, end).len();
             if !current_lines.is_empty() && current_chars + section_chars > max_unit_chars {
-                units.push(make_unit(units.len() + 1, &current_files, &current_lines));
+                units.push(make_unit(
+                    units.len() + 1,
+                    &current_files,
+                    Arc::clone(&context),
+                    &current_lines,
+                ));
                 current_files.clear();
                 current_lines.clear();
                 current_chars = 0;
@@ -1368,7 +1507,12 @@ fn build_units(
     }
     if !current_lines.is_empty() {
         let id = units.len() + 1;
-        units.push(make_unit(id, &current_files, &current_lines));
+        units.push(make_unit(
+            id,
+            &current_files,
+            Arc::clone(&context),
+            &current_lines,
+        ));
     }
     Ok(units)
 }
@@ -1411,10 +1555,16 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
 /// report on.
 type UnitInventoryLine = (String, usize, usize, usize);
 
-fn make_unit(id: usize, files: &[String], lines: &[UnitInventoryLine]) -> Unit {
+fn make_unit(
+    id: usize,
+    files: &[String],
+    context: Arc<[String]>,
+    lines: &[UnitInventoryLine],
+) -> Unit {
     Unit {
         id,
         files: files.to_vec(),
+        context,
         inventory: make_inventory(id, lines),
     }
 }
@@ -2327,7 +2477,7 @@ mod tests {
         let record: Value =
             serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
                 .unwrap();
-        assert_eq!(record["prompt_id"], "error-handling-v1+ext");
+        assert_eq!(record["prompt_id"], "error-handling-v2+ext");
         assert_eq!(
             record["agentic_prompt_sha256"],
             outcome.run.environment.agentic_prompt_sha256
@@ -2377,8 +2527,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(plain.run.environment.prompt_id, "error-handling-v1");
-        assert_eq!(extended.run.environment.prompt_id, "error-handling-v1+ext");
+        assert_eq!(plain.run.environment.prompt_id, "error-handling-v2");
+        assert_eq!(extended.run.environment.prompt_id, "error-handling-v2+ext");
         assert_ne!(
             plain.run.environment.agentic_prompt_sha256,
             extended.run.environment.agentic_prompt_sha256
@@ -2476,6 +2626,7 @@ mod tests {
                 usage: (next == 1).then(|| json!({"total_tokens": 100, "cost": 0.5})),
                 metadata: None,
                 rejected: rejected.then(|| "no".to_string()),
+                context: false,
             }
         };
         let attempts = vec![UnitAttempt {
@@ -2625,6 +2776,12 @@ mod tests {
         assert_eq!(lines[0]["reads"], 1);
         assert!(lines[0]["read_bytes"].as_u64().unwrap() > 0);
         assert_eq!(lines[0]["read_paths"], json!(["payment.py"]));
+        // A unit-scoped run used none of the caller context: the trace and the
+        // run record both have to say so, otherwise a later comparison cannot
+        // tell the two behaviours apart.
+        assert_eq!(lines[0]["context_bytes"], 0);
+        assert_eq!(lines[0]["context_rounds"], 0);
+        assert_eq!(lines[0]["context_read_paths"], json!([]));
         assert!(lines[0]["context_tokens"].as_u64().unwrap() > 0);
 
         // The submission round is in the same trace, so a run that ended in a
@@ -2780,7 +2937,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.run.findings, 1);
         let results = provider.tool_results();
-        assert!(results[0].contains("not part of this unit"));
+        assert!(results[0].contains("neither part of this unit"));
         let status: Value = serde_json::from_str(
             &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
         )
@@ -2790,8 +2947,348 @@ mod tests {
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(
             steps[0]["rejected"],
-            "elsewhere.py is not part of this unit; readable files: ledger.py, payment.py"
+            "elsewhere.py is neither part of this unit nor a file of this review; files of this unit: ledger.py, payment.py. Use search with scope \"repo\" to find the callers of a file of this unit"
         );
+    }
+
+    /// Options that split the fixture in two units: `ledger.py` is unit 1,
+    /// `payment.py` unit 2. While unit 1 reviews its own file, the other file is
+    /// reachable only as caller context — which is exactly the shape of the new
+    /// contract.
+    fn caller_context_options(repo: &Path, output: &Path) -> ReviewOptions {
+        ReviewOptions {
+            max_unit_chars: 300,
+            ..test_options(repo, output)
+        }
+    }
+
+    /// The new contract end to end: the first unit searches the repository for a
+    /// caller, reads it as context, and reports nothing on it.
+    #[tokio::test]
+    async fn a_caller_read_supports_a_finding_but_never_holds_one() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            // Unit 1 reviews ledger.py and has to look outside for its caller.
+            Ok(read_round("ledger.py", 1, 3)),
+            Ok(tool_round(
+                "search",
+                json!({"pattern": "def charge_card", "scope": "repo"}),
+            )),
+            Ok(read_round("payment.py", 6, 11)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+            // Unit 2 reviews payment.py and submits the finding.
+            Ok(read_round("payment.py", 1, 28)),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider)
+            .run(&caller_context_options(repo.path(), output.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.run.units, 2,
+            "the fixture must split into two units"
+        );
+        assert_eq!(outcome.run.findings, 1);
+        let joined = provider.tool_results().join("\n");
+        // The repository scope found the file the unit does not contain: the
+        // search result names every file of the run, not only the unit's own.
+        assert!(joined.contains("payment.py:6:"), "{joined}");
+        // Reading it is marked as caller context, not as reviewed source.
+        assert!(joined.contains("(context) payment.py"), "{joined}");
+        assert!(joined.contains("never report on these lines"), "{joined}");
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        // The unit's own read is progress; the search and the caller read are
+        // context and are recorded apart from it.
+        assert_eq!(status["summary"]["context_rounds"], 2);
+        // Only a context round carries the flag; a round inside the unit does
+        // not, which keeps the trace free of a field that is false almost always.
+        assert!(status["attempts"][0]["agentic_steps"][0]
+            .get("context")
+            .is_none());
+        assert_eq!(status["attempts"][0]["agentic_steps"][1]["context"], true);
+        assert_eq!(status["attempts"][0]["agentic_steps"][2]["context"], true);
+        assert_eq!(outcome.run.environment.context_rounds, 2);
+        assert!(outcome.run.environment.context_read_bytes > 0);
+        assert_eq!(
+            outcome.run.environment.max_context_read_bytes,
+            crate::review::round::MAX_CONTEXT_READ_BYTES
+        );
+        let coverage = outcome.coverage.as_ref().unwrap();
+        assert_eq!(coverage.units[0].context_rounds, 2);
+        assert_eq!(
+            coverage.units[0].context_paths,
+            vec!["payment.py".to_string()]
+        );
+    }
+
+    /// A finding located on a context file is refused: reading a caller can
+    /// support a finding, it can never become the place a finding sits.
+    #[tokio::test]
+    async fn a_finding_on_a_context_file_is_refused() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // Unit 1 reviews `ledger.py`; the payload points at `payment.py`, which
+        // this unit read only as caller context. Each attempt differs, otherwise
+        // the identical-call guard would stop the unit before the repair budget
+        // is spent and the error would name the wrong problem.
+        let mut attempt = valid_payload();
+        attempt["findings"][0]["message"] = json!("caller read as the location");
+        let mut second = attempt.clone();
+        second["findings"][0]["message"] = json!("caller read as the location, again");
+        let mut third = attempt.clone();
+        third["findings"][0]["message"] = json!("caller read as the location, third time");
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("ledger.py", 1, 3)),
+            Ok(read_round("payment.py", 1, 28)),
+            Ok(tool_round(crate::providers::TOOL_NAME, attempt)),
+            Ok(tool_round(crate::providers::TOOL_NAME, second)),
+            Ok(tool_round(crate::providers::TOOL_NAME, third)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let error = match Reviewer::new(&provider)
+            .run(&caller_context_options(repo.path(), output.path()))
+            .await
+        {
+            Ok(_) => panic!("a finding on a context file must be refused"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("only read as caller context"), "{text}");
+        // The refusal is on the record of the first attempt, so a later reader
+        // can see why the submission did not become a finding.
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        let rejected = status["attempts"][0]["agentic_steps"][2]["result"]
+            .as_str()
+            .unwrap();
+        assert!(
+            rejected.contains("only read as caller context"),
+            "{rejected}"
+        );
+    }
+
+    /// In diff mode the changed file is the unit, and the caller of the changed
+    /// function is exactly the file that did not change — so the rest of the
+    /// filtered repository has to be readable as context, even though the diff
+    /// names only one file.
+    #[tokio::test]
+    async fn a_diff_run_can_read_the_files_the_diff_does_not_name() {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["tag", "before"]);
+        let payment = repo.path().join("payment.py");
+        std::fs::write(
+            &payment,
+            include_str!("../tests/fixtures/source/payment.py").replace(
+                "        db.commit()\n    except Exception:\n        pass",
+                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
+            ),
+        )
+        .unwrap();
+        git(&["add", "payment.py"]);
+        git(&["commit", "-q", "-m", "touch the commit call"]);
+
+        let output = tempfile::tempdir().unwrap();
+        // This test is about reach, not about a finding: an empty submission
+        // ends the unit cleanly, so nothing else can fail it.
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("payment.py", 14, 21)),
+            // `ledger.py` is untouched by the diff, so it is not part of the
+            // unit — but the model needs it to judge the caller.
+            Ok(read_round("ledger.py", 1, 3)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let options = ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "before".into(),
+                head: "HEAD".into(),
+            },
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.mode, "diff");
+        assert_eq!(outcome.run.findings, 0);
+        let joined = provider.tool_results().join("\n");
+        assert!(joined.contains("(context) ledger.py"), "{joined}");
+        let status: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["summary"]["context_rounds"], 1);
+    }
+
+    /// The reach set comes from the reviewed revision, not from what happens to
+    /// be checked out. A caller that exists at `--head` but has since been
+    /// deleted from the worktree is still reachable as context: the diff names
+    /// it as neither changed nor present, but the code at the revision under
+    /// review calls it.
+    #[tokio::test]
+    async fn a_diff_run_reaches_a_caller_the_worktree_no_longer_has() {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["tag", "before"]);
+        let payment = repo.path().join("payment.py");
+        std::fs::write(
+            &payment,
+            include_str!("../tests/fixtures/source/payment.py").replace(
+                "        db.commit()\n    except Exception:\n        pass",
+                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
+            ),
+        )
+        .unwrap();
+        git(&["add", "payment.py"]);
+        git(&["commit", "-q", "-m", "review revision"]);
+        git(&["tag", "review"]);
+        // The caller is gone from the checked-out tree, but it exists at the
+        // revision under review.
+        git(&["rm", "-q", "ledger.py"]);
+        git(&["commit", "-q", "-m", "delete the caller"]);
+
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("payment.py", 14, 21)),
+            Ok(read_round("ledger.py", 1, 3)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let options = ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "before".into(),
+                head: "review".into(),
+            },
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.findings, 0);
+        let joined = provider.tool_results().join("\n");
+        assert!(joined.contains("(context) ledger.py"), "{joined}");
+    }
+
+    /// The reach set is not a licence to open anything: a file the size guard
+    /// dropped from the selected set must not become reachable just because it
+    /// is not part of the diff. Before the guard, the diff reach set was
+    /// "everything tracked", so a huge untouched file was read whole.
+    #[tokio::test]
+    async fn a_diff_run_cannot_read_an_untouched_file_above_the_size_guard() {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        // A caller the diff does not name, larger than the size guard.
+        std::fs::write(repo.path().join("huge.py"), "x".repeat(200_001)).unwrap();
+        git(&["add", "huge.py"]);
+        git(&["commit", "-q", "-m", "add an untouched caller"]);
+        git(&["tag", "before"]);
+        let payment = repo.path().join("payment.py");
+        std::fs::write(
+            &payment,
+            include_str!("../tests/fixtures/source/payment.py").replace(
+                "        db.commit()\n    except Exception:\n        pass",
+                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
+            ),
+        )
+        .unwrap();
+        git(&["add", "payment.py"]);
+        git(&["commit", "-q", "-m", "touch the commit call"]);
+
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("payment.py", 14, 21)),
+            // The guard should have kept this file out of the reach set.
+            Ok(read_round("huge.py", 1, 4)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let options = ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "before".into(),
+                head: "HEAD".into(),
+            },
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.findings, 0);
+        let joined = provider.tool_results().join("\n");
+        assert!(
+            joined.contains("huge.py is neither part of this unit nor a file of this review"),
+            "{joined}"
+        );
+    }
+
+    /// A repository-scoped search is a locate step, not a read: a model that
+    /// keeps searching the whole repository without opening what it finds stands
+    /// still, and the stall guard has to stop it exactly as it stops a model that
+    /// varies read ranges forever.
+    #[tokio::test]
+    async fn repository_searches_alone_do_not_count_as_progress() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let search = |pattern: &str| {
+            Ok(tool_round(
+                "search",
+                json!({"pattern": pattern, "scope": "repo"}),
+            ))
+        };
+        let mut responses = vec![Ok(read_round("payment.py", 1, 28))];
+        // A different pattern every time, so the identical-call guard cannot be
+        // the thing that stops it.
+        for index in 0..round::STALL_FAIL_ROUNDS {
+            responses.push(search(&format!("charge_{index}")));
+        }
+        let provider = ScriptedProvider::new(responses);
+        let error = match Reviewer::new(&provider)
+            .run(&options(repo.path(), output.path(), 50))
+            .await
+        {
+            Ok(_) => panic!("a model that only searches must be stopped"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("made no progress"), "{text}");
+        // The message separates what was read inside the unit from what was read
+        // outside it, because only the first kind is progress.
+        assert!(text.contains("of the unit and"), "{text}");
     }
 
     #[tokio::test]
@@ -2975,7 +3472,7 @@ mod tests {
             path: "huge.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, None, 0, 1_000).unwrap();
+        let units = build_units(&selected, &[], None, 0, 1_000).unwrap();
         assert_eq!(units.len(), 1);
         assert!(units[0]
             .inventory
@@ -2996,7 +3493,7 @@ mod tests {
             path: "payment.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, Some(&scope), 0, 100_000).unwrap();
+        let units = build_units(&selected, &[], Some(&scope), 0, 100_000).unwrap();
         let inventory = &units[0].inventory;
         assert!(inventory.contains("payment.py — 28 line(s); lines under review: 19-19"));
         assert!(inventory.contains("No source is included in this message"));
