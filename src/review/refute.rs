@@ -821,6 +821,7 @@ mod tests {
     fn p1_report() -> ScoredReport {
         let input: ReviewInput = serde_json::from_value(json!({"findings": [{
             "pattern_id": "EH02",
+            "rule_id": null,
             "path": "payment.py",
             "line_start": 17,
             "line_end": 19,

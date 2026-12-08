@@ -959,6 +959,7 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
     let representative = &entries[ordered[0]].finding;
     Finding {
         pattern_id,
+        rule_id: merge_rule_id(&ordered, entries, representative),
         path: representative.path.clone(),
         line_start,
         line_end,
@@ -973,6 +974,29 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
             .map(|index| entries[*index].finding.confidence)
             .fold(f64::MIN, f64::max),
     }
+}
+
+/// Majority vote over the members' rule ids.
+///
+/// A merged finding is an instance of the rule most of its members named. A
+/// member that named no rule does not vote, and a tie falls back to the
+/// representative: the merged finding must not claim a rule its members did not.
+fn merge_rule_id(
+    ordered: &[usize],
+    entries: &[UnionEntry],
+    representative: &Finding,
+) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for index in ordered {
+        if let Some(id) = entries[*index].finding.rule_id.as_deref() {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(id, _)| (*id).to_string())
+        .or_else(|| representative.rule_id.clone())
 }
 
 /// Majority vote per fact field. A tie resolves to `unknown`: the merged finding
@@ -1573,6 +1597,7 @@ mod tests {
     ) -> Finding {
         Finding {
             pattern_id: pattern,
+            rule_id: None,
             path: "payment.py".into(),
             line_start: start,
             line_end: end,
@@ -2213,6 +2238,7 @@ mod tests {
     ) -> Value {
         json!({"findings": [{
             "pattern_id": pattern,
+            "rule_id": null,
             "path": path,
             "line_start": start,
             "line_end": end,

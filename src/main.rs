@@ -183,6 +183,14 @@ struct GymScoreArgs {
     output: PathBuf,
 }
 
+/// The gate a run uses when it was given no rule file.
+///
+/// `--fail-on` is gone: with two levels there is nothing to choose, and where a
+/// finding blocks is decided by the rule file it was routed to. A run without
+/// rules keeps the historical P0/P1 band, so an existing pipeline does not go
+/// silent on the day the flag disappears, and every such run says so on stderr.
+const LEGACY_PRIORITY_GATE: &str = "P0,P1";
+
 #[derive(Debug, Subcommand)]
 enum ReviewCommand {
     /// Review changed lines between the merge base and head.
@@ -329,9 +337,6 @@ struct ReviewArgs {
     /// Only block on new/changed findings when a baseline is active.
     #[arg(long)]
     baseline_aware: bool,
-    /// Priorities that fail the build.
-    #[arg(long, default_value = "P0,P1")]
-    fail_on: String,
 }
 
 /// Flags of `exploration`.
@@ -565,7 +570,6 @@ async fn run(cli: Cli) -> Result<i32> {
                 rules: rules_path,
                 baseline,
                 baseline_aware,
-                fail_on,
             } = args;
             // Load the rules before anything else, for the same reason the
             // prompt extension is loaded up front: a bad rule file has to fail
@@ -577,7 +581,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // `args` keeps naming the shared flags: the rest of this arm reads
             // them, and only the gate settings differ from `exploration`.
             let args = common;
-            let fail_on = parse_fail_on(&fail_on)?;
+            let fail_on = parse_fail_on(LEGACY_PRIORITY_GATE)?;
 
             // Validate the prompt extension before anything else: a bad file
             // must fail once, up front, and not after a multi-run has already
@@ -606,7 +610,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 baseline_aware,
                 sampling,
             );
-            options.rules = rules;
+            // Kept for the run's closing line; the run gets its own copy.
+            options.rules = rules.clone();
 
             // The counter-check may use a different (usually cheaper) model.
             let refute_provider = match &args.refute_model {
@@ -711,6 +716,24 @@ async fn run(cli: Cli) -> Result<i32> {
                     outcome.run.agreement.advisory
                 );
             }
+            if let Some(rules) = &rules {
+                let gated = outcome
+                    .report
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.gate.is_some())
+                    .count();
+                let blocking = outcome
+                    .report
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
+                    .count();
+                println!(
+                    "errwise: rules {} — {gated} finding(s) gated, {blocking} blocking",
+                    rules.path.display()
+                );
+            }
             print_refutation(&outcome.run.refutation);
             print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
@@ -758,7 +781,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 &args.common,
                 args.output.join("diagnosis"),
                 review_mode,
-                parse_fail_on("P0,P1")?,
+                parse_fail_on(LEGACY_PRIORITY_GATE)?,
                 None,
                 false,
                 sampling,

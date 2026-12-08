@@ -137,6 +137,7 @@ fn gym_score_works_offline_on_raw_findings() {
           "findings": [
             {
               "pattern_id": "EH02",
+              "rule_id": null,
               "path": "src/api.rs",
               "line_start": 50,
               "line_end": 50,
@@ -157,6 +158,7 @@ fn gym_score_works_offline_on_raw_findings() {
             },
             {
               "pattern_id": "EH01",
+              "rule_id": null,
               "path": "src/api.rs",
               "line_start": 89,
               "line_end": 89,
@@ -461,6 +463,7 @@ fn submission_body() -> String {
         serde_json::json!({
             "findings": [{
                 "pattern_id": "EH02",
+                "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,

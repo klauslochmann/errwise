@@ -5,6 +5,8 @@ use anyhow::{bail, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::rules::Disposition;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Priority {
     P0,
@@ -281,6 +283,18 @@ pub struct Evidence {
 #[serde(deny_unknown_fields)]
 pub struct Finding {
     pub pattern_id: PatternId,
+    /// The rule this finding belongs to, when the run applies a rule file.
+    ///
+    /// The model picks the id from the file. It is not a priority and not a
+    /// severity: it names which rule the finding is an instance of, and that
+    /// rule's own disposition is what decides whether the finding blocks.
+    ///
+    /// Always serialized, as `null` when there is none: the submission schema is
+    /// sent to the model as a strict tool contract, which requires every
+    /// property to be present, so a payload that omitted it would be rejected by
+    /// the provider before this code ever saw it.
+    #[serde(default)]
+    pub rule_id: Option<String>,
     pub path: String,
     pub line_start: usize,
     pub line_end: usize,
@@ -354,6 +368,47 @@ impl Refutation {
     }
 }
 
+/// The gate decision of one finding, when the run applied a rule file.
+///
+/// Two things decide it, and both are written down: the rule's own disposition,
+/// authored in the file, and whether the rule's literal idiom occurs on the
+/// lines the finding points at. A finding the rules did not route decides
+/// nothing — it is reported and it does not block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gate {
+    /// The rule the finding was routed to. `None` when it named none, or named
+    /// one the file does not contain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    pub disposition: Disposition,
+    pub anchor: Anchor,
+}
+
+impl Gate {
+    /// Whether this finding stops the gate. The literal anchor is not optional:
+    /// a blocking rule whose idiom is not on those lines does not block, because
+    /// nothing but the model's own labelling would support it.
+    pub fn blocks(&self) -> bool {
+        self.disposition == Disposition::Blocking && self.anchor.matched
+    }
+}
+
+/// Where a rule's idiom occurs on the lines a finding points at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    /// The hint that matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// The line it was found on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub matched: bool,
+    /// Why it did not match. Recorded because "does not block" is a decision a
+    /// reader has to be able to check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredFinding {
     pub fingerprint: String,
@@ -365,6 +420,13 @@ pub struct ScoredFinding {
     #[serde(default = "default_new")]
     pub baseline_status: BaselineStatus,
     pub matched_rule: Option<String>,
+    /// The rule the finding claimed, when the run applied a rule file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// The gate decision, when the run applied a rule file. `None` means the run
+    /// had no rules, and the historical priority gate applies unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
     pub reason: String,
     pub unverified: bool,
     pub facts: Facts,
@@ -386,9 +448,6 @@ impl ScoredFinding {
     /// baseline alone, as before the agreement gate existed; a refuted finding
     /// keeps its priority but no longer blocks.
     pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
-        if !fail_on.contains(&self.priority) {
-            return false;
-        }
         if baseline_aware
             && !matches!(
                 self.baseline_status,
@@ -397,11 +456,24 @@ impl ScoredFinding {
         {
             return false;
         }
-        self.agreement.as_ref().is_none_or(|a| a.quorum)
-            && !self
-                .refutation
-                .as_ref()
-                .is_some_and(|refutation| refutation.refuted())
+        if self
+            .refutation
+            .as_ref()
+            .is_some_and(|refutation| refutation.refuted())
+        {
+            return false;
+        }
+        if !self.agreement.as_ref().is_none_or(|a| a.quorum) {
+            return false;
+        }
+        match &self.gate {
+            // The run applies a rule file, so the rules decide: the disposition
+            // authored in the file and the literal anchor. A finding the rules
+            // did not route does not block.
+            Some(gate) => gate.blocks(),
+            // No rule file: the historical priority gate, unchanged.
+            None => fail_on.contains(&self.priority),
+        }
     }
 }
 

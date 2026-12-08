@@ -3,11 +3,19 @@
 Status: proposal, partly implemented on `feat/rule-lifecycle`.
 
 - `errwise exploration` exists (`src/exploration.rs`) and writes the artefact described below.
-- `errwise review --rules <file>` exists (`src/rules.rs`): the file is validated, its rules are
-  appended to the review prompt, and `run.json` records its path, digest, version and how many of
-  its rules can block. The gate does not read the dispositions yet — a finding does not carry a rule
-  id, so `default: blocking` cannot decide anything, and every rule derived from a policy arrives
-  with no anchor and can therefore only advise.
+- `errwise review --rules <file>` exists and gates by the rules (`src/rules.rs`). The file is
+  validated, its rules are appended to the review prompt, `run.json` records its path, digest,
+  version and how many rules can block, and every finding gets a gate decision: the rule's
+  disposition, and whether the rule's idiom occurs literally on the lines the finding points at.
+
+  A finding blocks only when both hold. A finding the rules did not route — no `rule_id`, an id the
+  file does not contain, or a blocking rule whose idiom is not on those lines — is reported and does
+  not block. Every rule derived from a policy arrives in that state, because a policy never named an
+  idiom.
+
+  `--fail-on` is gone from `review`: with two levels there is nothing to choose. A run given no rule
+  file keeps the historical P0/P1 band and says so on stderr, so an existing pipeline does not go
+  silent on the day the flag disappears.
 - `curate` is still a design.
 
 ## Terms
@@ -206,9 +214,9 @@ rules:
       collapsed into a default hides a wrong value behind a normal-looking one.
     gym_labels: [EH02, EH03]           # measurement and reporting only; never read by the gate
     default: blocking                  # blocking | advisory — the gate decision
-    idiom_hints:                       # literal patterns the applier lists as candidates
-      - '\\.parse\\(\\)\\.ok\\(\\)'
-      - '\\.unwrap_or\\('
+    idiom_hints:                       # literal text, not a pattern
+      - '.parse().ok()'
+      - '.unwrap_or('
       - 'let _ = '
     evidence:
       - repo: thegan

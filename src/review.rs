@@ -970,6 +970,19 @@ impl<'a> Reviewer<'a> {
         });
 
         let mut report = policy.score(&raw);
+        // A run that applies rules gates by them: every finding gets the gate
+        // decision here, where both the rules and the source are in reach.
+        if let Some(rules) = &options.rules {
+            for finding in &mut report.findings {
+                finding.gate = Some(rules.gate_for(
+                    finding.rule_id.as_deref(),
+                    &finding.path,
+                    finding.line_start,
+                    finding.line_end,
+                    source.as_ref(),
+                ));
+            }
+        }
         let reviewed_files = selected.len();
         let skipped_files = skipped.len();
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
@@ -2005,6 +2018,7 @@ mod tests {
         json!({
             "findings": [{
                 "pattern_id": "EH02",
+                "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,
@@ -2381,6 +2395,7 @@ mod tests {
             json!({
                 "findings": [{
                     "pattern_id": "EH12",
+                    "rule_id": null,
                     "path": "payment.py",
                     "line_start": 2,
                     "line_end": 2,

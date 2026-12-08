@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::model::{Anchor, Gate};
 use crate::scope::{ReviewPrompt, ReviewScope};
+use crate::source::Source;
 
 /// `kind` every rule file must declare.
 pub const KIND: &str = "errwise-rules";
@@ -64,9 +66,11 @@ pub struct Rule {
     /// gym answer key and to group a report; never read for a decision.
     #[serde(default)]
     pub gym_labels: Vec<String>,
-    /// Literal patterns the applier searches for in the unit after the rule
-    /// fires. They are candidates for the model, and the anchor the gate needs
-    /// before a blocking finding may block.
+    /// Literal text the applier searches for on the lines a finding points at.
+    /// They are candidates for the model and the anchor the gate needs before a
+    /// blocking finding may block. Literal, not a pattern: `.ok()` matches
+    /// `.ok()` and nothing else, so what anchored a finding can be repeated by
+    /// hand.
     #[serde(default)]
     pub idiom_hints: Vec<String>,
     /// Where the rule was learned. A rule without a site is a prompt sentence,
@@ -201,6 +205,13 @@ impl LoadedRules {
              addition to the guidance above. A rule marked `blocking` is one this project has \
              decided must not ship; a rule marked `advisory` is a hint.\n",
         );
+        out.push_str(
+            "\nGive every finding the `rule_id` of the rule it is an instance of. A finding whose \
+             rule is marked `blocking` blocks the build only when the rule's idiom appears \
+             literally on the lines you cite, so cite the lines that carry the idiom. A finding \
+             whose `rule_id` is unknown, or whose rule's idiom is not on those lines, is reported \
+             and does not block.\n",
+        );
         for rule in &self.file.rules {
             let label = match rule.disposition {
                 Disposition::Blocking => "blocking",
@@ -241,6 +252,48 @@ impl LoadedRules {
         prompt
     }
 
+    /// The rule with this id, if the file has it.
+    pub fn rule(&self, id: &str) -> Option<&Rule> {
+        self.file.rules.iter().find(|rule| rule.id == id)
+    }
+
+    /// The gate decision for one finding.
+    ///
+    /// The anchor is looked for on the finding's own lines, not anywhere in the
+    /// unit: the model says where the defect is, and the idiom has to be there.
+    /// A wider search would anchor every finding of a rule as soon as one
+    /// occurrence existed anywhere in the file, which is exactly the labelling
+    /// without evidence the anchor exists to prevent.
+    pub fn gate_for(
+        &self,
+        claimed: Option<&str>,
+        path: &str,
+        line_start: usize,
+        line_end: usize,
+        source: &dyn Source,
+    ) -> Gate {
+        let Some(rule) = claimed.and_then(|id| self.rule(id)) else {
+            return Gate {
+                rule_id: None,
+                disposition: Disposition::Advisory,
+                anchor: Anchor {
+                    hint: None,
+                    line: None,
+                    matched: false,
+                    reason: Some(match claimed {
+                        Some(id) => format!("the rule file has no rule `{id}`"),
+                        None => "the finding names no rule".into(),
+                    }),
+                },
+            };
+        };
+        Gate {
+            rule_id: Some(rule.id.clone()),
+            disposition: rule.disposition,
+            anchor: anchor_for(rule, path, line_start, line_end, source),
+        }
+    }
+
     /// One line for the run log: how many rules, how many can block.
     pub fn summary(&self) -> String {
         let blocking = self.file.rules.iter().filter(|r| r.can_block()).count();
@@ -249,6 +302,79 @@ impl LoadedRules {
             self.file.rules.len(),
             self.file.unanchored_blocking().len()
         )
+    }
+}
+
+/// Where a rule's idiom occurs on the lines a finding points at.
+fn anchor_for(
+    rule: &Rule,
+    path: &str,
+    line_start: usize,
+    line_end: usize,
+    source: &dyn Source,
+) -> Anchor {
+    if rule.idiom_hints.is_empty() {
+        return Anchor {
+            hint: None,
+            line: None,
+            matched: false,
+            reason: Some(format!(
+                "rule `{}` names no idiom, so nothing can anchor it",
+                rule.id
+            )),
+        };
+    }
+    let bytes = match source.read(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Anchor {
+                hint: None,
+                line: None,
+                matched: false,
+                reason: Some(format!("{path} is not readable in this revision")),
+            }
+        }
+        Err(error) => {
+            return Anchor {
+                hint: None,
+                line: None,
+                matched: false,
+                reason: Some(format!("cannot read {path}: {error}")),
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if line_start == 0 || line_start > lines.len() {
+        return Anchor {
+            hint: None,
+            line: None,
+            matched: false,
+            reason: Some(format!(
+                "{path}:{line_start} is outside the file ({} lines)",
+                lines.len()
+            )),
+        };
+    }
+    let last = line_end.clamp(line_start, lines.len());
+    let window = lines[line_start - 1..last].join("\n");
+    for hint in &rule.idiom_hints {
+        if let Some(offset) = window.find(hint.as_str()) {
+            return Anchor {
+                hint: Some(hint.clone()),
+                line: Some(line_start + window[..offset].matches('\n').count()),
+                matched: true,
+                reason: None,
+            };
+        }
+    }
+    Anchor {
+        hint: None,
+        line: None,
+        matched: false,
+        reason: Some(format!(
+            "none of the rule's idiom(s) occur on {path}:{line_start}-{last}"
+        )),
     }
 }
 
@@ -268,7 +394,7 @@ rules:
     statement: A configuration accessor must not silently substitute a default.
     default: blocking
     gym_labels: [EH02, EH03]
-    idiom_hints: ['\.parse\(\)\.ok\(\)']
+    idiom_hints: ['.parse().ok()']
     evidence:
       - repo: thegan
         commit: 18494dd
@@ -346,6 +472,72 @@ rules:
             loaded.summary(),
             "2 rule(s), 1 able to block, 1 wanting to block without an anchor"
         );
+    }
+
+    struct OneFile(&'static str);
+
+    impl Source for OneFile {
+        fn read(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok((path == "src/config.rs").then(|| self.0.as_bytes().to_vec()))
+        }
+    }
+
+    fn loaded() -> LoadedRules {
+        LoadedRules {
+            path: PathBuf::from("rules/error-handling.yaml"),
+            sha256: "sha256:0".into(),
+            file: load(&file("error-handling")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_blocking_rule_blocks_only_where_its_idiom_occurs() {
+        let rules = loaded();
+        let source = OneFile("a\nb\n    .parse().ok()\n");
+        // The idiom is on line 3, and the finding points at line 3.
+        let gate = rules.gate_for(Some("R1"), "src/config.rs", 3, 3, &source);
+        assert!(gate.blocks());
+        assert_eq!(gate.anchor.hint.as_deref(), Some(".parse().ok()"));
+        assert_eq!(gate.anchor.line, Some(3));
+    }
+
+    #[test]
+    fn the_same_rule_does_not_block_on_lines_that_do_not_carry_the_idiom() {
+        let rules = loaded();
+        let source = OneFile("a\nb\n    .parse().ok()\n");
+        let gate = rules.gate_for(Some("R1"), "src/config.rs", 1, 1, &source);
+        assert!(!gate.blocks());
+        assert!(gate.anchor.reason.is_some());
+    }
+
+    #[test]
+    fn a_blocking_rule_without_an_idiom_cannot_block() {
+        let rules = loaded();
+        let source = OneFile("anything\n");
+        let gate = rules.gate_for(Some("R2"), "src/config.rs", 1, 1, &source);
+        assert_eq!(gate.disposition, Disposition::Blocking);
+        assert!(!gate.blocks());
+        assert!(gate.anchor.reason.unwrap().contains("names no idiom"));
+    }
+
+    #[test]
+    fn an_unknown_rule_id_advises_rather_than_blocking() {
+        let rules = loaded();
+        let source = OneFile("anything\n");
+        let gate = rules.gate_for(Some("R-typo"), "src/config.rs", 1, 1, &source);
+        assert!(gate.rule_id.is_none());
+        assert_eq!(gate.disposition, Disposition::Advisory);
+        assert!(!gate.blocks());
+        assert!(gate.anchor.reason.unwrap().contains("R-typo"));
+    }
+
+    #[test]
+    fn a_finding_that_names_no_rule_advises() {
+        let rules = loaded();
+        let source = OneFile("anything\n");
+        let gate = rules.gate_for(None, "src/config.rs", 1, 1, &source);
+        assert!(!gate.blocks());
+        assert!(gate.anchor.reason.unwrap().contains("names no rule"));
     }
 
     #[test]

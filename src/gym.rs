@@ -726,6 +726,8 @@ mod tests {
             priority: Priority::P2,
             baseline_status: crate::model::BaselineStatus::New,
             matched_rule: Some("eh-r99".into()),
+            rule_id: None,
+            gate: None,
             reason: "test".into(),
             unverified: false,
             facts: serde_json::from_value(serde_json::json!({
