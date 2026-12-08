@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -214,6 +215,50 @@ impl GitRepo {
         Ok(files)
     }
 
+    /// Sizes of every blob in the tree at `revision`, keyed by path.
+    ///
+    /// One `git ls-tree -r -l` instead of one `git cat-file -s` per file, so a
+    /// caller can apply a size guard to a whole reach set without reading the
+    /// files. Non-blob entries (submodules, trees) are omitted: an unknown path
+    /// is treated as not a readable source file.
+    pub fn blob_sizes(&self, revision: &str) -> Result<HashMap<String, u64>> {
+        let output = git_output(
+            git(&self.root, &["ls-tree", "-r", "-l", "-z", revision]),
+            &format!("git ls-tree -r -l {revision}"),
+        )?;
+        if !output.status.success() {
+            bail!(
+                "git ls-tree -r -l {revision} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        let mut sizes = HashMap::new();
+        for record in output.stdout.split(|byte| *byte == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(record) else {
+                continue;
+            };
+            // "<mode> <type> <oid> <size>\t<path>"; a non-blob size is "-".
+            let Some((meta, path)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut fields = meta.split_whitespace();
+            let _mode = fields.next();
+            let kind = fields.next();
+            let _oid = fields.next();
+            let size = fields.next();
+            if kind != Some("blob") {
+                continue;
+            }
+            if let Some(size) = size.and_then(|value| value.parse::<u64>().ok()) {
+                sizes.insert(path.to_string(), size);
+            }
+        }
+        Ok(sizes)
+    }
+
     /// Read the blob at `revision:path`.
     ///
     /// Returns `Ok(None)` only when the path is genuinely absent from that
@@ -340,6 +385,23 @@ mod tests {
         assert_eq!(repo.blob(&head, "untracked.txt").unwrap(), None);
         assert_eq!(repo.blob(&head, "src/nope.rs").unwrap(), None);
         assert_eq!(repo.blob(&head, "src").unwrap(), None);
+    }
+
+    #[test]
+    fn blob_sizes_reports_every_blob_without_reading_it() {
+        let (_dir, repo) = repo_with_sources();
+        let head = repo.head().unwrap();
+        let sizes = repo.blob_sizes(&head).unwrap();
+        assert_eq!(
+            sizes.get("src/lib.rs"),
+            Some(&(b"pub fn f() {}\n".len() as u64))
+        );
+        assert_eq!(
+            sizes.get("src/sub/deep.rs"),
+            Some(&(b"pub fn g() {}\n".len() as u64))
+        );
+        // A directory is a tree, not a blob, and is not listed.
+        assert_eq!(sizes.get("src"), None);
     }
 
     #[test]

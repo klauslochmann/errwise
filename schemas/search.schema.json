@@ -21,7 +21,7 @@
     "scope": {
       "type": ["string", "null"],
       "enum": ["unit", "repo", null],
-      "description": "Where to search. \"unit\" (the default, same as null or omitted) searches only the files of the current review unit. \"repo\" searches every file of this review, which is how you find the callers of a function and the sites that handle an error it returns. A line found with scope \"repo\" is context: you may read it and cite it as further evidence, but a finding must stay on a line under review."
+      "description": "Where to search. Pass \"unit\" (the default, same as null) to search only the files of the current review unit; pass \"repo\" to search every file of this review, which is how you find the callers of a function and the sites that handle an error it returns. A line found with scope \"repo\" is context: you may read it and cite it as further evidence, but a finding must stay on a line under review."
     }
   }
 }

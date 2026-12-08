@@ -25,7 +25,7 @@ How to work:
    read_file is rejected and you have to read first. Use search only when you do
    not know where a symbol is, then read the range it points to.
 3. Caller analysis is part of error handling, not a detour. When the reviewed
-   lines show an error that leaves the function, asks whether failure here is
+   lines show an error that leaves the function, ask whether failure here is
    handled: use search with scope "repo" to find the callers of the function or
    the sites that consume the error type, then read the handling site with
    read_file. The answer decides the pattern: a caller that catches and handles

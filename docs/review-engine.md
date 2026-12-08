@@ -121,10 +121,11 @@ the unit.
   the inventory names and what `list_files` sees.
 - `Unit.context` is every readable path of the run, after `--include`/`--exclude`.
   In repo mode that is the selected set. In diff mode it is the selected set plus
-  the rest of the tracked files the filters kept — because the caller of a
-  changed function is, by definition, a file the diff does not name. It is a
-  reach set, not a work set: nothing in it is inventoried, scored or reportable,
-  and the file and size guards still apply to what a unit may open.
+  the rest of the tracked files the filters and the size guard kept — because
+  the caller of a changed function is, by definition, a file the diff does not
+  name. It is a reach set, not a work set: nothing in it is inventoried, scored
+  or reportable, and the file and size guards still apply to what a unit may
+  open.
 - `read_file` accepts a unit path and a context path. A context read is answered
   with a `--- (context) <path> lines a-b ---` header and a trailing note that
   says the lines are outside the reviewed unit. Anything else is refused with a
@@ -134,18 +135,21 @@ the unit.
   `"repo"` searches the selected set, which is how a model finds callers.
   `list_files` stays unit-local.
 - Context bytes are charged to their own 1 MiB ceiling. They do not count
-  against the unit's 2 MiB, and a context round is not progress inside the unit:
-  it neither adds to nor resets the stall counter, so walking callers forever
-  still fails the unit as "no progress".
+  against the unit's 2 MiB. A caller read that returns new lines is progress in
+  its own line memory — re-opening the same range still stands still — but only
+  a repository-scoped search is a pure locate step: it points at a range without
+  reading it, so it never resets the stall counter and searching forever fails
+  the unit as "no progress".
 - A finding may not be located on a context path. Its evidence may cite one —
   that is what "the caller makes this real" looks like — but the finding itself
   has to sit on a line under review.
 
 Reachability:
 
-- `read_file` and `search` accept a path that belongs to the unit's own file list
-  or, as caller context, to the run's selected set. A path outside both is
-  refused and reported back to the model, which may recover.
+- `read_file` accepts a path that belongs to the unit's own file list or, as
+  caller context, to the run's selected set. `search` reaches the same two sets
+  through its `scope` (`"unit"` or `"repo"`) and `path_glob`. A path outside
+  both is refused and reported back to the model, which may recover.
 - `search` is a literal substring match, not a regex: a regex invites a model to
   search for the defect it expects rather than the construct in the code.
 - Line ranges are clamped to the file; a range that starts past the end is an

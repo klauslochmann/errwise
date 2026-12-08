@@ -119,7 +119,7 @@ pub(super) async fn submit_unit(
         read_bytes: 0,
         context_bytes: 0,
         reads: 0,
-        context_reads: 0,
+        context_rounds: 0,
         context_paths: BTreeSet::new(),
         context_seen_lines: BTreeMap::new(),
         read_paths: BTreeSet::new(),
@@ -182,10 +182,10 @@ struct State {
     /// Successful `read_file` calls in this unit. A submission before the first
     /// read has no source behind it and is refused.
     reads: usize,
-    /// How many of those reads were caller context, outside the reviewed unit.
-    /// Recorded so a later comparison can tell how much of a run's reading was
-    /// the new contract and how much was the unit itself.
-    context_reads: usize,
+    /// Rounds that looked outside the reviewed unit: a caller read or a
+    /// repository-scoped search. Recorded so a later comparison can tell how
+    /// much of a run used the caller protocol at all.
+    context_rounds: usize,
     /// Every file the model actually read in this unit. A finding may only cite
     /// one of these: the inventory names the files, but naming is not seeing.
     read_paths: BTreeSet<String>,
@@ -360,7 +360,7 @@ impl State {
             "context_tokens": estimate_tokens(messages),
             "read_bytes": self.read_bytes,
             "context_bytes": self.context_bytes,
-            "context_reads": self.context_reads,
+            "context_rounds": self.context_rounds,
             "context_read_paths": self.context_paths.iter().collect::<Vec<_>>(),
             "read_paths": self.read_paths.iter().collect::<Vec<_>>(),
             "reads": self.reads,
@@ -664,16 +664,13 @@ async fn run_round(
                         state.last_new_lines = count_new_lines(&mut state.seen_lines, &text);
                     } else {
                         context = true;
-                        // A caller read is progress of its own, but it must not
-                        // feed the stall guard: `seen_lines` measures the unit,
-                        // and a model that keeps opening callers forever looks
-                        // productive while it is not reviewing.
-                        state.context_reads += 1;
+                        // A caller read is progress of its own, but it is kept
+                        // in a separate line memory: `seen_lines` measures the
+                        // unit, and a caller read must not make the unit look
+                        // further read than it is. Only *new* caller lines
+                        // count, so re-opening the same range stands still.
+                        state.context_rounds += 1;
                         state.context_paths.insert(path);
-                        // A caller read is progress of its own, and it is
-                        // progress only in *new* lines: opening the same caller
-                        // range again is standing still, and the stall guard has
-                        // to see that.
                         state.last_new_lines =
                             count_new_lines(&mut state.context_seen_lines, &text);
                     }
@@ -703,7 +700,7 @@ async fn run_round(
                     // the repository forever and look productive.
                     if !in_unit {
                         context = true;
-                        state.context_reads += 1;
+                        state.context_rounds += 1;
                     }
                     (text, None)
                 }
@@ -1102,7 +1099,7 @@ fn submission_round(
             attempts: state.attempts.clone(),
             usage: state.usage.clone(),
             models: state.models.clone(),
-            context_rounds: state.context_reads,
+            context_rounds: state.context_rounds,
             context_bytes: state.context_bytes,
         });
     }
@@ -1312,12 +1309,11 @@ fn count_new_lines(seen: &mut BTreeMap<String, BTreeSet<usize>>, result: &str) -
     let Some(rest) = header.strip_prefix("--- ") else {
         return 0;
     };
-    // A read outside the reviewed unit carries a `(context)` marker. It is not
-    // progress inside the unit, so it must not reset the stall guard: a model
-    // that keeps walking callers would otherwise look busy forever.
-    if rest.starts_with("(context) ") {
-        return 0;
-    }
+    // A read outside the reviewed unit carries a `(context)` marker. It is a
+    // read of its own: its new lines are remembered in the caller's map, keyed
+    // by the real path, and the marker is not part of the path. Only the
+    // caller decides which map the lines land in.
+    let rest = rest.strip_prefix("(context) ").unwrap_or(rest);
     let Some((path, range)) = rest.rsplit_once(" lines ") else {
         return 0;
     };
@@ -1383,6 +1379,9 @@ fn read_file(
         .read(path)
         .map_err(|error| format!("cannot read {path}: {error:#}"))?
         .ok_or_else(|| format!("{path} is not a readable source file"))?;
+    if bytes.contains(&0) {
+        return Err(format!("{path} is a binary file"));
+    }
     let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8"))?;
     let lines: Vec<&str> = text.lines().collect();
     let end = end.min(lines.len());
@@ -1525,6 +1524,9 @@ fn search(
         else {
             continue;
         };
+        if bytes.contains(&0) {
+            continue;
+        }
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
@@ -1614,7 +1616,7 @@ mod tests {
             read_bytes: 0,
             context_bytes: 0,
             reads: 0,
-            context_reads: 0,
+            context_rounds: 0,
             context_paths: BTreeSet::new(),
             context_seen_lines: BTreeMap::new(),
             read_paths: BTreeSet::new(),
@@ -1781,19 +1783,17 @@ mod tests {
 
     #[test]
     fn a_context_read_is_progress_of_its_own_and_not_the_units() {
-        // A caller read is progress — the model learned something — but it is
-        // not progress *inside the unit*, and the header must not be parsed as
-        // the unit's own range either.
-        let mut unit_lines = BTreeMap::new();
+        // A caller read is progress — the model learned something — but its
+        // lines are kept in the caller's own map, keyed by the real path, never
+        // under the `(context)` marker. Only the caller chooses the map, so a
+        // context read never lands in the unit's line memory.
         let mut context_lines = BTreeMap::new();
         let read = "--- (context) ledger.py lines 1-2 ---\n     1\tdef write():\n";
+        assert_eq!(count_new_lines(&mut context_lines, read), 2);
+        assert_eq!(context_lines.keys().collect::<Vec<_>>(), vec!["ledger.py"]);
+        assert_eq!(context_lines["ledger.py"].len(), 2);
+        // Re-opening the same caller range is standing still.
         assert_eq!(count_new_lines(&mut context_lines, read), 0);
-        assert!(
-            context_lines.is_empty(),
-            "the context marker must not be read as the unit's own range"
-        );
-        assert_eq!(count_new_lines(&mut unit_lines, read), 0);
-        assert!(unit_lines.is_empty());
     }
 
     #[test]
@@ -2127,7 +2127,7 @@ mod tests {
             read_bytes: 0,
             context_bytes: 0,
             reads: 0,
-            context_reads: 0,
+            context_rounds: 0,
             context_paths: BTreeSet::new(),
             context_seen_lines: BTreeMap::new(),
             read_paths: BTreeSet::new(),
@@ -2206,7 +2206,7 @@ mod tests {
             read_bytes: 0,
             context_bytes: 0,
             reads: 1,
-            context_reads: 0,
+            context_rounds: 0,
             context_paths: BTreeSet::new(),
             context_seen_lines: BTreeMap::new(),
             read_paths: BTreeSet::new(),

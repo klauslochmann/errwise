@@ -10,4 +10,4 @@ def write(entry):
     except Exception:
         log.exception("ledger write failed")
         raise
-    third line of the ledger
+    return True

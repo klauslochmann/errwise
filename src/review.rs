@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -384,12 +384,13 @@ pub struct ReviewOutcome {
 struct Unit {
     id: usize,
     files: Vec<String>,
-    /// The files the unit may *read* without reporting on them: every path the
-    /// run selected, after `--include`/`--exclude`. The unit is where a defect
-    /// is reported, not the only place the model may look; caller analysis
-    /// needs the surrounding code, and the whole selected set is the bounded
-    /// version of that. `read_file` reaches these, `list_files` does not, and a
-    /// finding may not cite them as its own location.
+    /// The files the unit may *read* without reporting on them: every readable
+    /// path of the run, after the include/exclude, file and size guards. The
+    /// unit is where a defect is reported, not the only place the model may
+    /// look; caller analysis needs the surrounding code, and the whole readable
+    /// set is the bounded version of that. `read_file` reaches these,
+    /// `list_files` does not, and a finding may not cite them as its own
+    /// location.
     context: Vec<String>,
     /// The unit as the model sees it: a file inventory naming the lines under
     /// review, and no source text at all. The model has to call `read_file` for
@@ -603,11 +604,25 @@ impl<'a> Reviewer<'a> {
         let mut readable_paths: Vec<String> =
             selected.iter().map(|file| file.path.clone()).collect();
         if diff_scope.is_some() {
+            // The reach set is the rest of the filtered repository, but it is
+            // still subject to the same file and size guards as the selected
+            // set. One `ls-tree` gives every blob's size, so the guard does not
+            // turn the whole repository into an inventory.
+            let blob_sizes = match head.as_deref() {
+                Some(revision) => repo.blob_sizes(revision)?,
+                None => HashMap::new(),
+            };
             for path in repo.tracked_files()? {
                 if readable_paths.contains(&path) {
                     continue;
                 }
                 if !include.is_match(&path) || exclude.is_match(&path) {
+                    continue;
+                }
+                let Some(size) = blob_sizes.get(&path) else {
+                    continue;
+                };
+                if *size > options.max_file_bytes as u64 {
                     continue;
                 }
                 readable_paths.push(path);
@@ -1162,20 +1177,6 @@ fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
-/// A compact, computed view of what a unit did, written next to the raw steps so
-/// a run can be judged without post-processing the JSON.
-///
-/// Counts are taken from the recorded steps (including the `text`, `truncated`,
-/// `transport` and `compact` pseudo-steps), tokens and cost from the usage each
-/// step carries.
-///
-/// Every attempt holds the steps recorded around it — a submission carries the
-/// whole prefix, an abort attempt only the tail — so the same round may appear
-/// in more than one attempt. The steps are folded by step number first;
-/// otherwise a unit with five attempts would report its early rounds five
-/// times. The same fold is what makes `tokens` truthful: the usage lives on the
-/// rounds, not on the attempt, so summing the attempts would report a paid-for
-/// run as zero tokens.
 /// Which files of the run a unit opened as caller context, folded over the
 /// unit's attempts by step number, the same way `round_summary` folds them. The
 /// round count and the byte count come from the unit's own state, which knows
@@ -1201,6 +1202,20 @@ fn context_paths(attempts: &[UnitAttempt]) -> Vec<String> {
     paths
 }
 
+/// A compact, computed view of what a unit did, written next to the raw steps so
+/// a run can be judged without post-processing the JSON.
+///
+/// Counts are taken from the recorded steps (including the `text`, `truncated`,
+/// `transport` and `compact` pseudo-steps), tokens and cost from the usage each
+/// step carries.
+///
+/// Every attempt holds the steps recorded around it — a submission carries the
+/// whole prefix, an abort attempt only the tail — so the same round may appear
+/// in more than one attempt. The steps are folded by step number first;
+/// otherwise a unit with five attempts would report its early rounds five
+/// times. The same fold is what makes `tokens` truthful: the usage lives on the
+/// rounds, not on the attempt, so summing the attempts would report a paid-for
+/// run as zero tokens.
 fn round_summary(attempts: &[UnitAttempt]) -> Value {
     let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
     for attempt in attempts {
@@ -2743,7 +2758,7 @@ mod tests {
         // run record both have to say so, otherwise a later comparison cannot
         // tell the two behaviours apart.
         assert_eq!(lines[0]["context_bytes"], 0);
-        assert_eq!(lines[0]["context_reads"], 0);
+        assert_eq!(lines[0]["context_rounds"], 0);
         assert_eq!(lines[0]["context_read_paths"], json!([]));
         assert!(lines[0]["context_tokens"].as_u64().unwrap() > 0);
 
@@ -3101,6 +3116,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status["summary"]["context_rounds"], 1);
+    }
+
+    /// The reach set is not a licence to open anything: a file the size guard
+    /// dropped from the selected set must not become reachable just because it
+    /// is not part of the diff. Before the guard, the diff reach set was
+    /// "everything tracked", so a huge untouched file was read whole.
+    #[tokio::test]
+    async fn a_diff_run_cannot_read_an_untouched_file_above_the_size_guard() {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        // A caller the diff does not name, larger than the size guard.
+        std::fs::write(repo.path().join("huge.py"), "x".repeat(200_001)).unwrap();
+        git(&["add", "huge.py"]);
+        git(&["commit", "-q", "-m", "add an untouched caller"]);
+        git(&["tag", "before"]);
+        let payment = repo.path().join("payment.py");
+        std::fs::write(
+            &payment,
+            include_str!("../tests/fixtures/source/payment.py").replace(
+                "        db.commit()\n    except Exception:\n        pass",
+                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
+            ),
+        )
+        .unwrap();
+        git(&["add", "payment.py"]);
+        git(&["commit", "-q", "-m", "touch the commit call"]);
+
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![
+            Ok(read_round("payment.py", 14, 21)),
+            // The guard should have kept this file out of the reach set.
+            Ok(read_round("huge.py", 1, 4)),
+            Ok(tool_round(
+                crate::providers::TOOL_NAME,
+                json!({"findings": []}),
+            )),
+        ]);
+        let options = ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "before".into(),
+                head: "HEAD".into(),
+            },
+            ..test_options(repo.path(), output.path())
+        };
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.findings, 0);
+        let joined = provider.tool_results().join("\n");
+        assert!(
+            joined.contains("huge.py is neither part of this unit nor a file of this review"),
+            "{joined}"
+        );
     }
 
     /// A repository-scoped search is a locate step, not a read: a model that

@@ -403,8 +403,9 @@ or score them with the error-handling contract.
 `reliability-v2`, `all-v2`) and the hashes of the prompt, schema and policy that
 were actually used. The id moved to `-v2` with the caller-context protocol: a
 v1 run could not read a caller, so a v2 finding set must never be compared with
-a v1 one as if only the model had changed. `--scope` is available on `review diff`, `review repo`,
-`validate`, `score`, `baseline create`, `policy` and `gym`; `gym score`
+a v1 one as if only the model had changed. `--scope` is available on
+`review diff`, `review repo`, `validate`, `score`, `baseline create`, `policy`
+and `gym`; `gym score`
 defaults to `all` because an existing report may contain either vocabulary.
 
 Errwise is language-independent: it reviews UTF-8 source text and does not need
@@ -703,7 +704,7 @@ selected for the run supplies the system prompt, the submission schema and the
 built-in policy; validation, repair, priorities and exit codes work the same
 way in every scope. Reach and cost are bounded, but a unit is not sealed: an
 error-handling verdict often depends on the caller, so `read_file` and
-`search --scope repo` also reach the other files of the run. The reviewed unit
+`search` with `scope: "repo"` also reach the other files of the run. The reviewed unit
 stays the *reportable* scope — a finding has to sit on a line under review, a
 caller line can only be cited as further evidence — and caller context has its
 own 1 MiB budget that the unit's own 2 MiB is never charged for. Beyond that,
