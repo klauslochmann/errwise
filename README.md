@@ -9,12 +9,15 @@ and evidence, while a versioned policy assigns P0–P3 in deterministic Rust
 code. Results are written as Markdown, JSON and SARIF, with CI-friendly exit
 codes. GitHub Copilot and MCP are not required.
 
-> **Early technical preview:** v0.2.0 is the second release. The CLI is the
+> **Early technical preview:** v0.3.0 is the third release. The CLI is the
 > product; the GitHub Action is a thin wrapper around the released binary.
 >
-> **Version note:** scope profiles, the gym, the health check and the tool-using
-> review loop are part of v0.2.0. `v0.1.0` predates them and its CLI and action do not accept
-> `--scope`; pin `v0.2.0` or build from source from a checkout of this revision.
+> **Version note:** scope profiles, the gym, the health check, the tool-using
+> review loop, the caller-context protocol and the literal search contract are
+> part of v0.3.0. `v0.2.0` predates caller context and the `error-handling-v3`
+> search wording; `v0.1.0` predates the scopes and the review loop and its CLI
+> and action do not accept `--scope`. Pin `v0.3.0` or build from source from a
+> checkout of this revision.
 
 ## What a finding looks like
 
@@ -629,7 +632,7 @@ runs a review and exposes its exit code. A workflow example is in
 [`.github/workflows/review-example.yml`](.github/workflows/review-example.yml):
 
 ```yaml
-      - uses: klauslochmann/errwise@v0.2.0
+      - uses: klauslochmann/errwise@v0.3.0
         with:
           mode: diff
           base: ${{ github.event.pull_request.base.sha }}
@@ -645,9 +648,9 @@ The action also accepts `scope` (`error-handling`, `reliability`, `all`) and
 and built-in policy. `errwise-version` defaults to `latest`; pin a tag for
 reproducibility. SARIF upload to code scanning needs `security-events: write`.
 
-The snippet above is the pre-scope core, without `scope`. With `v0.2.0` the
-`scope` input is available, so the same step can select the prompt, schema and
-built-in policy directly instead of passing `--scope` on the CLI.
+The snippet above is the pre-scope core, without `scope`. With `v0.2.0` and
+later the `scope` input is available, so the same step can select the prompt,
+schema and built-in policy directly instead of passing `--scope` on the CLI.
 
 ## Privacy, cost and scope
 

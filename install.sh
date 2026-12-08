@@ -5,7 +5,7 @@
 # Downloads the static (musl) binary for this machine from the latest GitHub
 # release, verifies its SHA-256 and installs it. No root, no system libraries.
 #
-# Env: ERRWISE_VERSION    release tag to install (default: latest, e.g. v0.2.0)
+# Env: ERRWISE_VERSION    release tag to install (default: latest, e.g. v0.3.0)
 #      ERRWISE_INSTALL_DIR  target directory (default: ~/.local/bin)
 set -eu
 
