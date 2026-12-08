@@ -25,6 +25,13 @@ not on unlabelled code. A genuine re-run against the new corpus scores 78
 defects and 52 twins. Do not compare a new run against the numbers below
 without also changing the corpus and the formula.
 
+That re-run has since happened, and it is written up in
+[gym.md](gym.md#second-measurement-the-hardened-corpus-2026-12-08). On the
+hardened corpus the ordering reverses: `gpt-6-sol` leads by nine defect cases
+where it trails by one below. Read the two documents together — the earlier
+"luna is slightly ahead" reading does not survive the second run, and the second
+run is one sample as well.
+
 
 | | `openai/gpt-6-sol` | `openai/gpt-6-luna` |
 |---|---|---|

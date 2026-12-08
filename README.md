@@ -333,7 +333,8 @@ multi-line, cross-function and cross-file cases; when comparing models, read the
 per-pattern results first — a pooled recall is dominated by whichever pattern
 has the most cases. A first two-model run on the bundled corpus — `gpt-6-sol`
 and `gpt-6-luna`, one run each, with the cost, token and miss data — is written
-up in [docs/gym-sol-luna.md](docs/gym-sol-luna.md).
+up in [docs/gym-sol-luna.md](docs/gym-sol-luna.md), with a second run on the
+hardened corpus in [docs/gym.md](docs/gym.md#second-measurement-the-hardened-corpus-2026-12-08).
 
 ## What Errwise detects
 
