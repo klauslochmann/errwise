@@ -158,7 +158,8 @@ errwise review repo \
 
 Exit codes:
 
-- `0`: completed, no blocking finding,
+- `0`: completed, no blocking finding (a hint that missed the run quorum does
+  not block),
 - `1`: at least one blocking finding,
 - `2`: technical or validation failure. A failed review is never reported as a
   clean pass.
@@ -168,7 +169,9 @@ Artifacts are written to `.errwise/` by default:
 - `review.md`: human-readable review,
 - `findings.raw.json`: validated observations without priorities,
 - `findings.scored.json`: priorities, matched rules and explanations,
-- `findings.jsonl`: one flat scored finding per line,
+- `findings.jsonl`: one flat scored finding per line; a multi-run review adds
+  `runs_seen`, `runs_total`, `runs_required`, `agreement_quorum` and
+  `advisory`,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
   hashes, the provider endpoint and the names of extra headers, plus
@@ -522,6 +525,30 @@ Deduplication modes:
 - `--dedup off`: keep every run's findings.
 
 If LLM adjudication cannot be completed, Errwise falls back to `exact`.
+
+### Blocking needs agreement between runs
+
+A finding blocks only when the runs agree on it. A finding whose priority is in
+`--fail-on` (by default `P0,P1`) blocks only if it was reported by **more than
+half** of the completed runs. Anything below that is still reported, keeps its
+priority, and is marked as a hint: `review.md` prints `advisory, not blocking`,
+`findings.jsonl` carries `advisory: true`, and SARIF raises it as a `warning`
+instead of an `error`. A hint never changes the exit code.
+
+| runs completed | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| runs that must report it | 1 | 2 | 2 | 3 | 3 |
+
+The gate needs a deduplicated union, so it is disabled under `--dedup off`,
+which keeps every run's findings separate; `run.json` says so. A pair the
+dedup adjudicated as `unsure` counts towards agreement without merging the
+findings. A failed run carries no findings and is not in the denominator, so
+the quorum rests on the completed runs; `run.json` and stderr warn when a run
+fails, because fewer completed runs lower the bar. `findings.jsonl` records
+`runs_seen`, `runs_total`, `runs_required`,
+`agreement_quorum` and `advisory` per finding, and `run.json` carries the
+`agreement` summary. With `--runs 1` there is no quorum question and a finding
+blocks on its priority as before.
 
 Use `--provider-slug` to pin an OpenRouter upstream. `--temperature` is omitted
 unless you set it, so the provider default applies. `run.json` records the

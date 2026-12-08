@@ -306,6 +306,28 @@ pub struct ReviewInput {
     pub findings: Vec<Finding>,
 }
 
+/// How many of the independent runs reported a finding, and whether that is
+/// enough to let it block.
+///
+/// Set only in multi-run reviews. `None` means a single run or a re-scoring
+/// pass, where the agreement question does not arise and a finding blocks on
+/// its priority alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agreement {
+    /// Completed runs that reported this finding, directly or through an
+    /// adjudicated pair the dedup could not merge.
+    pub runs_seen: usize,
+    /// Completed runs, the denominator of the quorum.
+    pub runs_total: usize,
+    /// `runs_total / 2 + 1`: the smallest `runs_seen` that blocks.
+    pub required: usize,
+    /// `runs_seen * 2 > runs_total`, a strict majority.
+    pub quorum: bool,
+    /// The priority is in `fail_on` but the quorum is not met. The finding is
+    /// reported, keeps its priority, and does not block.
+    pub advisory: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredFinding {
     pub fingerprint: String,
@@ -325,6 +347,28 @@ pub struct ScoredFinding {
     pub suggestion: Option<String>,
     pub evidence: Vec<Evidence>,
     pub confidence: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreement: Option<Agreement>,
+}
+
+impl ScoredFinding {
+    /// Whether this single finding blocks under the given gate. A finding with
+    /// no agreement record (single run, `score`, `gym`) blocks on priority and
+    /// baseline alone, as before the agreement gate existed.
+    pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
+        if !fail_on.contains(&self.priority) {
+            return false;
+        }
+        if baseline_aware
+            && !matches!(
+                self.baseline_status,
+                BaselineStatus::New | BaselineStatus::Changed
+            )
+        {
+            return false;
+        }
+        self.agreement.as_ref().is_none_or(|a| a.quorum)
+    }
 }
 
 fn default_new() -> BaselineStatus {
@@ -375,18 +419,9 @@ impl ScoredReport {
     }
 
     pub fn blocks(&self, fail_on: &[Priority], baseline_aware: bool) -> bool {
-        self.findings.iter().any(|finding| {
-            if !fail_on.contains(&finding.priority) {
-                return false;
-            }
-            if !baseline_aware {
-                return true;
-            }
-            matches!(
-                finding.baseline_status,
-                BaselineStatus::New | BaselineStatus::Changed
-            )
-        })
+        self.findings
+            .iter()
+            .any(|finding| finding.blocks(fail_on, baseline_aware))
     }
 }
 

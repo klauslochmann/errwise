@@ -29,9 +29,17 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
         .findings
         .iter()
         .map(|finding| {
+            let advisory = finding.agreement.is_some_and(|a| a.advisory);
+            // An advisory P0/P1 is reported but must not look like a hard
+            // failure to a code-scanning consumer.
+            let level = if advisory {
+                "warning"
+            } else {
+                finding.priority.sarif_level()
+            };
             json!({
                 "ruleId": finding.pattern_id.as_str(),
-                "level": finding.priority.sarif_level(),
+                "level": level,
                 "message": {
                     "text": format!("{}: {}", finding.priority, finding.message)
                 },
@@ -55,7 +63,14 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                     "baselineStatus": finding.baseline_status.as_str(),
                     "unverified": finding.unverified,
                     "facts": finding.facts_used,
-                    "confidence": finding.confidence
+                    "confidence": finding.confidence,
+                    "advisory": advisory,
+                    "agreement": finding.agreement.map(|a| json!({
+                        "runsSeen": a.runs_seen,
+                        "runsTotal": a.runs_total,
+                        "required": a.required,
+                        "quorum": a.quorum
+                    }))
                 }
             })
         })
