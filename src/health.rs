@@ -29,7 +29,7 @@ use crate::hash::sha256_hex;
 use crate::model::ProviderKind;
 use crate::providers::{
     endpoint_record, extra_headers, insecure_tls, make_provider, ProviderEndpoint, SamplingOptions,
-    INSECURE_TLS_ENV,
+    SendError, INSECURE_TLS_ENV,
 };
 
 /// The default deadline for the health call. Far below the review deadline of
@@ -114,6 +114,9 @@ pub enum FailureKind {
     InvalidToolArguments,
     /// The provider stopped on the output budget.
     Truncated,
+    /// The response body crossed errwise's in-memory cap before it could be
+    /// parsed: the endpoint answered with more than errwise will buffer.
+    ResponseTooLarge,
 }
 
 impl FailureKind {
@@ -133,6 +136,7 @@ impl FailureKind {
             Self::MissingToolCall => "missing_tool_call",
             Self::InvalidToolArguments => "invalid_tool_arguments",
             Self::Truncated => "truncated",
+            Self::ResponseTooLarge => "response_too_large",
         }
     }
 }
@@ -268,12 +272,18 @@ fn describe_key(env_var: &str, key: Option<&str>) -> ApiKeyReport {
 /// Classify a transport failure. The order matters: `reqwest` sets `is_timeout`
 /// on the timeout error and also reports a source, so the timeout test comes
 /// first.
-fn classify_transport(error: &reqwest::Error) -> FailureKind {
-    classify_transport_parts(
-        error.is_timeout(),
-        error.is_connect(),
-        &format!("{error:?}").to_lowercase(),
-    )
+fn classify_transport(error: &SendError) -> FailureKind {
+    match error {
+        // A body past the cap is not a transport failure at all: the endpoint
+        // answered, it just answered with more than errwise will buffer. It gets
+        // its own kind so the report names the real cause.
+        SendError::TooLarge { .. } => FailureKind::ResponseTooLarge,
+        SendError::Transport(inner) => classify_transport_parts(
+            inner.is_timeout(),
+            inner.is_connect(),
+            &format!("{inner:?}").to_lowercase(),
+        ),
+    }
 }
 
 /// The decision, without a `reqwest::Error` to build one from. Split out because
@@ -397,6 +407,18 @@ fn next_steps(kind: FailureKind, env_var: &str, endpoint: &ProviderEndpoint) -> 
             steps.push(
                 "the probe sends max_tokens 32, so a model that spends its budget on reasoning \
                  arrives without a tool call; a review sends no such cap"
+                    .into(),
+            );
+        }
+        FailureKind::ResponseTooLarge => {
+            steps.push(
+                "the endpoint answered with a body past errwise's in-memory cap; this is not a \
+                 normal chat-completions response"
+                    .into(),
+            );
+            steps.push(
+                "check that ERRWISE_ENDPOINT points at the chat-completions route and not at a \
+                 file host or an unauthenticated proxy that streams something else"
                     .into(),
             );
         }
@@ -971,6 +993,7 @@ mod tests {
             FailureKind::MissingToolCall,
             FailureKind::InvalidToolArguments,
             FailureKind::Truncated,
+            FailureKind::ResponseTooLarge,
         ] {
             let steps = next_steps(kind, "OPENAI_API_KEY", &endpoint);
             assert!(!steps.is_empty(), "{} has no advice", kind.as_str());

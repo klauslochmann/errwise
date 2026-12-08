@@ -391,7 +391,12 @@ impl<'a> Reviewer<'a> {
                     findings: 0,
                     duration_ms: started.elapsed().as_millis(),
                 };
-                let _ = write_json(&error_path, &report);
+                if let Err(write_error) = write_json(&error_path, &report) {
+                    eprintln!(
+                        "errwise: warning: cannot write {}: {write_error:#}",
+                        error_path.display()
+                    );
+                }
             }
             let progress_path = options.output_dir.join("progress.json");
             let mut progress = std::fs::read_to_string(&progress_path)
@@ -417,7 +422,12 @@ impl<'a> Reviewer<'a> {
             progress.status = "error".into();
             progress.error = Some(format!("{error:#}"));
             progress.duration_ms = started.elapsed().as_millis();
-            let _ = write_json(&progress_path, &progress);
+            if let Err(write_error) = write_json(&progress_path, &progress) {
+                eprintln!(
+                    "errwise: warning: cannot write {}: {write_error:#}",
+                    progress_path.display()
+                );
+            }
         }
         result
     }
@@ -1040,6 +1050,7 @@ fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::MissingToolCall => "missing_tool_call",
         ProviderErrorKind::InvalidToolArguments => "invalid_tool_arguments",
         ProviderErrorKind::Truncated => "truncated",
+        ProviderErrorKind::ResponseTooLarge => "response_too_large",
     }
 }
 

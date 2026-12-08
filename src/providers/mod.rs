@@ -38,6 +38,78 @@ pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schem
 pub const SEARCH_SCHEMA: &str = include_str!("../../schemas/search.schema.json");
 const MAX_ERROR_TEXT_CHARS: usize = 262_144;
 
+/// The largest provider response body errwise will buffer.
+///
+/// A chat completion is a few kilobytes; a reasoning model with a large tool
+/// call reaches a few hundred kilobytes. Anything near this bound is a
+/// misbehaving or hostile endpoint, and buffering it unbounded would let the
+/// process be killed by an OOM before it could report why the call failed. The
+/// read is aborted the moment the cap is crossed, so at most one chunk over the
+/// limit is ever held.
+pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Why [`OpenAiCompatible::send`] produced no usable response.
+///
+/// The body cap is noticed while reading the stream, and `reqwest::Error` has no
+/// public constructor, so the cap violation cannot be shaped as one. This type
+/// carries either a transport failure or the cap violation, so the two callers
+/// can translate it the way they need: the health check keeps the underlying
+/// `reqwest::Error` for its DNS/TLS classification, and the review path turns a
+/// cap violation into [`ProviderErrorKind::ResponseTooLarge`].
+#[derive(Debug)]
+pub enum SendError {
+    /// The request never produced a usable response: connect, TLS, the
+    /// connection broke mid-body, or the deadline passed.
+    Transport(reqwest::Error),
+    /// The body crossed [`MAX_RESPONSE_BYTES`] and the read was stopped.
+    TooLarge { limit: usize, received: usize },
+}
+
+impl SendError {
+    /// Whether the underlying transport failure was a deadline. A cap violation
+    /// is never a timeout.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Transport(error) if error.is_timeout())
+    }
+
+    /// Whether the transport failed while establishing the connection.
+    pub fn is_connect(&self) -> bool {
+        matches!(self, Self::Transport(error) if error.is_connect())
+    }
+
+    /// The transport failure, when there was one. `None` for a cap violation,
+    /// which is not a transport problem.
+    pub fn transport(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::TooLarge { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // The transport text is reported verbatim, exactly as a bare
+            // `reqwest::Error` was before, so live-log lines do not change.
+            Self::Transport(error) => write!(f, "{error}"),
+            Self::TooLarge { limit, received } => write!(
+                f,
+                "response body exceeded the {limit}-byte cap ({received} bytes read before the read was stopped)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::TooLarge { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub payload: Value,
@@ -144,6 +216,11 @@ pub enum ProviderErrorKind {
     /// truncation. Kept distinct so the loop can react (shrink the conversation
     /// or raise the budget) instead of replaying the same doomed request.
     Truncated,
+    /// The response body exceeded the in-memory cap before it could be parsed.
+    /// Distinct from `Transport` because retrying would download the same
+    /// oversized body again, and from `InvalidJson` because the body is not
+    /// malformed — it is simply larger than errwise will buffer.
+    ResponseTooLarge,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,6 +370,26 @@ impl ProviderError {
             response_text: None,
             usage: response.get("usage").cloned().map(Box::new),
             metadata: Some(Box::new(ResponseMetadata::from_response(response))),
+            request_body: None,
+        }
+    }
+
+    /// The response body grew past the in-memory cap and errwise stopped
+    /// reading. Kept distinct from `Transport` (retrying would re-download the
+    /// same oversized body) and from `InvalidJson` (the body is not wrong, it is
+    /// simply too big to buffer): a memory bound is not a transport glitch.
+    pub fn response_too_large(limit: usize, received: usize) -> Self {
+        Self {
+            kind: ProviderErrorKind::ResponseTooLarge,
+            message: format!(
+                "provider response exceeded the {limit}-byte cap ({received} bytes read); \
+                 refusing to buffer it, so the body was not parsed"
+            ),
+            http_status: None,
+            response: None,
+            response_text: None,
+            usage: None,
+            metadata: None,
             request_body: None,
         }
     }
