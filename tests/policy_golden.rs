@@ -183,30 +183,128 @@ fn no_error_handling_pattern_falls_through_to_the_default() {
 }
 
 #[test]
-fn the_reliability_policy_is_untouched_by_the_middle_band() {
-    // The reliability profile has no EH patterns, so the middle band does not
-    // belong there and must not appear.
+fn the_reliability_policy_carries_only_its_own_middle_band() {
+    // The reliability profile has no EH patterns, so eh-r11 does not belong
+    // there and must not appear — but its RE counterpart eh-r12 does, and it
+    // is what closes the same gap for RE13..RE16.
     let policy = Policy::from_yaml(RELIABILITY_POLICY).unwrap();
     assert!(policy.rules.iter().all(|rule| rule.id != "eh-r11"));
-    // An RE pattern with a concrete effect still goes through eh-r99, not the
-    // middle band.
+    assert!(policy.rules.iter().any(|rule| rule.id == "eh-r12"));
+
+    // A concrete RE defect without the material gates is now blocking P1.
     let input = reliability_input(
         "RE15",
         serde_json::json!({"failure_effect": "hang", "blast_radius": "request"}),
     );
     let report = policy.score(&input);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r12"));
+    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+
+    // The weakest effect still stays with the catch-all.
+    let degraded = reliability_input(
+        "RE15",
+        serde_json::json!({"failure_effect": "degraded_only", "blast_radius": "request"}),
+    );
+    let report = policy.score(&degraded);
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
     assert_eq!(report.findings[0].priority, Priority::P2);
 }
 
 #[test]
-fn the_combined_policy_carries_the_middle_band_and_a_new_version() {
+fn the_reliability_middle_band_never_preempts_a_specific_rule() {
+    let policy = Policy::from_yaml(RELIABILITY_POLICY).unwrap();
+    // A material case still reaches its specific rule: eh-r09 for a
+    // service-wide RE15, eh-r08 for a networked RE14, eh-r07 for a money RE13.
+    for (pattern, facts, rule) in [
+        (
+            "RE15",
+            serde_json::json!({"failure_effect": "hang", "blast_radius": "service"}),
+            "eh-r09",
+        ),
+        (
+            "RE14",
+            serde_json::json!({"failure_effect": "hang", "failure_point": "network", "blast_radius": "service"}),
+            "eh-r08",
+        ),
+        (
+            "RE13",
+            serde_json::json!({"failure_effect": "silent_wrong_persisted", "data_class": "money"}),
+            "eh-r07",
+        ),
+    ] {
+        let report = policy.score(&reliability_input(pattern, facts));
+        assert_eq!(
+            report.findings[0].matched_rule.as_deref(),
+            Some(rule),
+            "{pattern} should still reach {rule}"
+        );
+    }
+}
+
+#[test]
+fn the_reliability_band_agrees_between_the_reliability_and_all_policies() {
+    // The two policies share eh-r07..eh-r10 and eh-r12. For any RE input the
+    // reliability profile and the combined profile must reach the same rule,
+    // otherwise a finding's priority would depend on which scope ran.
+    let reliability = Policy::from_yaml(RELIABILITY_POLICY).unwrap();
+    let combined = Policy::from_yaml(ALL_POLICY).unwrap();
+    for pattern in ["RE13", "RE14", "RE15", "RE16"] {
+        for effect in [
+            "crash",
+            "hang",
+            "silent_wrong_value",
+            "data_loss",
+            "partial_write",
+            "degraded_only",
+            "unknown",
+        ] {
+            for (blast, data, point) in [
+                ("request", "none", "io"),
+                ("service", "money", "network"),
+                ("process", "unknown", "none_observable"),
+            ] {
+                let facts = serde_json::json!({
+                    "failure_effect": effect,
+                    "blast_radius": blast,
+                    "data_class": data,
+                    "failure_point": point,
+                });
+                let a = reliability.score(&reliability_input(pattern, facts.clone()));
+                let b = combined.score(&reliability_input(pattern, facts.clone()));
+                assert_eq!(
+                    (
+                        a.findings[0].matched_rule.as_deref(),
+                        a.findings[0].priority
+                    ),
+                    (
+                        b.findings[0].matched_rule.as_deref(),
+                        b.findings[0].priority
+                    ),
+                    "{pattern}/{effect}/{blast}/{data}/{point} differs between profiles"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_combined_policy_carries_both_middle_bands_and_a_new_version() {
     let policy = Policy::from_yaml(ALL_POLICY).unwrap();
-    assert_eq!(policy.version, "0.3.0");
+    assert_eq!(policy.version, "0.4.0");
     assert!(policy.rules.iter().any(|rule| rule.id == "eh-r11"));
+    assert!(policy.rules.iter().any(|rule| rule.id == "eh-r12"));
     let input = middle_band_input("EH01", "crash", "neither", "unknown");
     let report = policy.score(&input);
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r11"));
+    // And the RE band works in the combined profile too.
+    let re = reliability_input(
+        "RE14",
+        serde_json::json!({"failure_effect": "hang", "failure_point": "io", "blast_radius": "request"}),
+    );
+    let report = policy.score(&re);
+    assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r12"));
+    assert_eq!(report.findings[0].priority, Priority::P1);
 }
 
 /// A finding whose facts satisfy no P0 rule and no downgrade rule, so only the

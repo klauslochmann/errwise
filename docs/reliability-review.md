@@ -120,20 +120,31 @@ IDs.
 ## Policy treatment
 
 The pattern is not a severity. The rules live in the `reliability` scope
-(policy `reliability` v0.1.0, RE rules only) and in the `all` scope (policy
-`error-handling-and-reliability` v0.3.0, both vocabularies):
+(policy `reliability` v0.2.0, RE rules only) and in the `all` scope (policy
+`error-handling-and-reliability` v0.4.0, both vocabularies):
 
 | Rule | Pattern | P1 only when | Otherwise |
 |---|---|---|---|
-| `eh-r07` | RE13 | `data_class` is money or business_critical | deterministic P2 |
-| `eh-r08` | RE14 | failure point is network and blast radius is service/system | deterministic P2 |
-| `eh-r09` | RE15 | blast radius is service/system | deterministic P2 |
-| `eh-r10` | RE16 | material failure effect and money/business-critical data | deterministic P2 |
+| `eh-r07` | RE13 | `data_class` is money or business_critical | `eh-r12` |
+| `eh-r08` | RE14 | failure point is network and blast radius is service/system | `eh-r12` |
+| `eh-r09` | RE15 | blast radius is service/system | `eh-r12` |
+| `eh-r10` | RE16 | material failure effect and money/business-critical data | `eh-r12` |
+| `eh-r12` | RE13–RE16 | a concrete failure effect (crash, hang, silent wrong value or persisted value, data loss, partial write, auth bypass, leak) | deterministic P2 |
 
 The model supplies the facts; the policy decides. An unknown decisive fact
-uses the existing unverified downgrade path. A reliability finding with no
-material-impact facts stays P2 instead of being promoted because it sounds
-serious.
+uses the existing unverified downgrade path.
+
+`eh-r12` is the RE middle band. `eh-r07`–`eh-r10` gate on money or
+business-critical data and on a service/system blast radius; those gates are
+cut for a networked service and a local tool never satisfies them, so a
+concrete reliability defect without material-impact evidence previously
+matched no rule and fell through to the catch-all as a non-blocking P2. It now
+grades P1 and blocks under the default `--fail-on P0,P1`. `degraded_only` and
+`unknown` are excluded: the first is the weakest effect and `eh-r06` grades it
+P3 when the path is tested and observed, the second is not evidence. The band
+sits after `eh-r07`–`eh-r10`, so a material case still reaches its specific
+rule, and it is identical in the `reliability` and `all` policies so a
+finding's priority does not depend on which scope ran.
 
 ## Measurement
 
