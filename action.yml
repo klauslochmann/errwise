@@ -81,7 +81,7 @@ inputs:
     required: false
     default: "30"
   errwise-version:
-    description: Release tag to install, for example v0.2.0
+    description: Release tag to install, for example v0.3.0
     required: false
     default: latest
   upload-sarif:
