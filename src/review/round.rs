@@ -30,7 +30,7 @@ use crate::providers::{
     extract_any_tool_call, ProviderError, ProviderErrorKind, ReviewProvider, LIST_FILES_TOOL_NAME,
     READ_FILE_TOOL_NAME, SEARCH_TOOL_NAME, TOOL_NAME,
 };
-use crate::scope::ReviewProfile;
+use crate::scope::ReviewPrompt;
 use crate::source::Source;
 use crate::validate::DiffScope;
 
@@ -95,7 +95,7 @@ pub(super) async fn submit_unit(
     max_repairs: usize,
     max_steps: usize,
     trace: Option<std::path::PathBuf>,
-    profile: &ReviewProfile,
+    prompt: &ReviewPrompt,
 ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
     if let Some(path) = &trace {
         if let Some(parent) = path.parent() {
@@ -124,14 +124,14 @@ pub(super) async fn submit_unit(
         soft_nudges: 0,
         transport_retries: 0,
         trace,
-        profile: *profile,
+        prompt: prompt.clone(),
         unit: unit.id,
         last_round: std::time::Instant::now(),
     };
     // The conversation starts with the inventory, not with the source. Every
     // round after that is appended as it happens.
     let mut messages = vec![
-        json!({"role": "system", "content": profile.prompt}),
+        json!({"role": "system", "content": prompt.text}),
         json!({"role": "user", "content": unit.inventory}),
     ];
 
@@ -204,10 +204,11 @@ struct State {
     trace: Option<std::path::PathBuf>,
     /// Which unit this state belongs to, for the round trace.
     unit: usize,
-    /// The scope this unit runs under. Copied into State so the round
-    /// functions can validate and call the provider with the same profile
-    /// without threading it through every signature.
-    profile: ReviewProfile,
+    /// The prompt and profile this unit runs under. Cloned into State so the
+    /// round functions can validate and call the provider with the same prompt
+    /// without threading it through every signature. The prompt carries the
+    /// built-in text plus any user extension, so this is what was really sent.
+    prompt: ReviewPrompt,
     /// When the previous round was recorded, for the per-round duration.
     last_round: std::time::Instant,
 }
@@ -442,7 +443,7 @@ async fn run_round(
     state.last_new_lines = 0;
 
     let completion = match provider
-        .review_round_with_profile(messages, &state.profile)
+        .review_round_with_profile(messages, &state.prompt.profile)
         .await
     {
         Ok(completion) => completion,
@@ -962,7 +963,7 @@ fn submission_round(
         &arguments,
         source,
         diff_scope,
-        state.profile.schema,
+        state.prompt.profile.schema,
     ));
     let outcome = if errors.is_empty() {
         "valid"
@@ -1733,7 +1734,9 @@ mod tests {
     #[test]
     fn compaction_elides_old_results_but_keeps_the_recent_ones() {
         let mut state = State {
-            profile: crate::scope::ReviewScope::default().profile(),
+            prompt: crate::scope::ReviewPrompt::builtin(
+                crate::scope::ReviewScope::default().profile(),
+            ),
             attempts: Vec::new(),
             usage: Vec::new(),
             models: Vec::new(),
@@ -1806,7 +1809,9 @@ mod tests {
     #[test]
     fn a_stall_is_nudged_once_and_then_fails() {
         let mut state = State {
-            profile: crate::scope::ReviewScope::default().profile(),
+            prompt: crate::scope::ReviewPrompt::builtin(
+                crate::scope::ReviewScope::default().profile(),
+            ),
             attempts: Vec::new(),
             usage: Vec::new(),
             models: Vec::new(),

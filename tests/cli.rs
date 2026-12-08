@@ -571,6 +571,77 @@ fn endpoint_override_and_extra_headers_reach_the_provider() {
 }
 
 #[test]
+fn the_prompt_extension_reaches_the_provider_in_the_system_message() {
+    // The whole point of the feature: the user's text has to arrive at the
+    // provider, in the system message, after the built-in prompt. A unit test
+    // over the join cannot prove that; this reads the real HTTP request.
+    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let rules_dir = tempfile::tempdir().unwrap();
+    let rules = rules_dir.path().join("rules.md");
+    let marker = "EXTENSION-MARKER-RustErrorEnum";
+    std::fs::write(
+        &rules,
+        format!("{marker}: report a non-exhaustive match as EH05."),
+    )
+    .unwrap();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--extend-prompt",
+            rules.to_str().unwrap(),
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.code().is_some() || !output.status.success(),
+        "expected the mock run to finish, stdout:\n{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        request.contains(marker),
+        "the extension never reached the provider:\n{request}"
+    );
+    // The built-in prompt is still there, and it comes first: an extension
+    // adds rules, it cannot replace the vocabulary or the evidence contract.
+    let builtin_marker = "EH01..EH12 only";
+    assert!(
+        request.contains(builtin_marker),
+        "the built-in prompt was dropped:\n{request}"
+    );
+    let builtin_at = request.find(builtin_marker).unwrap();
+    let extension_at = request.find(marker).unwrap();
+    assert!(
+        builtin_at < extension_at,
+        "the extension must be appended after the built-in prompt"
+    );
+    // And the run record agrees about which prompt generation this was.
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(run["prompt_id"], "error-handling-v1+ext");
+    assert!(run["prompt_extension"]["sha256"].is_string());
+}
+
+#[test]
 fn an_authorization_header_from_the_environment_replaces_the_bearer_token() {
     let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
@@ -1524,6 +1595,109 @@ fn a_rejected_request_is_dumped_with_its_error_body() {
     // The dump of the *request* is what makes the error actionable: the tool
     // definition it names is right there.
     assert!(request.contains("\"required\": ["), "{request}");
+}
+
+#[test]
+fn a_missing_prompt_extension_fails_before_any_request() {
+    // The run must refuse rather than review without the rules the user asked
+    // for. `--extend-prompt` is validated before the provider is called, so the
+    // error arrives without a network round trip and the exit code is 2.
+    let repo = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "errwise@example.invalid"]);
+    run_git(&["config", "user.name", "Errwise Test"]);
+    std::fs::write(repo.path().join("a.py"), "def f():\n    pass\n").unwrap();
+    run_git(&["add", "a.py"]);
+    run_git(&["commit", "-q", "-m", "fixture"]);
+
+    let missing = repo.path().join("no-such-rules.md");
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--model",
+            "test/model",
+            "--extend-prompt",
+            missing.to_str().unwrap(),
+            "--output",
+            repo.path().join("out").to_str().unwrap(),
+        ])
+        .env("OPENAI_API_KEY", "not-used")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("read prompt extension"),
+        "unexpected stderr: {stderr}"
+    );
+    // The check runs before the run announces itself and before any output
+    // directory is created, so a typo in the path costs nothing.
+    assert!(
+        !repo.path().join("out").exists(),
+        "the output directory must not be created for an invalid extension"
+    );
+    assert!(
+        !stderr.contains("run 1/"),
+        "the extension must be validated before the first run starts: {stderr}"
+    );
+}
+
+#[test]
+fn an_empty_prompt_extension_is_refused() {
+    let repo = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "errwise@example.invalid"]);
+    run_git(&["config", "user.name", "Errwise Test"]);
+    std::fs::write(repo.path().join("a.py"), "def f():\n    pass\n").unwrap();
+    run_git(&["add", "a.py"]);
+    run_git(&["commit", "-q", "-m", "fixture"]);
+
+    // Whitespace only: a no-op extension is a mistake, not a silent success.
+    let empty = repo.path().join("rules.md");
+    std::fs::write(&empty, "  \n\n\t").unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--model",
+            "test/model",
+            "--extend-prompt",
+            empty.to_str().unwrap(),
+            "--output",
+            repo.path().join("out").to_str().unwrap(),
+        ])
+        .env("OPENAI_API_KEY", "not-used")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("is empty"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// A local server that answers every request with one error status. The shared

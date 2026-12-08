@@ -545,6 +545,10 @@ pub struct GymRunOptions {
     pub cases_path: Option<PathBuf>,
     /// Scope to review and score. `None` uses the stable default.
     pub scope: Option<crate::scope::ReviewScope>,
+    /// Extra review rules appended after the built-in prompt. Set so a run can
+    /// measure whether a language-specific rule actually helps against the
+    /// known-answer corpus, rather than only being used in production.
+    pub extend_prompt: Option<PathBuf>,
     pub provider: crate::model::ProviderKind,
     pub model: String,
     pub temperature: Option<f64>,
@@ -573,6 +577,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         repo: options.repo_dir,
         mode: ReviewMode::Repo,
         scope: options.scope,
+        extend_prompt: options.extend_prompt,
         policy_path: None,
         output_dir: options.output_dir,
         baseline_path: None,

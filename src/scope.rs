@@ -9,10 +9,21 @@
 //! and policy. `reliability` is the independent RE13-RE16 profile. `all` keeps
 //! the combined experiment available, but is not the default.
 
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::model::PatternId;
+
+/// Largest prompt extension accepted, in bytes.
+///
+/// The built-in prompts are a few kilobytes. An extension is meant to add
+/// review rules, not to replace the prompt, so a file past this cap is almost
+/// certainly a mistake — a document, an archive, or the wrong path — and is
+/// refused rather than sent and paid for.
+pub const MAX_PROMPT_EXTENSION_BYTES: usize = 256 * 1024;
 
 pub const ERROR_HANDLING_PROMPT: &str = include_str!("../prompts/review.md");
 pub const RELIABILITY_PROMPT: &str = include_str!("../prompts/review-reliability.md");
@@ -154,6 +165,102 @@ impl ReviewProfile {
     }
 }
 
+/// The system prompt a run actually sends.
+///
+/// A run normally sends the built-in prompt of its scope verbatim. With
+/// `--extend-prompt` the user's text is appended after it, so
+/// language-specific or project-specific review rules can be added without
+/// forking the prompt file. The extension never replaces the built-in prompt:
+/// the pattern vocabulary, the evidence rules and the tool contract come first
+/// and stay in force, which is what makes an extended run comparable to a
+/// built-in one.
+#[derive(Debug, Clone)]
+pub struct ReviewPrompt {
+    /// The scope this prompt belongs to; carries schema, policy and patterns.
+    pub profile: ReviewProfile,
+    /// Exactly what goes into the system message: the built-in prompt, then the
+    /// extension when there is one. Byte-for-byte reproducible.
+    pub text: String,
+    /// Recorded in `run.json`. The built-in prompt id, plus `+ext` when the run
+    /// was extended, so the two generations are never confused.
+    pub id: String,
+    /// The extension file as given on the command line, for the run record.
+    pub extension_path: Option<PathBuf>,
+    /// Digest of the extension text alone. Two runs that differ only in their
+    /// extension share `agentic_prompt_sha256` nowhere, and this isolates the
+    /// user's contribution from the built-in prompt's.
+    pub extension_sha256: Option<String>,
+}
+
+impl ReviewPrompt {
+    /// The unextended prompt of a scope: what a run without `--extend-prompt`
+    /// sends.
+    pub fn builtin(profile: ReviewProfile) -> Self {
+        Self {
+            profile,
+            text: profile.prompt.to_string(),
+            id: profile.prompt_id.to_string(),
+            extension_path: None,
+            extension_sha256: None,
+        }
+    }
+
+    /// The prompt with a user extension appended, read from `path`.
+    ///
+    /// Fails rather than sending something surprising: a missing, unreadable,
+    /// empty or oversized file is an error, because a run that silently
+    /// reviewed without the rules the user asked for is worse than no run.
+    pub fn load(profile: ReviewProfile, extension: Option<&Path>) -> Result<Self> {
+        let Some(path) = extension else {
+            return Ok(Self::builtin(profile));
+        };
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("read prompt extension {}", path.display()))?;
+        if bytes.len() > MAX_PROMPT_EXTENSION_BYTES {
+            anyhow::bail!(
+                "prompt extension {} is {} bytes; the cap is {} bytes",
+                path.display(),
+                bytes.len(),
+                MAX_PROMPT_EXTENSION_BYTES
+            );
+        }
+        let extension = String::from_utf8(bytes)
+            .with_context(|| format!("prompt extension {} is not valid UTF-8", path.display()))?;
+        if extension.trim().is_empty() {
+            anyhow::bail!(
+                "prompt extension {} is empty; omit --extend-prompt instead",
+                path.display()
+            );
+        }
+        // Normalised join: the built-in prompt first, then the extension, so a
+        // missing or doubled trailing newline in either file cannot change the
+        // bytes a run sends for the same pair of files. The digest covers the
+        // normalised text for the same reason: two files that say the same
+        // thing must hash the same.
+        let builtin = profile.prompt.trim_end();
+        let extension = extension.trim_end();
+        let text = format!("{builtin}\n\n{extension}\n");
+        Ok(Self {
+            profile,
+            text,
+            id: format!("{}+ext", profile.prompt_id),
+            extension_path: Some(path.to_path_buf()),
+            extension_sha256: Some(format!(
+                "sha256:{}",
+                crate::hash::sha256_hex(extension.as_bytes())
+            )),
+        })
+    }
+
+    pub fn schema(&self) -> &'static str {
+        self.profile.schema
+    }
+
+    pub fn allows(&self, pattern: PatternId) -> bool {
+        self.profile.allows(pattern)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +314,96 @@ mod tests {
         assert!(!ReviewScope::Reliability.includes(PatternId::EH12));
         assert!(ReviewScope::All.includes(PatternId::EH07));
         assert!(ReviewScope::All.includes(PatternId::RE14));
+    }
+
+    fn write_temp(name: &str, text: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("errwise-scope-{}-{}", std::process::id(), name));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_unextended_prompt_is_exactly_the_builtin_one() {
+        let profile = ReviewScope::ErrorHandling.profile();
+        let prompt = ReviewPrompt::builtin(profile);
+        assert_eq!(prompt.text, profile.prompt);
+        assert_eq!(prompt.id, profile.prompt_id);
+        assert!(prompt.extension_path.is_none());
+        assert!(prompt.extension_sha256.is_none());
+        // A `None` path loads to the same thing as `builtin`.
+        let loaded = ReviewPrompt::load(profile, None).unwrap();
+        assert_eq!(loaded.text, prompt.text);
+        assert_eq!(loaded.id, prompt.id);
+    }
+
+    #[test]
+    fn an_extension_is_appended_after_the_builtin_prompt() {
+        let profile = ReviewScope::ErrorHandling.profile();
+        let path = write_temp(
+            "rules.md",
+            "Extra rule: Rust error enums must be exhaustive.",
+        );
+        let prompt = ReviewPrompt::load(profile, Some(&path)).unwrap();
+        // The built-in prompt still comes first and is intact.
+        assert!(prompt.text.starts_with(profile.prompt.trim_end()));
+        assert!(prompt.text.contains("EH01..EH12 only"));
+        // The extension is at the end, and the id marks the run as extended.
+        assert!(prompt
+            .text
+            .ends_with("Extra rule: Rust error enums must be exhaustive.\n"));
+        assert_eq!(prompt.id, "error-handling-v1+ext");
+        assert_eq!(prompt.extension_path.as_deref(), Some(path.as_path()));
+        assert!(prompt.extension_sha256.unwrap().starts_with("sha256:"));
+        if let Some(path) = prompt.extension_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn the_join_is_stable_across_trailing_whitespace() {
+        // A file with or without a trailing newline must produce the same bytes,
+        // otherwise the same rules would hash differently run to run.
+        let profile = ReviewScope::ErrorHandling.profile();
+        let a = write_temp("join-a.md", "Rule A.");
+        let b = write_temp("join-b.md", "Rule A.\n\n");
+        let pa = ReviewPrompt::load(profile, Some(&a)).unwrap();
+        let pb = ReviewPrompt::load(profile, Some(&b)).unwrap();
+        assert_eq!(pa.text, pb.text);
+        assert_eq!(pa.extension_sha256, pb.extension_sha256);
+        for path in [a, b] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn an_unusable_extension_is_refused_instead_of_ignored() {
+        let profile = ReviewScope::ErrorHandling.profile();
+        // Missing file.
+        let missing = std::env::temp_dir().join("errwise-does-not-exist-rules.md");
+        let _ = std::fs::remove_file(&missing);
+        let error = ReviewPrompt::load(profile, Some(&missing)).unwrap_err();
+        assert!(format!("{error:#}").contains("read prompt extension"));
+        // Empty file: a no-op extension is a mistake, not a silent success.
+        let empty = write_temp("empty.md", "   \n\n ");
+        let error = ReviewPrompt::load(profile, Some(&empty)).unwrap_err();
+        assert!(format!("{error:#}").contains("is empty"));
+        // Not UTF-8.
+        let dir = std::env::temp_dir().join(format!("errwise-scope-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("binary.md");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        let error = ReviewPrompt::load(profile, Some(&binary)).unwrap_err();
+        assert!(format!("{error:#}").contains("not valid UTF-8"));
+        // Oversized.
+        let huge = write_temp("huge.md", &"x".repeat(MAX_PROMPT_EXTENSION_BYTES + 1));
+        let error = ReviewPrompt::load(profile, Some(&huge)).unwrap_err();
+        assert!(format!("{error:#}").contains("the cap is"));
+        for path in [empty, binary, huge] {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

@@ -120,6 +120,10 @@ struct GymRunArgs {
     /// Review profile to run and score.
     #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
     scope: ReviewScope,
+    /// Extra review rules appended after the built-in prompt of the scope.
+    /// Use it to measure a language-specific rule against the corpus.
+    #[arg(long, value_name = "FILE")]
+    extend_prompt: Option<PathBuf>,
     /// Provider.
     #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
     provider: ProviderKind,
@@ -196,6 +200,15 @@ struct ReviewArgs {
     /// Selects prompt, submission schema and built-in policy together.
     #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
     scope: ReviewScope,
+    /// Extra review rules appended after the built-in prompt of the scope.
+    ///
+    /// The file's text is appended verbatim after the built-in prompt, which
+    /// stays in force: the pattern vocabulary, the evidence rules and the tool
+    /// contract cannot be replaced, only added to. Intended for
+    /// language-specific or project-specific review rules, for example naming
+    /// the idioms of a language the model keeps missing.
+    #[arg(long, value_name = "FILE")]
+    extend_prompt: Option<PathBuf>,
     /// Policy YAML; defaults to the built-in policy of the selected scope.
     #[arg(long)]
     policy: Option<PathBuf>,
@@ -412,6 +425,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 ),
                 ReviewCommand::Repo(args) => (ReviewMode::Repo, args),
             };
+            // Validate the prompt extension before anything else: a bad file
+            // must fail once, up front, and not after a multi-run has already
+            // announced itself and created output directories.
+            errwise::scope::ReviewPrompt::load(
+                args.scope.profile(),
+                args.extend_prompt.as_deref(),
+            )?;
             let sampling = errwise::providers::sampling_from_env(
                 args.provider,
                 args.temperature,
@@ -432,6 +452,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 repo: args.repo,
                 mode: review_mode,
                 scope: Some(args.scope),
+                extend_prompt: args.extend_prompt,
                 policy_path: args.policy,
                 output_dir: args.output.clone(),
                 baseline_path: args.baseline,
@@ -607,11 +628,18 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
             GymCommand::Run(args) => {
+                // Same rule as `review`: an unusable extension fails once, up
+                // front, before runs announce themselves or write artifacts.
+                errwise::scope::ReviewPrompt::load(
+                    args.scope.profile(),
+                    args.extend_prompt.as_deref(),
+                )?;
                 let report = errwise::gym::run(errwise::gym::GymRunOptions {
                     repo_dir: args.repo_dir,
                     output_dir: args.output.clone(),
                     cases_path: args.cases,
                     scope: Some(args.scope),
+                    extend_prompt: args.extend_prompt,
                     provider: args.provider,
                     model: args.model,
                     temperature: args.temperature,
