@@ -126,7 +126,35 @@ impl GitRepo {
         Ok(files)
     }
 
+    /// Read the blob at `revision:path`.
+    ///
+    /// Returns `Ok(None)` only when the path is genuinely absent from that
+    /// revision, or names a tree rather than a blob. Anything that makes `git`
+    /// itself fail — an unresolvable revision or a damaged object store — is an
+    /// error, because `git cat-file blob` reports those with the same non-zero
+    /// exit status as a missing path: the previous implementation mapped every
+    /// failure to `Ok(None)`, so a corrupt repository was indistinguishable
+    /// from a file that had been deleted. `git ls-tree` separates the two.
     pub fn blob(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let entry = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(["--literal-pathspecs", "ls-tree", revision, "--"])
+            .arg(path)
+            .output()
+            .with_context(|| format!("run git ls-tree {revision} -- {path}"))?;
+        if !entry.status.success() {
+            bail!(
+                "git ls-tree {revision} -- {path} failed: {}",
+                String::from_utf8_lossy(&entry.stderr).trim()
+            );
+        }
+        // "100644 blob <oid>\t<path>"; empty output means the path is absent.
+        let listing = String::from_utf8_lossy(&entry.stdout);
+        if listing.split_whitespace().nth(1) != Some("blob") {
+            return Ok(None);
+        }
+
         let spec = format!("{revision}:{path}");
         let output = Command::new("git")
             .arg("-C")
@@ -135,7 +163,10 @@ impl GitRepo {
             .output()
             .with_context(|| format!("run git cat-file blob {spec}"))?;
         if !output.status.success() {
-            return Ok(None);
+            bail!(
+                "git cat-file blob {spec} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         Ok(Some(output.stdout))
     }
@@ -161,9 +192,11 @@ impl GitRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    #[test]
-    fn discovers_a_repository() {
+    /// A repository with one committed file, plus a helper for running git in
+    /// it. `src/lib.rs` and `src/sub/deep.rs` are committed; nothing else is.
+    fn repo_with_sources() -> (TempDir, GitRepo) {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
             let status = Command::new("git")
@@ -177,10 +210,18 @@ mod tests {
         run(&["init", "-q"]);
         run(&["config", "user.email", "errwise@example.invalid"]);
         run(&["config", "user.name", "Errwise Test"]);
-        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
-        run(&["add", "a.txt"]);
+        std::fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/sub/deep.rs"), "pub fn g() {}\n").unwrap();
+        run(&["add", "src"]);
         run(&["commit", "-q", "-m", "initial"]);
         let repo = GitRepo::discover(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn discovers_a_repository() {
+        let (dir, repo) = repo_with_sources();
         // git reports the resolved path (e.g. /private/var on macOS, an
         // extended-length path on Windows), so compare canonical forms.
         assert_eq!(
@@ -188,6 +229,47 @@ mod tests {
             dir.path().canonicalize().unwrap()
         );
         assert_eq!(repo.head().unwrap().len(), 40);
-        assert_eq!(repo.tracked_files().unwrap(), vec!["a.txt"]);
+        assert_eq!(
+            repo.tracked_files().unwrap(),
+            vec!["src/lib.rs", "src/sub/deep.rs"]
+        );
+    }
+
+    #[test]
+    fn blob_reads_a_committed_file() {
+        let (_dir, repo) = repo_with_sources();
+        let head = repo.head().unwrap();
+        assert_eq!(
+            repo.blob(&head, "src/lib.rs").unwrap(),
+            Some(b"pub fn f() {}\n".to_vec())
+        );
+        assert_eq!(
+            repo.blob(&head, "src/sub/deep.rs").unwrap(),
+            Some(b"pub fn g() {}\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn blob_returns_none_for_a_missing_path() {
+        let (_dir, repo) = repo_with_sources();
+        let head = repo.head().unwrap();
+        // Absent from the revision: a file that only exists on disk, one that
+        // never existed, and a directory entry (a tree, not a blob).
+        std::fs::write(repo.root().join("untracked.txt"), "x\n").unwrap();
+        assert_eq!(repo.blob(&head, "untracked.txt").unwrap(), None);
+        assert_eq!(repo.blob(&head, "src/nope.rs").unwrap(), None);
+        assert_eq!(repo.blob(&head, "src").unwrap(), None);
+    }
+
+    #[test]
+    fn blob_rejects_an_unresolvable_revision() {
+        let (_dir, repo) = repo_with_sources();
+        // Not `Ok(None)`: an invalid revision must surface as an error so a
+        // broken run cannot be mistaken for a repository full of missing files.
+        let error = repo.blob("deadbeefdeadbeef", "src/lib.rs").unwrap_err();
+        assert!(
+            error.to_string().contains("ls-tree"),
+            "unexpected error: {error}"
+        );
     }
 }
