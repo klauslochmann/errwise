@@ -57,18 +57,8 @@ rules:
     because: A recoverable failure escalates to a larger outage
     decisive_facts: [failure_point, failure_effect, blast_radius, recoverability]
 
-  - id: eh-r05
-    when:
-      all:
-        - fact: test_covers_path
-          eq: "true"
-        - fact: observability
-          in: [logged, propagated]
-        - fact: failure_effect
-          not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
-    then: P2
-    because: The failure path is observed and covered by a test
-
+  # eh-r06 must precede eh-r05: every P3 case also satisfies eh-r05, so the
+  # more specific diagnostic rule has to be evaluated first.
   - id: eh-r06
     when:
       all:
@@ -81,6 +71,18 @@ rules:
           eq: "true"
     then: P3
     because: Diagnostic or contextual finding without observed functional damage
+
+  - id: eh-r05
+    when:
+      all:
+        - fact: test_covers_path
+          eq: "true"
+        - fact: observability
+          in: [logged, propagated]
+        - fact: failure_effect
+          not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
+    then: P2
+    because: The failure path is observed and covered by a test
 
   - id: eh-r99
     when:

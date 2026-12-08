@@ -108,19 +108,8 @@ rules:
     because: Uncoordinated access can corrupt material shared state
     decisive_facts: [failure_effect, data_class]
 
-  - id: eh-r05
-    when:
-      all:
-        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
-        - fact: test_covers_path
-          eq: "true"
-        - fact: observability
-          in: [logged, propagated]
-        - fact: failure_effect
-          not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
-    then: P2
-    because: The failure path is observed and covered by a test
-
+  # eh-r06 must precede eh-r05: every P3 case also satisfies eh-r05, so the
+  # more specific diagnostic rule has to be evaluated first.
   - id: eh-r06
     when:
       all:
@@ -133,6 +122,19 @@ rules:
           eq: "true"
     then: P3
     because: Diagnostic or contextual finding without observed functional damage
+
+  - id: eh-r05
+    when:
+      all:
+        - pattern_id: [EH01, EH02, EH03, EH04, EH05, EH06, EH07, EH08, EH09, EH10, EH11, EH12]
+        - fact: test_covers_path
+          eq: "true"
+        - fact: observability
+          in: [logged, propagated]
+        - fact: failure_effect
+          not_in: [data_loss, silent_wrong_persisted, auth_bypass, partial_write]
+    then: P2
+    because: The failure path is observed and covered by a test
 
   - id: eh-r99
     when:
