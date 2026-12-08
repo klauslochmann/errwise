@@ -173,7 +173,7 @@ Artifacts are written to `.errwise/` by default:
   `runs_seen`, `runs_total`, `runs_required`, `agreement_quorum` and
   `advisory`, and a counter-checked review adds `refuted`, `refutation_verdict`
   and `refutation_reason`,
-- `refutation.jsonl`: one line per counter-checked blocking finding,
+- `refutation.jsonl`: append-only progress of the counter-check, one line per candidate as it starts and as it finishes,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
 - `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
   hashes, the provider endpoint and the names of extra headers, plus
@@ -589,7 +589,10 @@ costs little. It is on by default:
 
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source
 revision, the prompt, the schema and the model: a verdict never survives a code
-change. `refutation.jsonl` records one line per candidate, and `run.json`
+change. `refutation.jsonl` is an append-only progress log: a `start` header, a
+`candidate`/`start` line before each check and a `candidate`/`outcome` line
+after it, then a `summary` — flushed line by line, so a run waiting on a model
+call is visible while it waits. `run.json`
 carries a `refutation` summary. Design notes: `docs/refutation-pass.md`.
 
 ### OpenRouter parameter filtering

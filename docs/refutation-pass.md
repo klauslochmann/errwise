@@ -347,6 +347,14 @@ eine Zeile pro Eintrag mit Key, Verdikt, Grund, Evidenz, Modell, Hashes und
 Revision. Treffer werden als `cache_hits` gezählt und kosten nichts. Die Datei
 wird wie der Dedup-Cache komplett neu geschrieben (`save_cache`-Muster).
 
+`refutation.jsonl` ist dagegen ein **append-only Live-Log**, damit ein Lauf
+während eines Modellaufrufs beobachtbar ist: eine `start`-Zeile mit Modus,
+Modell und Kandidatenzahl, dann je Kandidat eine `candidate`/`start`-Zeile
+(Fingerprint, Pfad, Zeilen, Priorität, `elapsed_ms`) **vor** dem Aufruf und eine
+`candidate`/`outcome`-Zeile (Verdikt, Grund, `calls`, `cache`, `duration_ms`,
+Usage) danach, zum Schluss `summary`. Jede Zeile wird sofort geflusht. Bleibt
+eine `start`-Zeile ohne Outcome stehen, hängt genau dieser Kandidat.
+
 **Kompromiss:** „nur gleiche Revision“ heißt, nach jedem Commit werden die
 wenigen blockierenden Findings neu widerlegt. Das ist gewollt: Sicherheit vor
 Ersparnis, und die Menge ist klein.
@@ -367,7 +375,7 @@ Ersparnis, und die Menge ist klein.
 |---|---|
 | `findings.scored.json` | `refutation` |
 | `findings.jsonl` | `refuted`, `refutation_verdict`, `refutation_reason` |
-| `refutation.jsonl` | eine Zeile pro Kandidat |
+| `refutation.jsonl` | append-only Live-Log: `start`, je Kandidat `candidate/start` und `candidate/outcome`, `summary`; nach jeder Zeile geflusht |
 | `run.json` / `run-N/run.json` | `refutation`-Summary |
 | `review.md` | Markierung „refuted by counter-check — <reason>“ mit Beleg, Priorität bleibt sichtbar |
 | `results.sarif` | `properties.refutation`, `properties.refuted` |
