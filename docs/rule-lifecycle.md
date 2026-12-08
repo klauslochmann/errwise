@@ -1,8 +1,14 @@
 # Working modes: exploration, review, curation
 
-Status: proposal. Names, schemas and flags here are not implemented yet, with one exception:
-`errwise exploration` exists (`src/exploration.rs`) and writes the artefact described below. The
-rest — `review` with a rule file, and `curate` — is still a design.
+Status: proposal, partly implemented on `feat/rule-lifecycle`.
+
+- `errwise exploration` exists (`src/exploration.rs`) and writes the artefact described below.
+- `errwise review --rules <file>` exists (`src/rules.rs`): the file is validated, its rules are
+  appended to the review prompt, and `run.json` records its path, digest, version and how many of
+  its rules can block. The gate does not read the dispositions yet — a finding does not carry a rule
+  id, so `default: blocking` cannot decide anything, and every rule derived from a policy arrives
+  with no anchor and can therefore only advise.
+- `curate` is still a design.
 
 ## Terms
 

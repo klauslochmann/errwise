@@ -75,6 +75,9 @@ pub struct ReviewOptions {
     pub output_dir: PathBuf,
     /// What this run writes. `Gate` unless the caller says otherwise.
     pub artefacts: ArtefactMode,
+    /// The rule file this run applies, when the caller gave one. `None` means
+    /// the run reviews with the built-in prompt and the built-in policy only.
+    pub rules: Option<crate::rules::LoadedRules>,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -210,6 +213,10 @@ pub struct RunEnvironment {
     /// same file. `None` for a run that sent the built-in prompt verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_extension: Option<PromptExtensionRecord>,
+    /// The rule file the run applied, when it was given one. A build failure has
+    /// to point at the rules that were in force, and at which version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesRecord>,
     pub policy_sha256: String,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
@@ -230,6 +237,21 @@ pub struct RunEnvironment {
 pub struct PromptExtensionRecord {
     pub path: String,
     pub sha256: String,
+}
+
+/// The rule file a run applied, as recorded in `run.json`.
+///
+/// A build failure has to point at the rules that were in force. The count of
+/// rules that can block is part of it: a file that asks for blocking but names
+/// no idiom to anchor on is a rule file that cannot block anything yet, and the
+/// run record should say so rather than leave it to be discovered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesRecord {
+    pub path: String,
+    pub sha256: String,
+    pub version: u32,
+    pub rules: usize,
+    pub blocking: usize,
 }
 
 fn default_scope_name() -> String {
@@ -560,6 +582,12 @@ impl<'a> Reviewer<'a> {
         // extension, if any. Everything that sends or hashes a prompt uses this
         // value, so what a run records is what it sent.
         let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
+        // The rules are appended after the built-in prompt and after the user's
+        // extension: they add to the contract, they never replace it.
+        let prompt = match &options.rules {
+            Some(rules) => rules.apply_to(prompt),
+            None => prompt,
+        };
         let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
@@ -1039,6 +1067,18 @@ impl<'a> Reviewer<'a> {
                     path: path.display().to_string(),
                     sha256: prompt.extension_sha256.clone().unwrap_or_default(),
                 }),
+            rules: options.rules.as_ref().map(|rules| RulesRecord {
+                path: rules.path.display().to_string(),
+                sha256: rules.sha256.clone(),
+                version: rules.file.version,
+                rules: rules.file.rules.len(),
+                blocking: rules
+                    .file
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.can_block())
+                    .count(),
+            }),
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -1892,6 +1932,7 @@ mod tests {
             policy_path: None,
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
+            rules: None,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -2520,6 +2561,7 @@ mod tests {
             policy_path: None,
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
+            rules: None,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),

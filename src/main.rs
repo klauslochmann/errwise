@@ -318,6 +318,11 @@ struct ReviewArgs {
     /// Output directory for JSON, Markdown and SARIF artifacts.
     #[arg(long, default_value = ".errwise")]
     output: PathBuf,
+    /// Review rules this run applies. A rule file is the project's own rules,
+    /// written down once; its rules are appended to the prompt, and its
+    /// dispositions are what the gate will read once a finding carries a rule.
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
     /// Existing baseline JSON.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -508,6 +513,7 @@ fn pipeline_options(
         policy_path: common.policy.clone(),
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
+        rules: None,
         baseline_path,
         include: common.include.clone(),
         exclude,
@@ -556,10 +562,18 @@ async fn run(cli: Cli) -> Result<i32> {
             let ReviewArgs {
                 common,
                 output,
+                rules: rules_path,
                 baseline,
                 baseline_aware,
                 fail_on,
             } = args;
+            // Load the rules before anything else, for the same reason the
+            // prompt extension is loaded up front: a bad rule file has to fail
+            // once, not after a multi-run has created output directories.
+            let rules = match &rules_path {
+                Some(path) => Some(errwise::rules::LoadedRules::load(path, common.scope)?),
+                None => None,
+            };
             // `args` keeps naming the shared flags: the rest of this arm reads
             // them, and only the gate settings differ from `exploration`.
             let args = common;
@@ -583,7 +597,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 args.model.clone(),
                 sampling.clone(),
             )?;
-            let options = pipeline_options(
+            let mut options = pipeline_options(
                 &args,
                 output.clone(),
                 review_mode,
@@ -592,6 +606,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 baseline_aware,
                 sampling,
             );
+            options.rules = rules;
 
             // The counter-check may use a different (usually cheaper) model.
             let refute_provider = match &args.refute_model {
@@ -605,6 +620,23 @@ async fn run(cli: Cli) -> Result<i32> {
                 _ => None,
             };
 
+            if let Some(rules) = &options.rules {
+                println!(
+                    "errwise: rules {} — {}",
+                    rules.path.display(),
+                    rules.summary()
+                );
+                if !rules.file.unanchored_blocking().is_empty() {
+                    eprintln!(
+                        "errwise: warning: {} rule(s) ask to block but name no idiom; a finding can only block on a literal anchor, so they advise until anchored (see docs/rule-lifecycle.md)",
+                        rules.file.unanchored_blocking().len()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "errwise: warning: no --rules given; reviewing with the built-in prompt and policy only. This will become an error (see docs/rule-lifecycle.md)"
+                );
+            }
             if args.runs <= 1 {
                 let mut reviewer = Reviewer::new(&provider);
                 if let Some(refute_provider) = &refute_provider {

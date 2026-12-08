@@ -8,6 +8,7 @@ pub mod policy;
 pub mod providers;
 pub mod report;
 pub mod review;
+pub mod rules;
 pub mod scope;
 pub mod source;
 pub mod validate;

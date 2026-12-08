@@ -2277,6 +2277,7 @@ mod tests {
                 policy_path: None,
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
+                rules: None,
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
