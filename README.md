@@ -104,6 +104,7 @@ export OPENAI_API_KEY=...
 errwise review repo \
   --repo /path/to/your/repository \
   --scope error-handling \
+  --include 'src/**/*.rs' \
   --provider openai \
   --model gpt-5.1 \
   --runs 1
@@ -115,6 +116,12 @@ schema and the built-in policy together, so the run cannot ask for one
 vocabulary and validate or score against another. The default is
 `error-handling`; pass `--scope reliability` for RE13–RE16 only or `--scope all`
 for both. See [Review scopes](#review-scopes).
+
+`--include` restricts the scan to source files. It is repeatable and takes
+globs; the default is `**`, which scans everything tracked. The glob matches
+whole paths, so use `'src/**/*.rs'` (or `'**/*.py'`, `'**/*.ts'`) rather than a
+bare directory name. Default excludes (`target/**`, `node_modules/**`, `*.min.js`,
+images and archives) still apply on top.
 
 To review a pull request instead, use `review diff` with a base ref that exists
 in your repository — `origin/main` or `origin/master`. The CLI default is
@@ -140,6 +147,7 @@ export OPENROUTER_API_KEY=...
 errwise review repo \
   --repo /path/to/your/repository \
   --scope error-handling \
+  --include 'src/**/*.rs' \
   --provider openrouter \
   --model anthropic/claude-sonnet-4 \
   --runs 1
@@ -305,7 +313,7 @@ the request that caused it, so one variable writes both to disk:
 
 ```sh
 export ERRWISE_DEBUG_DIR=/tmp/errwise-dump
-errwise review repo --repo . --include src/
+errwise review repo --repo . --include 'src/**'
 ```
 
 Every request and its answer land in that directory as
