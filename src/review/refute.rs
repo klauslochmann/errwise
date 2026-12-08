@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -185,12 +186,39 @@ pub async fn refute_blocking(
         usage: Vec::new(),
         reason: None,
     };
-    let mut records: Vec<Value> = Vec::new();
+    // The progress log is append-only and flushed after every line, so a run
+    // that is waiting on a model call is visible while it waits instead of only
+    // when it ends.
+    let mut log = LiveLog::create(&output.join("refutation.jsonl"))?;
+    let started = Instant::now();
+    log.append(&json!({
+        "record": "start",
+        "mode": "blocking",
+        "model": model.clone(),
+        "candidates": summary.candidates,
+        "revision": revision,
+        "prompt_sha256": prompt_sha.clone(),
+        "schema_sha256": schema_sha.clone(),
+    }))?;
 
-    for index in candidates {
+    let total = summary.candidates;
+    for (position, index) in candidates.into_iter().enumerate() {
         let finding = report.findings[index].clone();
         let finding_key = finding_key(&finding);
         let key = cache_key(&finding_key, revision, &prompt_sha, &schema_sha, &model);
+        log.append(&json!({
+            "record": "candidate",
+            "phase": "start",
+            "index": position + 1,
+            "total": total,
+            "fingerprint": finding.fingerprint.clone(),
+            "path": finding.path.clone(),
+            "line_start": finding.line_start,
+            "line_end": finding.line_end,
+            "priority": finding.priority,
+            "elapsed_ms": started.elapsed().as_millis(),
+        }))?;
+        let candidate_started = Instant::now();
         let outcome = if let Some(hit) = cache.get(&key) {
             summary.cache_hits += 1;
             RefuteOutcome {
@@ -253,7 +281,10 @@ pub async fn refute_blocking(
             usage: outcome.usage.last().cloned(),
         });
 
-        records.push(json!({
+        log.append(&json!({
+            "record": "candidate",
+            "phase": "outcome",
+            "index": position + 1,
             "fingerprint": finding.fingerprint,
             "path": finding.path,
             "line_start": finding.line_start,
@@ -265,16 +296,28 @@ pub async fn refute_blocking(
             "invalid_evidence": outcome.invalid_evidence,
             "cache": outcome.from_cache,
             "calls": outcome.calls,
+            "duration_ms": candidate_started.elapsed().as_millis(),
+            "elapsed_ms": started.elapsed().as_millis(),
             "usage": outcome.usage,
             "model": model,
             "source_revision": revision,
             "prompt_sha256": prompt_sha,
             "schema_sha256": schema_sha,
-        }));
+        }))?;
     }
 
     save_cache(&cache_path, &cache)?;
-    write_records(&output.join("refutation.jsonl"), &records)?;
+    log.append(&json!({
+        "record": "summary",
+        "candidates": summary.candidates,
+        "refuted": summary.refuted,
+        "stands": summary.stands,
+        "unsure": summary.unsure,
+        "invalid_evidence": summary.invalid_evidence,
+        "cache_hits": summary.cache_hits,
+        "calls": summary.calls,
+        "duration_ms": started.elapsed().as_millis(),
+    }))?;
     Ok(summary)
 }
 
@@ -674,13 +717,32 @@ fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
     std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
 }
 
-fn write_records(path: &Path, records: &[Value]) -> Result<()> {
-    let mut out = String::new();
-    for record in records {
-        out.push_str(&serde_json::to_string(record)?);
-        out.push('\n');
+/// Append-only progress log for the counter-check. One JSON object per line,
+/// flushed after every write, so a run that is waiting on a model call can be
+/// seen while it waits.
+struct LiveLog {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl LiveLog {
+    fn create(path: &Path) -> Result<Self> {
+        let file =
+            std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+        })
     }
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+
+    fn append(&mut self, value: &Value) -> Result<()> {
+        use std::io::Write;
+        let line = serde_json::to_string(value)?;
+        writeln!(self.file, "{line}").with_context(|| format!("write {}", self.path.display()))?;
+        self.file
+            .flush()
+            .with_context(|| format!("flush {}", self.path.display()))
+    }
 }
 
 #[cfg(test)]
@@ -1193,9 +1255,75 @@ mod tests {
         .await;
 
         let text = std::fs::read_to_string(output.path().join("refutation.jsonl")).unwrap();
-        let record: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let record = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|record| record["phase"] == "outcome")
+            .expect("an outcome record");
         assert_eq!(record["cache"], false, "{record:#}");
         assert_eq!(record["verdict"], "unsure");
+    }
+
+    #[tokio::test]
+    async fn the_progress_log_is_written_before_the_verdict() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(verdict_round(
+                "refuted",
+                json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
+            )),
+        ]);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        run(
+            &provider,
+            &mut report,
+            output.path(),
+            "rev-1",
+            RefuteMode::Blocking,
+        )
+        .await;
+
+        let text = std::fs::read_to_string(output.path().join("refutation.jsonl")).unwrap();
+        let records: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let shape: Vec<(String, String)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["record"].as_str().unwrap_or_default().to_string(),
+                    record["phase"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("start".into(), "".into()),
+                ("candidate".into(), "start".into()),
+                ("candidate".into(), "outcome".into()),
+                ("summary".into(), "".into()),
+            ]
+        );
+        let start = records
+            .iter()
+            .find(|record| record["phase"] == "start")
+            .unwrap();
+        assert_eq!(start["total"], 1);
+        assert_eq!(start["index"], 1);
+        assert!(start["fingerprint"]
+            .as_str()
+            .unwrap()
+            .contains("payment.py"));
+        let outcome = records
+            .iter()
+            .find(|record| record["phase"] == "outcome")
+            .unwrap();
+        assert_eq!(outcome["verdict"], "refuted");
+        assert_eq!(outcome["calls"], 2);
+        assert!(outcome["duration_ms"].is_u64());
     }
 
     #[tokio::test]
