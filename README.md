@@ -95,33 +95,51 @@ In every case the runtime requirements are:
 
 ## Quick start
 
-Start with one review to keep the first run inexpensive:
+Review a whole repository with one run, so the first pass is inexpensive. The
+explicit `--scope` names the vocabulary to look for:
 
 ```sh
 export OPENAI_API_KEY=...
 
-errwise review diff \
+errwise review repo \
   --repo /path/to/your/repository \
-  --base origin/main \
-  --head HEAD \
+  --scope error-handling \
   --provider openai \
   --model gpt-5.1 \
   --runs 1
 ```
 
-Use a base ref that exists in your repository, such as `origin/main` or
-`origin/master`. The CLI default is `origin/main`, and the GitHub Action
-defaults to `origin/master`. The diff starts at `merge-base(base, head)`.
+`review repo` scans every tracked file (`git ls-files`) instead of a diff. The
+scope is not just an output filter: it selects the system prompt, the submission
+schema and the built-in policy together, so the run cannot ask for one
+vocabulary and validate or score against another. The default is
+`error-handling`; pass `--scope reliability` for RE13–RE16 only or `--scope all`
+for both. See [Review scopes](#review-scopes).
+
+To review a pull request instead, use `review diff` with a base ref that exists
+in your repository — `origin/main` or `origin/master`. The CLI default is
+`origin/main`, the GitHub Action defaults to `origin/master`, and the diff starts
+at `merge-base(base, head)`:
+
+```sh
+errwise review diff \
+  --repo /path/to/your/repository \
+  --base origin/main \
+  --head HEAD \
+  --scope error-handling \
+  --provider openai \
+  --model gpt-5.1 \
+  --runs 1
+```
 
 For OpenRouter, set `OPENROUTER_API_KEY` and use a provider-prefixed model ID:
 
 ```sh
 export OPENROUTER_API_KEY=...
 
-errwise review diff \
+errwise review repo \
   --repo /path/to/your/repository \
-  --base origin/main \
-  --head HEAD \
+  --scope error-handling \
   --provider openrouter \
   --model anthropic/claude-sonnet-4 \
   --runs 1
