@@ -30,9 +30,13 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
         .iter()
         .map(|finding| {
             let advisory = finding.agreement.is_some_and(|a| a.advisory);
-            // An advisory P0/P1 is reported but must not look like a hard
-            // failure to a code-scanning consumer.
-            let level = if advisory {
+            let refuted = finding
+                .refutation
+                .as_ref()
+                .is_some_and(|refutation| refutation.refuted());
+            // An advisory or refuted P0/P1 is reported but must not look like a
+            // hard failure to a code-scanning consumer.
+            let level = if advisory || refuted {
                 "warning"
             } else {
                 finding.priority.sarif_level()
@@ -70,6 +74,12 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "runsTotal": a.runs_total,
                         "required": a.required,
                         "quorum": a.quorum
+                    })),
+                    "refuted": refuted,
+                    "refutation": finding.refutation.as_ref().map(|refutation| json!({
+                        "verdict": refutation.verdict,
+                        "reason": refutation.reason,
+                        "evidence": refutation.evidence,
                     }))
                 }
             })

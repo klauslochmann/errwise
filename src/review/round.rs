@@ -1192,7 +1192,12 @@ fn unread_citations(
 ///
 /// The assistant turn is replayed from the raw call so a strict provider sees a
 /// well-formed tool-call history; the tool message carries the truncated result.
-fn push_tool_result(messages: &mut Vec<Value>, name: &str, arguments: &str, result: &str) {
+pub(super) fn push_tool_result(
+    messages: &mut Vec<Value>,
+    name: &str,
+    arguments: &str,
+    result: &str,
+) {
     messages.push(json!({
         "role": "assistant",
         "content": null,
@@ -1351,7 +1356,7 @@ fn count_new_lines(
 /// the file, and the answer is capped. A read outside the unit is marked in the
 /// result, so the model can see that the lines it is looking at are not lines it
 /// may report on.
-fn read_file(
+pub(super) fn read_file(
     unit: &Unit,
     source: &dyn Source,
     arguments: &Value,
@@ -1431,7 +1436,7 @@ fn read_file(
 
 /// List the unit's own files matching a glob. Never the repository: a unit is
 /// the entire scope of a review.
-fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, String> {
+pub(super) fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, String> {
     let pattern = arguments
         .get("pattern")
         .and_then(Value::as_str)
@@ -1476,7 +1481,7 @@ fn list_files(unit: &Unit, arguments: &Value) -> std::result::Result<String, Str
 /// and invites a model to search for the defect it expects rather than the
 /// construct in the code. The result is capped like a read, and counts against
 /// the read budget of whichever scope it searched.
-fn search(
+pub(super) fn search(
     unit: &Unit,
     source: &dyn Source,
     arguments: &Value,

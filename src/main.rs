@@ -282,6 +282,22 @@ struct ReviewArgs {
     /// Verdict cache reused across invocations. Defaults to <output>/dedup-cache.jsonl.
     #[arg(long)]
     dedup_cache: Option<PathBuf>,
+    /// Adversarial counter-check of blocking findings: a second pass tries to
+    /// refute each P0/P1 from the code and removes the block if it succeeds.
+    #[arg(long, value_enum, default_value_t = errwise::review::RefuteMode::Blocking)]
+    refute: errwise::review::RefuteMode,
+    /// Model for the counter-check; defaults to the review model.
+    #[arg(long, env = "ERRWISE_REFUTE_MODEL")]
+    refute_model: Option<String>,
+    /// Largest number of blocking findings checked per run.
+    #[arg(long, default_value_t = errwise::review::refute::DEFAULT_REFUTE_MAX)]
+    refute_max: usize,
+    /// Model rounds one counter-check may use.
+    #[arg(long, default_value_t = errwise::review::refute::DEFAULT_REFUTE_STEPS)]
+    refute_steps: usize,
+    /// Verdict cache reused across invocations. Defaults to <output>/refute-cache.jsonl.
+    #[arg(long)]
+    refute_cache: Option<PathBuf>,
     /// Model rounds per unit. One round is one request, whether it reads or
     /// submits; this is the primary cost control.
     #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
@@ -363,6 +379,10 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         let advisory = finding
             .agreement
             .is_some_and(|agreement| agreement.advisory);
+        let refuted = finding
+            .refutation
+            .as_ref()
+            .is_some_and(|refutation| refutation.refuted());
         println!(
             "{} {} {}:{}-{} {} [{}]{} {}",
             finding.priority,
@@ -372,8 +392,22 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             finding.line_end,
             finding.baseline_status.as_str(),
             finding.matched_rule.as_deref().unwrap_or("default"),
-            if advisory { " ADVISORY" } else { "" },
+            format!(
+                "{}{}",
+                if advisory { " ADVISORY" } else { "" },
+                if refuted { " REFUTED" } else { "" }
+            ),
             finding.message
+        );
+    }
+}
+
+/// One line about the counter-check, when it ran and had anything to do.
+fn print_refutation(summary: &errwise::review::RefutationSummary) {
+    if summary.mode == "blocking" && summary.candidates > 0 {
+        println!(
+            "errwise: refute {} candidate(s), {} refuted, {} stands, {} unsure, {} call(s)",
+            summary.candidates, summary.refuted, summary.stands, summary.unsure, summary.calls
         );
     }
 }
@@ -471,10 +505,33 @@ async fn run(cli: Cli) -> Result<i32> {
                 max_repairs: args.max_repairs,
                 sampling,
                 max_steps: args.max_steps,
+                refute: errwise::review::RefuteOptions {
+                    mode: args.refute,
+                    max: args.refute_max,
+                    steps: args.refute_steps,
+                    cache_path: args.refute_cache.clone(),
+                },
+            };
+
+            // The counter-check may use a different (usually cheaper) model.
+            let refute_provider = match &args.refute_model {
+                Some(model) if args.refute != errwise::review::RefuteMode::Off => {
+                    Some(errwise::providers::make_provider(
+                        args.provider,
+                        model.clone(),
+                        options.sampling.clone(),
+                    )?)
+                }
+                _ => None,
             };
 
             if args.runs <= 1 {
-                let outcome = Reviewer::new(&provider).run(&options).await?;
+                let mut reviewer = Reviewer::new(&provider);
+                if let Some(refute_provider) = &refute_provider {
+                    reviewer = reviewer.with_refute_provider(refute_provider);
+                }
+                let outcome = reviewer.run(&options).await?;
+                print_refutation(&outcome.run.refutation);
                 println!(
                     "errwise: {} finding(s), exit {} — artifacts in {}",
                     outcome.report.findings.len(),
@@ -510,6 +567,9 @@ async fn run(cli: Cli) -> Result<i32> {
             if let Some(dedup_provider) = &dedup_provider {
                 reviewer = reviewer.with_dedup_provider(dedup_provider);
             }
+            if let Some(refute_provider) = &refute_provider {
+                reviewer = reviewer.with_refute_provider(refute_provider);
+            }
             let outcome = reviewer.run(&multi_options).await?;
             println!(
                 "errwise: {} run(s), {} finding(s) in the union ({} before dedup, {} merged), exit {} — artifacts in {}",
@@ -539,6 +599,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     outcome.run.agreement.advisory
                 );
             }
+            print_refutation(&outcome.run.refutation);
             print_findings(&outcome.report);
             Ok(outcome.run.exit_code)
         }

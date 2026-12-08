@@ -1,6 +1,6 @@
 # Konzept: Gegencheck (Refutation) für blockierende Findings
 
-Status: Konzept finalisiert, Entscheidungen getroffen. Noch nicht implementiert.
+Status: umgesetzt.
 Branch: `feat/refute-blocking`.
 
 ## 1. Ziel und Hebel
@@ -33,10 +33,13 @@ bleibt damit unverändert wahr.
 Kandidatenmenge:
 
 ```
-refutable(f) = fail_on.contains(f.priority)                    // P0 und P1
-            && (!baseline_aware || f.baseline_status ∈ {new, changed})
-            && f.agreement.as_ref().is_none_or(|a| a.quorum)   // Multi-Run-Gate
+refutable(f) = blocks(f)   // fail_on + baseline (+ agreement.quorum, sobald es das Gate gibt)
 ```
+
+Umgesetzt ist die Auswahl über `ScoredFinding::blocks`. Das Agreement-Gate
+(`feat/agreement-gate`) ist auf diesem Branch nicht enthalten; sobald es landet,
+engt dieselbe Bedingung die Kandidatenmenge automatisch auf Findings mit Quorum
+ein, ohne Änderung am Gegencheck.
 
 Verdikte und Wirkung:
 
