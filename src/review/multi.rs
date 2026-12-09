@@ -2284,13 +2284,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
-        async fn review_round(
-            &self,
-            messages: &[Value],
-        ) -> std::result::Result<Completion, ProviderError> {
-            self.scripted_round(messages)
-        }
-
         /// The review runs on Thegan's loop, which owns its provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
@@ -2659,22 +2652,6 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for FlakyProvider {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                // The third round is the second run's first: one read and one
-                // submission per run, so this kills run 2.
-                if call == 3 {
-                    return Err(ProviderError::http(500, "upstream exploded".into()));
-                }
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 contract: &ToolContract,
@@ -2812,12 +2789,6 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for NoDedupProvider {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 _contract: &ToolContract,
@@ -3034,12 +3005,6 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReviewProvider for OneAnswerThenFailure {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 contract: &ToolContract,

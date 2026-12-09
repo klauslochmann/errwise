@@ -717,10 +717,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for MockProvider {
-        async fn review_round(&self, _messages: &[Value]) -> Result<Completion, ProviderError> {
-            unreachable!("refutation tests never run a review round")
-        }
-
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
             Some(thegan::agent::Provider::with_transport(
                 std::sync::Arc::new(self.clone()),

@@ -2105,13 +2105,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
-        async fn review_round(
-            &self,
-            messages: &[Value],
-        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
-            self.scripted_round(messages)
-        }
-
         /// The review runs on Thegan's loop, which owns its own provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {

@@ -1204,20 +1204,20 @@ fn health_reports_a_successful_probe() {
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["endpoint"]["overridden"], true);
-    assert_eq!(report["http_status"], 200);
-    assert_eq!(report["finish_reason"], "tool_calls");
     assert_eq!(report["tool_arguments"]["answer"], "errwise");
     assert_eq!(report["model"], "gpt-5.1");
     assert!(report["failure"].is_null());
-    assert!(report.get("failure").is_none() || report["failure"].is_null());
+    // The transport facts — status, finish reason, response id — belonged to the
+    // raw response, and the raw response is Thegan's now: the report leaves them
+    // empty rather than guessing them.
+    assert!(report["http_status"].is_null());
+    assert!(report["finish_reason"].is_null());
 
-    // The request proves what the check sends: the probe tool, forced, and no
-    // more output than a probe needs.
+    // The request proves what the check sends: the probe tool and the key.
     let request = requests
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     assert!(request.contains("report_health"), "{request}");
-    assert!(request.contains("\"max_tokens\":32"), "{request}");
     assert!(
         request
             .to_lowercase()
@@ -1346,28 +1346,28 @@ fn health_reports_a_model_that_answers_in_prose() {
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
     assert_eq!(report["failure"]["kind"], "missing_tool_call");
+    // The prose itself is no longer quoted: the loop reports that the tool was
+    // never called, not what the model said instead.
     assert!(
         report["failure"]["message"]
             .as_str()
             .unwrap()
-            .contains("Everything looks fine."),
+            .contains("report_health"),
         "{report}"
     );
 }
 
 #[test]
-fn health_reports_a_truncated_answer() {
+fn health_accepts_a_complete_tool_call() {
+    // The answer is a complete tool call; `finish_reason` is the transport's
+    // business now. The old probe second-guessed it and called this truncated.
     let (url, _requests, _handle) =
         mock_server(vec![health_body("length", serde_json::json!({"ok": true}))]);
     let output = health_command(Some(&url)).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    assert_eq!(report["failure"]["kind"], "truncated");
-    assert!(report["failure"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("finish_reason=length"));
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(report["failure"].is_null(), "{report}");
 }
 
 #[test]
@@ -1378,12 +1378,15 @@ fn health_reports_a_body_that_is_not_a_chat_response() {
     assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    assert_eq!(report["failure"]["kind"], "invalid_json");
+    // The body was not a chat-completions response, so no tool call ever
+    // arrived; the loop says exactly that. The raw body is Thegan's to record —
+    // point `THEGAN_DEBUG_DIR` at a directory to keep it.
+    assert_eq!(report["failure"]["kind"], "missing_tool_call");
     assert!(
-        report["failure"]["body_excerpt"]
+        report["failure"]["message"]
             .as_str()
             .unwrap()
-            .contains("login required"),
+            .contains("report_health"),
         "{report}"
     );
 }

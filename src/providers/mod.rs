@@ -1,7 +1,7 @@
 mod openai;
 mod openrouter;
 
-pub use openai::{OpenAiCompatible, RawResponse};
+pub use openai::OpenAiCompatible;
 
 use std::fmt;
 use std::time::Duration;
@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 
 use crate::model::ProviderKind;
 use crate::scope::{ReviewProfile, ReviewScope};
-use crate::validate::FINDING_SCHEMA;
 
 pub const TOOL_NAME: &str = "submit_findings";
 /// The second, independent model contract: identity of two findings, never
@@ -429,27 +428,6 @@ fn cap_text(value: String) -> String {
 
 #[async_trait::async_trait]
 pub trait ReviewProvider: Send + Sync {
-    /// Run one review round: a multi-turn conversation whose tools are the three
-    /// read-only inspection tools plus the finding submission tool, with
-    /// `tool_choice: required`.
-    ///
-    /// This is the only way a unit reaches a model. The answer is not parsed
-    /// here: the caller dispatches on the tool name, because the request
-    /// legitimately offers more than one tool.
-    async fn review_round(&self, messages: &[Value]) -> Result<Completion, ProviderError>;
-
-    /// Run one review round under the selected scope. The default keeps the
-    /// historical provider contract for test doubles and external
-    /// implementations; the HTTP provider overrides it so the request carries
-    /// the scope's prompt and submission schema.
-    async fn review_round_with_profile(
-        &self,
-        messages: &[Value],
-        _profile: &ReviewProfile,
-    ) -> Result<Completion, ProviderError> {
-        self.review_round(messages).await
-    }
-
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
 
@@ -503,10 +481,6 @@ pub trait ReviewProvider: Send + Sync {
             self.name()
         )))
     }
-}
-
-pub fn tool_parameters() -> Result<Value> {
-    tool_parameters_for(FINDING_SCHEMA)
 }
 
 pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
@@ -592,10 +566,6 @@ pub fn refutation_contract() -> Result<ToolContract> {
     })
 }
 
-pub fn read_file_contract() -> Result<ToolContract> {
-    read_file_contract_for(&ReviewScope::default().profile())
-}
-
 pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
@@ -606,10 +576,6 @@ pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     })
 }
 
-pub fn list_files_contract() -> Result<ToolContract> {
-    list_files_contract_for(&ReviewScope::default().profile())
-}
-
 pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
@@ -617,10 +583,6 @@ pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> 
         description: "List the files of the current review unit that match a glob.",
         parameters: schema_parameters(LIST_FILES_SCHEMA)?,
     })
-}
-
-pub fn search_contract() -> Result<ToolContract> {
-    search_contract_for(&ReviewScope::default().profile())
 }
 
 pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
@@ -645,19 +607,6 @@ pub fn review_tools() -> Result<Value> {
 
 pub fn review_tools_for(profile: &ReviewProfile) -> Result<Value> {
     let submission = findings_contract_for(profile)?;
-    Ok(json!([
-        tool_definition(&read_file_contract_for(profile)?),
-        tool_definition(&list_files_contract_for(profile)?),
-        tool_definition(&search_contract_for(profile)?),
-        tool_definition(&submission),
-    ]))
-}
-
-/// The tools of one refutation round: the same read-only inspection tools as a
-/// review, plus the refutation submission. The finding submission tool is
-/// deliberately absent, so a counter-check can never report a defect.
-pub fn refutation_tools_for(profile: &ReviewProfile) -> Result<Value> {
-    let submission = refutation_contract()?;
     Ok(json!([
         tool_definition(&read_file_contract_for(profile)?),
         tool_definition(&list_files_contract_for(profile)?),
@@ -1066,37 +1015,6 @@ pub fn http_client() -> Result<reqwest::Client> {
         .map_err(Into::into)
 }
 
-/// The client a provider uses. Identical to `http_client`, except that the
-/// extra headers from the environment are installed as client defaults, so
-/// every call of the run carries them — review rounds, tool contracts and the
-/// dedup adjudication alike.
-///
-/// Certificate verification is switched off only when `ERRWISE_INSECURE_TLS`
-/// asks for it, and the decision is recorded in the returned record so a run
-/// can say what it did. The rating here is a warning, not an error: an internal
-/// gateway with a self-signed certificate is a legitimate target, and the risk
-/// is that the review's *findings* would be trusted as if they came over a
-/// verified connection.
-pub fn http_client_for(
-    kind: ProviderKind,
-    insecure_tls: bool,
-) -> Result<(reqwest::Client, ProviderEndpoint)> {
-    let mut record = endpoint_record(kind)?;
-    record.insecure_tls = insecure_tls;
-    let mut builder = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
-        .default_headers(extra_headers(kind)?);
-    if insecure_tls {
-        eprintln!(
-            "errwise: warning: {INSECURE_TLS_ENV} is set; TLS certificates are not verified for {}",
-            record.url
-        );
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    Ok((builder.build()?, record))
-}
-
 pub fn make_provider(
     kind: ProviderKind,
     model: String,
@@ -1145,31 +1063,6 @@ pub fn build_review_request_for_profile(
         "model": model,
         "messages": messages,
         "tools": review_tools_for(profile)?,
-        "tool_choice": "required",
-        "parallel_tool_calls": false,
-    });
-    apply_sampling_to_request(kind, &mut request, sampling);
-    Ok(request)
-}
-
-/// Build one refutation round: an explicit system prompt, an explicit tool set,
-/// and `tool_choice: required` so a round must be a tool call. The conversation
-/// in `messages` does not include the system prompt; it is prepended here.
-pub fn build_agentic_request(
-    kind: ProviderKind,
-    model: &str,
-    system_prompt: &str,
-    tools: &Value,
-    messages: &[Value],
-    sampling: Option<&SamplingOptions>,
-) -> Result<Value> {
-    let mut full = Vec::with_capacity(messages.len() + 1);
-    full.push(json!({"role": "system", "content": system_prompt}));
-    full.extend(messages.iter().cloned());
-    let mut request = json!({
-        "model": model,
-        "messages": full,
-        "tools": tools,
         "tool_choice": "required",
         "parallel_tool_calls": false,
     });
