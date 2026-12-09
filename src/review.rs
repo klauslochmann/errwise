@@ -30,6 +30,57 @@ pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 /// shared.
 pub(crate) mod agent;
 
+/// One call with one tool, on Thegan's loop.
+///
+/// No inspection tools and no root: the prompt carries everything the model
+/// needs, and the tool's arguments are the answer. The curation job and
+/// anything else that asks a model to fill in a schema goes through here, so
+/// there is one place that talks to a provider.
+#[allow(clippy::too_many_arguments)]
+pub async fn one_shot(
+    provider: &dyn crate::providers::ReviewProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    tool_name: &'static str,
+    description: &str,
+    parameters: serde_json::Value,
+    max_steps: usize,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let spec = json!({
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "description": description,
+            "parameters": parameters,
+        }
+    });
+    let submit: agent::Submit = std::sync::Arc::new(|_arguments: &Value| {
+        Ok("accepted: the answer is recorded. Reply with one short line and stop.".to_string())
+    });
+    let turn = agent::run_turn(agent::TurnRequest {
+        provider,
+        system_prompt,
+        user_prompt,
+        root: None,
+        tool_name,
+        spec,
+        submit,
+        max_steps,
+        require_inspection: false,
+        trace: None,
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!(error))?;
+    let payload = turn.accepted.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            turn.error
+                .unwrap_or_else(|| format!("the model never called {tool_name}"))
+        )
+    })?;
+    Ok((payload, turn.usage))
+}
+
 /// Model rounds per unit when the caller does not ask for another cap.
 pub const DEFAULT_MAX_STEPS: usize = 50;
 

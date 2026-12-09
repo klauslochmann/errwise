@@ -7,7 +7,6 @@ use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{Priority, ProviderKind, ReviewInput};
 // The curation call goes through the provider trait, not the concrete type.
 use errwise::policy::Policy;
-use errwise::providers::ReviewProvider as _;
 use errwise::review::multi::DedupMode;
 use errwise::review::{
     default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
@@ -921,18 +920,28 @@ async fn run(cli: Cli) -> Result<i32> {
                 errwise::providers::make_provider(args.provider, args.model.clone(), sampling)?;
             let contract = errwise::providers::curation_contract()?;
             let prompt = errwise::curate::prompt(&existing, &material, &args.sources)?;
-            let completion = provider.submit_contract(&contract, &prompt).await?;
-            let submission: errwise::curate::Submission =
-                serde_json::from_value(completion.payload.clone()).with_context(|| {
-                    format!(
-                        "curation submission is not a rule set: {}",
-                        serde_json::to_string(&completion.payload)
-                            .unwrap_or_default()
-                            .chars()
-                            .take(400)
-                            .collect::<String>()
-                    )
-                })?;
+            let (payload, usage) = errwise::review::one_shot(
+                &provider,
+                contract.system_prompt,
+                &prompt,
+                contract.tool_name,
+                contract.description,
+                contract.parameters,
+                // One round, and one more for a refused submission.
+                2,
+            )
+            .await?;
+            let submission: errwise::curate::Submission = serde_json::from_value(payload.clone())
+                .with_context(|| {
+                format!(
+                    "curation submission is not a rule set: {}",
+                    serde_json::to_string(&payload)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(400)
+                        .collect::<String>()
+                )
+            })?;
 
             let observations: std::collections::BTreeMap<_, _> = material
                 .observations
@@ -975,11 +984,8 @@ async fn run(cli: Cli) -> Result<i32> {
                     correction.kind, correction.rule_id, correction.detail
                 );
             }
-            if let Some(usage) = &completion.usage {
-                println!(
-                    "errwise: curation {}",
-                    usage_summary(std::slice::from_ref(usage))
-                );
+            if !usage.is_empty() {
+                println!("errwise: curation {}", usage_summary(&usage));
             }
             if args.write {
                 let Some(path) = &args.rules else {

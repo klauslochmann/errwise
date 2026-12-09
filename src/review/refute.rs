@@ -366,18 +366,18 @@ async fn refute_one(
         )
     };
 
-    let turn = match super::agent::run_turn(
+    let turn = match super::agent::run_turn(super::agent::TurnRequest {
         provider,
-        contract.system_prompt,
-        &refutation_prompt(finding),
-        repo_root,
-        contract.tool_name,
+        system_prompt: contract.system_prompt,
+        user_prompt: &refutation_prompt(finding),
+        root: Some(repo_root),
+        tool_name: contract.tool_name,
         spec,
         submit,
-        steps,
-        true,
-        None,
-    )
+        max_steps: steps,
+        require_inspection: true,
+        trace: None,
+    })
     .await
     {
         Ok(turn) => turn,

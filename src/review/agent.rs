@@ -81,31 +81,47 @@ pub(super) struct Turn {
     pub error: Option<String>,
 }
 
-/// Run one agent turn: Thegan's loop, Thegan's read-only `read` and `grep`, and
-/// one submission tool the caller owns.
+/// One turn to run.
+pub(super) struct TurnRequest<'a> {
+    pub provider: &'a dyn ReviewProvider,
+    pub system_prompt: &'a str,
+    pub user_prompt: &'a str,
+    /// The tree the read-only tools work on. `None` offers no inspection tool
+    /// at all: a one-shot call — an adjudication, a curation — has nothing to
+    /// look at, and the prompt carries everything it needs.
+    pub root: Option<&'a Path>,
+    pub tool_name: &'static str,
+    pub spec: Value,
+    pub submit: Submit,
+    pub max_steps: usize,
+    /// Refuse a submission that arrives before anything was read. Meaningless
+    /// without a root, and off there.
+    pub require_inspection: bool,
+    pub trace: Option<&'a Path>,
+}
+
+/// Run one agent turn: Thegan's loop, Thegan's read-only `read` and `grep` when
+/// a root is given, and one submission tool the caller owns.
 ///
 /// Everything else in Thegan's registry is switched off by the filter, `bash`
 /// included, so the model can neither write nor run a command. The submission
 /// is validated by `submit`, on the tool thread; what it refuses comes back to
 /// the model as the tool's result.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_turn(
-    provider: &dyn ReviewProvider,
-    system_prompt: &str,
-    user_prompt: &str,
-    // The tree the read-only tools work on: Thegan's `read` and `grep` resolve
-    // a relative path against the process's working directory, which is not
-    // necessarily the tree under review.
-    root: &Path,
-    tool_name: &'static str,
-    spec: Value,
-    submit: Submit,
-    max_steps: usize,
-    // Refuse a submission that arrives before anything was read. A verdict — or
-    // a finding — with nothing read behind it is an opinion, not a check.
-    require_inspection: bool,
-    trace: Option<&Path>,
-) -> std::result::Result<Turn, String> {
+pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Turn, String> {
+    let TurnRequest {
+        provider,
+        system_prompt,
+        user_prompt,
+        root,
+        tool_name,
+        spec,
+        submit,
+        max_steps,
+        require_inspection,
+        trace,
+    } = request;
+
     let Some(thegan_provider) = provider.thegan_provider() else {
         return Err(format!(
             "provider {} cannot run the agent loop: it has no transport to hand over",
@@ -134,8 +150,22 @@ pub(super) async fn run_turn(
     let handler_inspected = inspected.clone();
     let handler_rejections = rejections.clone();
     let handler_errors = last_errors.clone();
-    let registry = ToolRegistry::new(std::env::temp_dir())
-        .with_root(root.to_path_buf())
+    let mut registry = ToolRegistry::new(std::env::temp_dir());
+    if let Some(root) = root {
+        registry = registry.with_root(root.to_path_buf());
+    }
+    // Without a root there is nothing to inspect, so the model is offered the
+    // submission tool and nothing else.
+    let allowed: Vec<String> = match root {
+        Some(_) => ALLOWED_TOOLS
+            .iter()
+            .filter(|name| **name != TOOL_NAME)
+            .map(|name| (*name).to_string())
+            .chain(std::iter::once(tool_name.to_string()))
+            .collect(),
+        None => vec![tool_name.to_string()],
+    };
+    let registry = registry
         .with_tool(tool_name, spec, move |args: &Value| {
             if require_inspection && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed) {
                 return format!(
@@ -159,15 +189,7 @@ pub(super) async fn run_turn(
                 }
             }
         })
-        .with_filter(
-            ALLOWED_TOOLS
-                .iter()
-                .filter(|name| **name != TOOL_NAME)
-                .map(|name| (*name).to_string())
-                .chain(std::iter::once(tool_name.to_string()))
-                .collect(),
-            Vec::new(),
-        );
+        .with_filter(allowed, Vec::new());
 
     let cfg = Config {
         system_prompt: system_prompt.to_string(),
@@ -339,18 +361,18 @@ pub(super) async fn submit_unit(
         })
     };
 
-    let turn = match run_turn(
+    let turn = match run_turn(TurnRequest {
         provider,
-        &prompt.text,
-        &unit.inventory,
-        repo_root,
-        TOOL_NAME,
+        system_prompt: &prompt.text,
+        user_prompt: &unit.inventory,
+        root: Some(repo_root),
+        tool_name: TOOL_NAME,
         spec,
         submit,
         max_steps,
-        true,
+        require_inspection: true,
         trace,
-    )
+    })
     .await
     {
         Ok(turn) => turn,

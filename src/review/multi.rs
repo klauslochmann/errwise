@@ -750,6 +750,9 @@ impl<'a> MultiReviewer<'a> {
         (clusters, agreement_clusters, report)
     }
 
+    /// One adjudication: Thegan's loop, one round, and one more for a refused
+    /// submission. There is no inspection tool — the prompt carries the
+    /// findings — so the model's only move is the verdict tool.
     async fn call_adjudication(
         &self,
         provider: &dyn ReviewProvider,
@@ -760,39 +763,61 @@ impl<'a> MultiReviewer<'a> {
         usage: &mut Vec<Value>,
     ) -> Result<Vec<(String, String)>> {
         let prompt = adjudication_prompt(entries, pairs);
-        let mut attempt_prompt = prompt.clone();
-        for attempt in 0..2 {
-            let completion = match provider.submit_contract(contract, &attempt_prompt).await {
-                Ok(completion) => completion,
-                Err(error) => {
-                    // A transport failure can still be billed (for example a
-                    // truncated tool call), so its usage is kept as well.
-                    *calls += 1;
-                    if let Some(reported) = error.usage.clone() {
-                        usage.push(*reported);
-                    }
-                    return Err(anyhow::anyhow!("{error}"));
-                }
-            };
-            // Record the usage before inspecting the payload: a billed call
-            // whose answer is rejected still costs money.
-            *calls += 1;
-            if let Some(reported) = completion.usage.clone() {
-                usage.push(reported);
+        let spec = json!({
+            "type": "function",
+            "function": {
+                "name": contract.tool_name,
+                "description": contract.description,
+                "parameters": contract.parameters.clone(),
             }
-            match parse_verdicts(&completion.payload, pairs) {
-                Ok(verdicts) => return Ok(verdicts),
-                Err(error) => {
-                    if attempt == 1 {
-                        anyhow::bail!("{error}");
-                    }
-                    attempt_prompt = format!(
-                        "{prompt}\n\nThe previous answer was rejected: {error}\nReturn one verdict for every pair id, using the exact ids above.\n"
-                    );
-                }
+        });
+        let submit: super::agent::Submit = {
+            let expected = pairs.to_vec();
+            std::sync::Arc::new(move |args: &Value| match parse_verdicts(args, &expected) {
+                Ok(_) => Ok(
+                    "accepted: the verdicts are recorded. Reply with one short line and stop."
+                        .to_string(),
+                ),
+                Err(error) => Err(format!(
+                    "rejected: {error}. Return one verdict for every pair id, using the exact \
+                     ids above."
+                )),
+            })
+        };
+        let turn = super::agent::run_turn(super::agent::TurnRequest {
+            provider,
+            system_prompt: contract.system_prompt,
+            user_prompt: &prompt,
+            root: None,
+            tool_name: contract.tool_name,
+            spec,
+            submit,
+            max_steps: 2,
+            require_inspection: false,
+            trace: None,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+        // Record the usage before inspecting the payload: a billed call whose
+        // answer is rejected still costs money.
+        *calls += turn
+            .usage
+            .first()
+            .and_then(|usage| usage["calls"].as_u64())
+            .unwrap_or(1) as usize;
+        usage.extend(turn.usage.iter().cloned());
+
+        match turn.accepted {
+            Some(payload) => {
+                parse_verdicts(&payload, pairs).map_err(|error| anyhow::anyhow!("{error}"))
             }
+            None => Err(anyhow::anyhow!(
+                "{}",
+                turn.error
+                    .unwrap_or_else(|| "the model never submitted verdicts".to_string())
+            )),
         }
-        unreachable!("loop either returns or bails")
     }
 }
 
@@ -2095,6 +2120,14 @@ mod tests {
         }
     }
 
+    /// Whether the offered tools say this call is the adjudication: the one
+    /// that offers `submit_verdicts`.
+    fn is_adjudication(tools: &[Value]) -> bool {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"))
+    }
+
     /// One round that reads a range of a file of the unit.
     fn read_round(path: &str, start: usize, end: usize) -> Completion {
         Completion {
@@ -2167,19 +2200,19 @@ mod tests {
         fn complete<'a>(
             &'a self,
             messages: &'a [thegan::agent::Message],
-            _tools: &'a [Value],
+            tools: &'a [Value],
         ) -> thegan::agent::TurnFuture<'a> {
-            Box::pin(async move { self.round(messages) })
+            Box::pin(async move { self.round(messages, tools) })
         }
 
         fn stream<'a>(
             &'a self,
             messages: &'a [thegan::agent::Message],
-            _tools: &'a [Value],
+            tools: &'a [Value],
             on_text: &'a mut (dyn FnMut(&str) + Send),
         ) -> thegan::agent::TurnFuture<'a> {
             Box::pin(async move {
-                let (message, usage) = self.round(messages)?;
+                let (message, usage) = self.round(messages, tools)?;
                 let text = message.text_content();
                 if !text.is_empty() {
                     on_text(&text);
@@ -2190,18 +2223,33 @@ mod tests {
     }
 
     impl ScriptedProvider {
-        /// One round, in Thegan's shapes.
+        /// One round, in Thegan's shapes. The offered tools say which call this
+        /// is: the adjudication is the one that offers `submit_verdicts`.
         fn round(
             &self,
             incoming: &[thegan::agent::Message],
+            tools: &[Value],
         ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
-            let as_values: Vec<Value> = incoming
+            let adjudication = tools
                 .iter()
-                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
-                .collect();
-            let completion = self
-                .scripted_round(&as_values)
-                .map_err(|error| error.to_string())?;
+                .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"));
+            let completion = if adjudication {
+                self.dedup_prompts.lock().unwrap().push(String::new());
+                let payload = self
+                    .verdicts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted dedup provider ran out of responses");
+                verdict_completion(payload)
+            } else {
+                let as_values: Vec<Value> = incoming
+                    .iter()
+                    .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                    .collect();
+                self.scripted_round(&as_values)
+                    .map_err(|error| error.to_string())?
+            };
             let mut message = completion
                 .raw_response
                 .pointer("/choices/0/message")
@@ -2662,19 +2710,19 @@ mod tests {
             fn complete<'a>(
                 &'a self,
                 messages: &'a [thegan::agent::Message],
-                _tools: &'a [Value],
+                tools: &'a [Value],
             ) -> thegan::agent::TurnFuture<'a> {
-                Box::pin(async move { self.round(messages) })
+                Box::pin(async move { self.round(messages, tools) })
             }
 
             fn stream<'a>(
                 &'a self,
                 messages: &'a [thegan::agent::Message],
-                _tools: &'a [Value],
+                tools: &'a [Value],
                 on_text: &'a mut (dyn FnMut(&str) + Send),
             ) -> thegan::agent::TurnFuture<'a> {
                 Box::pin(async move {
-                    let (message, usage) = self.round(messages)?;
+                    let (message, usage) = self.round(messages, tools)?;
                     let text = message.text_content();
                     if !text.is_empty() {
                         on_text(&text);
@@ -2688,6 +2736,7 @@ mod tests {
             fn round(
                 &self,
                 incoming: &[thegan::agent::Message],
+                tools: &[Value],
             ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
             {
                 let call = {
@@ -2702,7 +2751,7 @@ mod tests {
                     // The shape a provider reports an HTTP failure in.
                     return Err("openrouter 500: upstream exploded".into());
                 }
-                self.inner.round(incoming)
+                self.inner.round(incoming, tools)
             }
         }
         let provider = FlakyProvider {
@@ -2783,8 +2832,62 @@ mod tests {
                 "deepseek/deepseek-v4.1-flash"
             }
 
+            /// The adjudication runs on Thegan's loop now, so the refusal has to
+            /// happen in the transport: this wrapper is the transport.
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                self.inner.thegan_provider()
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
+            }
+        }
+
+        impl thegan::agent::Transport for NoDedupProvider {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    if is_adjudication(tools) {
+                        return Err("openrouter 400: no dedup endpoint".to_string());
+                    }
+                    self.inner.round(messages, tools)
+                })
+            }
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.complete_round(messages, tools)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl NoDedupProvider {
+            fn complete_round(
+                &self,
+                messages: &[thegan::agent::Message],
+                tools: &[Value],
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
+                if is_adjudication(tools) {
+                    return Err("openrouter 400: no dedup endpoint".to_string());
+                }
+                self.inner.round(messages, tools)
             }
         }
         let provider = NoDedupProvider {
@@ -2913,8 +3016,11 @@ mod tests {
             ))
             .await
             .unwrap();
+        // One turn, two model calls: the first submission was refused and the
+        // model fixed it in the second. Thegan bills the turn, so the usage is
+        // one entry that counts both calls.
         assert_eq!(outcome.run.dedup.calls, 2);
-        assert_eq!(outcome.run.dedup.usage.len(), 2);
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
     }
 
     #[tokio::test]
@@ -2957,7 +3063,61 @@ mod tests {
             }
 
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                self.inner.thegan_provider()
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
+            }
+        }
+
+        impl thegan::agent::Transport for OneAnswerThenFailure {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move { self.round(messages, tools) })
+            }
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.round(messages, tools)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl OneAnswerThenFailure {
+            fn round(
+                &self,
+                messages: &[thegan::agent::Message],
+                tools: &[Value],
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
+                if is_adjudication(tools) {
+                    let call = {
+                        let mut calls = self.calls.lock().unwrap();
+                        *calls += 1;
+                        *calls
+                    };
+                    if call > 1 {
+                        return Err("openrouter 400: upstream gone".to_string());
+                    }
+                }
+                self.inner.round(messages, tools)
             }
         }
         let provider = OneAnswerThenFailure {
@@ -2977,8 +3137,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.run.dedup.status, "fallback");
-        // One billed, rejected answer plus one failed transport call.
-        assert_eq!(outcome.run.dedup.calls, 2);
+        // The first answer was billed and rejected; the call after it failed,
+        // and a call that never returned is not billed. The usage of the one
+        // that did is kept.
+        assert_eq!(outcome.run.dedup.calls, 1);
         assert_eq!(outcome.run.dedup.usage.len(), 1);
     }
 
