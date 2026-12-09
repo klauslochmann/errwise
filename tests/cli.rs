@@ -379,7 +379,7 @@ fn mock_server_with_statuses(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let request = read_http_request(&mut stream);
-                    let _ = sender.send(request);
+                    let _ = sender.send(request.clone());
                     let (status, body) = responses
                         .get(served)
                         .or_else(|| responses.last())
@@ -387,8 +387,18 @@ fn mock_server_with_statuses(
                         .unwrap_or((200, String::from("{}")));
                     served += 1;
                     let reason = if status == 200 { "OK" } else { "Not Found" };
+                    // Thegan's loop streams; errwise's remaining non-streaming
+                    // calls (dedup) do not. The mock answers the wire the
+                    // request asked for, so neither path is tested against a
+                    // shape a real provider would never send.
+                    let streaming = request.contains("\"stream\":true");
+                    let (content_type, body) = if status == 200 && streaming {
+                        ("text/event-stream", as_sse(&body))
+                    } else {
+                        ("application/json", body)
+                    };
                     let response = format!(
-                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
@@ -436,6 +446,68 @@ fn body_of(request: &str) -> String {
 }
 
 /// One complete review round: read the fixture file, then submit a finding.
+/// Render an OpenAI-shaped completion body as the SSE frames a streaming client
+/// expects.
+///
+/// Thegan's agent loop always streams, so a mock that answers with a plain JSON
+/// body makes the client report "stream ended unexpectedly" — a transport
+/// failure, not the thing under test. The scripted bodies stay as they are;
+/// only their rendering changes. A body that is not a completion (an error, a
+/// provider refusal) goes out as one frame so the client still sees it.
+fn as_sse(body: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return format!("data: {body}\n\ndata: [DONE]\n\n");
+    };
+    let mut out = String::new();
+    for choice in parsed["choices"].as_array().cloned().unwrap_or_default() {
+        let message = &choice["message"];
+        let mut delta = serde_json::Map::new();
+        if let Some(content) = message.get("content") {
+            if !content.is_null() {
+                delta.insert("content".into(), content.clone());
+            }
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            let indexed: Vec<serde_json::Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(index, call)| {
+                    let mut call = call.clone();
+                    call["index"] = serde_json::json!(index);
+                    call
+                })
+                .collect();
+            delta.insert("tool_calls".into(), serde_json::Value::Array(indexed));
+        }
+        out.push_str(&format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
+            })
+        ));
+        if let Some(reason) = choice.get("finish_reason") {
+            if !reason.is_null() {
+                out.push_str(&format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]
+                    })
+                ));
+            }
+        }
+    }
+    if let Some(usage) = parsed.get("usage") {
+        if !usage.is_null() {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [], "usage": usage})
+            ));
+        }
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
 fn tool_call_round(name: &str, arguments: serde_json::Value) -> String {
     serde_json::json!({
         "id": "gen-test",
@@ -680,11 +752,11 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
         request.contains("Caller analysis is part of error handling"),
         "the caller rule never reached the provider:\n{request}"
     );
-    // The scope argument is offered with its contract, not only described in
-    // prose: a model that never sees \"repo\" cannot use it.
+    // The tool contract says the search reaches the whole tree by default:
+    // a model that does not know that cannot find a caller.
     assert!(
-        request.contains("\\\"repo\\\""),
-        "the search tool offers no repository scope:\n{request}"
+        request.contains("defaults to the whole reviewed tree"),
+        "the search tool does not say it reaches the repository:\n{request}"
     );
     // And the old claim that nothing exists beyond the unit is gone.
     assert!(
@@ -695,18 +767,20 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
     // say so: a model that reads `a|b` as alternation otherwise burns rounds on
     // a pattern that is matched character-for-character.
     assert!(
-        request.contains("`pattern` is not a regex"),
-        "the prompt never warns that search is a literal substring:\n{request}"
+        request.contains("The pattern is a regular expression unless `literal` is true"),
+        "the prompt never warns that the pattern is a regex:\n{request}"
     );
     assert!(
-        request.contains("This is not a regular expression"),
-        "the search schema never warns that the pattern is literal:\n{request}"
+        request.contains("pass `literal: true`"),
+        "the search schema never offers the literal escape:\n{request}"
     );
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    // A run records the caller allowance, so two campaigns can be compared.
-    assert_eq!(run["max_context_read_bytes"], 1_048_576);
+    // The read budgets are Thegan's now, so a run no longer states a caller
+    // allowance of its own — the record must not claim one it does not enforce.
+    assert!(run.get("max_context_read_bytes").is_none());
+    assert!(run.get("compact_at_tokens").is_none());
 }
 
 #[test]
@@ -940,13 +1014,12 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     // which errwise sends, so `require_parameters` filtered the whole pool out
     // and the run died on a 404 before any model saw the request. The client
     // now retries that one refusal without the filter.
-    // Two rounds, and the mock refuses the filtered request in both: without the
-    // once-per-run guard the same sentence would be printed per round, and a
-    // fifty-round review would bury its own progress lines.
+    // One refusal is enough. The pool refusing the filter is a fact about the
+    // run, so the second round sends the request without it from the start —
+    // which is also why the notice appears once and not once per round.
     let (url, requests, _handle) = mock_server_with_statuses(vec![
         (404, no_endpoint_for_these_parameters()),
         (200, read_body()),
-        (404, no_endpoint_for_these_parameters()),
         (200, submission_body()),
     ]);
     let repo = single_file_repo();
@@ -991,8 +1064,7 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     assert!(second.contains("\"require_parameters\":false"), "{second}");
     // The retry is a configuration change and says so — once, not once per
     // round, or a fifty-round run buries its own progress lines.
-    assert_eq!(stderr.matches("refused the request").count(), 1, "{stderr}");
-    assert!(stderr.contains("parameter filter"), "{stderr}");
+    assert_eq!(stderr.matches("refused the parameter filter").count(), 1, "{stderr}");
 }
 
 #[test]

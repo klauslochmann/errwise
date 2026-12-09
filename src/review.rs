@@ -344,7 +344,7 @@ struct UnitAttempt {
 #[derive(Debug, Clone, Serialize)]
 struct AgenticStep {
     step: usize,
-    /// `read_file`, `list_files`, `submit_findings` or `unknown`.
+    /// `read`, `grep` or `submit_findings`.
     tool: String,
     arguments: Value,
     /// What the tool returned, or why it was rejected. Truncated for the record.
@@ -1364,7 +1364,7 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
     for step in by_step.values() {
         rounds += 1;
         match step.tool.as_str() {
-            "read_file" => reads += 1,
+            "read" => reads += 1,
             "search" => searches += 1,
             "list_files" => lists += 1,
             "text" => prose += 1,
@@ -1686,7 +1686,7 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
         }
     }
     out.push_str(
-        "\nNo source is included in this message. Read the lines you need with read_file; a finding may only cite a file you read.",
+        "\nNo source is included in this message. Read the lines you need with read; a finding may only cite a file you read.",
     );
     out
 }
@@ -2906,7 +2906,7 @@ mod tests {
             raw_response: None,
             payload: None,
             agentic_steps: vec![
-                step("read_file", false),
+                step("read", false),
                 step("search", false),
                 step("list_files", false),
                 step("text", true),
@@ -2948,7 +2948,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -2981,7 +2981,7 @@ mod tests {
         assert_eq!(status["summary"]["compactions"], 0);
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0]["tool"], "read_file");
+        assert_eq!(steps[0]["tool"], "read");
         assert_eq!(steps[0]["arguments"]["line_start"], 14);
         assert_eq!(steps[1]["tool"], "submit_findings");
         assert_eq!(steps[1]["result"], "accepted");
@@ -3006,7 +3006,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3071,7 +3071,7 @@ mod tests {
                 "read provider response: connection reset",
             )),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3107,15 +3107,15 @@ mod tests {
         // Three rounds that all read, budget 3: the model never submits.
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 1, "line_end": 2}),
             )),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 3, "line_end": 4}),
             )),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 5, "line_end": 6}),
             )),
         ]);
@@ -3153,11 +3153,11 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "elsewhere.py", "line_start": 1, "line_end": 5}),
             )),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3489,7 +3489,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let read = || {
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 1, "line_end": 5}),
             ))
         };
@@ -3518,7 +3518,7 @@ mod tests {
         assert_eq!(attempts[0]["purpose"], "agentic");
         let steps = attempts[0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps.len(), 3);
-        assert_eq!(steps[0]["tool"], "read_file");
+        assert_eq!(steps[0]["tool"], "read");
         assert_eq!(steps[2]["result"], "repeated identical call");
         assert_eq!(steps[2]["rejected"], "identical tool call repeated");
         // The error report carries the same record, so a failed run is as
@@ -3545,7 +3545,7 @@ mod tests {
         bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, bad)),
@@ -3573,7 +3573,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![
             Ok(prose_round("I will not use tools.")),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3622,7 +3622,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3703,7 +3703,7 @@ mod tests {
             // ever having opened the file.
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3735,7 +3735,7 @@ mod tests {
         // the other one with a correct quote it could not have seen.
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(
@@ -3743,7 +3743,7 @@ mod tests {
                 payload_for("ledger.py", 3, "third line of the ledger"),
             )),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "ledger.py", "line_start": 1, "line_end": 10}),
             )),
             Ok(tool_round(
@@ -3789,7 +3789,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round("run_shell", json!({"cmd": "ls"}))),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3812,7 +3812,7 @@ mod tests {
         // gets the real lines instead of a dead end.
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 23, "line_end": 9999}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),

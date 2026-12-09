@@ -604,6 +604,17 @@ impl ReviewProvider for OpenAiCompatible {
 
     fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
         bridge_provider_env(self.kind);
+        // The reasoning choices are errwise's (`--reasoning-effort`,
+        // `--no-reasoning`); Thegan reads its own variables, so they are handed
+        // over here, at the one moment the provider is built.
+        if let Some(effort) = &self.sampling.reasoning_effort {
+            std::env::set_var(thegan::agent::REASONING_EFFORT_ENV, effort);
+        }
+        match self.sampling.reasoning_enabled {
+            Some(false) => std::env::set_var(thegan::agent::REASONING_ENV, "off"),
+            Some(true) => std::env::set_var(thegan::agent::REASONING_ENV, "on"),
+            None => {}
+        }
         Some(thegan::agent::Provider::new(
             thegan_api(self.kind),
             &self.api_key,

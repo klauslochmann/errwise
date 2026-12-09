@@ -1244,7 +1244,6 @@ fn bridge_provider_env(kind: ProviderKind) {
     let pairs = [
         (kind.endpoint_env(), thegan_api(kind).url_env()),
         (ENDPOINT_ENV, thegan::agent::ENDPOINT_ENV),
-        (HEADERS_ENV, thegan::agent::HEADERS_ENV),
         (INSECURE_TLS_ENV, thegan::agent::INSECURE_TLS_ENV),
     ];
     for (from, to) in pairs {
@@ -1253,6 +1252,20 @@ fn bridge_provider_env(kind: ProviderKind) {
         }
         if let Some(value) = std::env::var_os(from) {
             std::env::set_var(to, value);
+        }
+    }
+    // Headers are the one place the shapes differ: Thegan has a single
+    // variable, errwise a generic one and a per-provider one. Both are merged
+    // into Thegan's list, generic first — a per-provider entry then wins,
+    // because a later pair with the same name replaces an earlier one.
+    if std::env::var_os(thegan::agent::HEADERS_ENV).is_none() {
+        let parts: Vec<String> = [HEADERS_ENV, kind.headers_env()]
+            .iter()
+            .filter_map(|var| std::env::var(var).ok())
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        if !parts.is_empty() {
+            std::env::set_var(thegan::agent::HEADERS_ENV, parts.join(";"));
         }
     }
 }
