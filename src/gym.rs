@@ -580,6 +580,10 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         extend_prompt: options.extend_prompt,
         policy_path: None,
         output_dir: options.output_dir,
+        // The gym measures quality against an answer key; it reads the run's
+        // own artefacts, so it keeps the gate set.
+        artefacts: crate::review::ArtefactMode::Gate,
+        rules: None,
         baseline_path: None,
         // Review the seeded source only. The cases file is the answer key and
         // must never be part of the review input.
@@ -591,7 +595,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         max_units: options.max_units,
         fail_on: parse_fail_on("P0,P1")?,
         baseline_aware: false,
-        max_repairs: 2,
         sampling,
         max_steps: options.max_steps,
         refute: crate::review::RefuteOptions::default(),
@@ -722,6 +725,8 @@ mod tests {
             priority: Priority::P2,
             baseline_status: crate::model::BaselineStatus::New,
             matched_rule: Some("eh-r99".into()),
+            rule_id: None,
+            gate: None,
             reason: "test".into(),
             unverified: false,
             facts: serde_json::from_value(serde_json::json!({

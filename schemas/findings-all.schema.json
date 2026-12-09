@@ -20,6 +20,7 @@
       "additionalProperties": false,
       "required": [
         "pattern_id",
+        "rule_id",
         "path",
         "line_start",
         "line_end",
@@ -50,6 +51,10 @@
             "RE15",
             "RE16"
           ]
+        },
+        "rule_id": {
+          "type": ["string", "null"],
+          "description": "The rule this finding belongs to, when the run applies a rule file. null when it belongs to no rule."
         },
         "path": {
           "type": "string"

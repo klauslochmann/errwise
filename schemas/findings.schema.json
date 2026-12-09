@@ -16,6 +16,7 @@
       "additionalProperties": false,
       "required": [
         "pattern_id",
+        "rule_id",
         "path",
         "line_start",
         "line_end",
@@ -29,6 +30,10 @@
         "pattern_id": {
           "type": "string",
           "enum": ["EH01", "EH02", "EH03", "EH04", "EH05", "EH06", "EH07", "EH08", "EH09", "EH10", "EH11", "EH12"]
+        },
+        "rule_id": {
+          "type": ["string", "null"],
+          "description": "The rule this finding belongs to, when the run applies a rule file. null when it belongs to no rule."
         },
         "path": { "type": "string" },
         "line_start": { "type": "integer" },

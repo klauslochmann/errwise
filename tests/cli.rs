@@ -137,6 +137,7 @@ fn gym_score_works_offline_on_raw_findings() {
           "findings": [
             {
               "pattern_id": "EH02",
+              "rule_id": null,
               "path": "src/api.rs",
               "line_start": 50,
               "line_end": 50,
@@ -157,6 +158,7 @@ fn gym_score_works_offline_on_raw_findings() {
             },
             {
               "pattern_id": "EH01",
+              "rule_id": null,
               "path": "src/api.rs",
               "line_start": 89,
               "line_end": 89,
@@ -377,7 +379,7 @@ fn mock_server_with_statuses(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let request = read_http_request(&mut stream);
-                    let _ = sender.send(request);
+                    let _ = sender.send(request.clone());
                     let (status, body) = responses
                         .get(served)
                         .or_else(|| responses.last())
@@ -385,8 +387,18 @@ fn mock_server_with_statuses(
                         .unwrap_or((200, String::from("{}")));
                     served += 1;
                     let reason = if status == 200 { "OK" } else { "Not Found" };
+                    // Thegan's loop streams; errwise's remaining non-streaming
+                    // calls (dedup) do not. The mock answers the wire the
+                    // request asked for, so neither path is tested against a
+                    // shape a real provider would never send.
+                    let streaming = request.contains("\"stream\":true");
+                    let (content_type, body) = if status == 200 && streaming {
+                        ("text/event-stream", tls_server::as_sse(&body))
+                    } else {
+                        ("application/json", body)
+                    };
                     let response = format!(
-                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes());
@@ -461,6 +473,7 @@ fn submission_body() -> String {
         serde_json::json!({
             "findings": [{
                 "pattern_id": "EH02",
+                "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,
@@ -484,9 +497,12 @@ fn submission_body() -> String {
 }
 
 fn read_body() -> String {
+    // Thegan's `read`, not errwise's old `read_file`: a scripted call to a tool
+    // the loop does not offer is answered with "unknown tool", and the round is
+    // wasted — which made a test pass without anything having been read.
     tool_call_round(
-        "read_file",
-        serde_json::json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
+        "read",
+        serde_json::json!({"path": "payment.py", "offset": 1, "limit": 28}),
     )
 }
 
@@ -677,11 +693,11 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
         request.contains("Caller analysis is part of error handling"),
         "the caller rule never reached the provider:\n{request}"
     );
-    // The scope argument is offered with its contract, not only described in
-    // prose: a model that never sees \"repo\" cannot use it.
+    // The tool contract says the search reaches the whole tree by default:
+    // a model that does not know that cannot find a caller.
     assert!(
-        request.contains("\\\"repo\\\""),
-        "the search tool offers no repository scope:\n{request}"
+        request.contains("defaults to the whole reviewed tree"),
+        "the search tool does not say it reaches the repository:\n{request}"
     );
     // And the old claim that nothing exists beyond the unit is gone.
     assert!(
@@ -692,18 +708,20 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
     // say so: a model that reads `a|b` as alternation otherwise burns rounds on
     // a pattern that is matched character-for-character.
     assert!(
-        request.contains("`pattern` is not a regex"),
-        "the prompt never warns that search is a literal substring:\n{request}"
+        request.contains("The pattern is a regular expression unless `literal` is true"),
+        "the prompt never warns that the pattern is a regex:\n{request}"
     );
     assert!(
-        request.contains("This is not a regular expression"),
-        "the search schema never warns that the pattern is literal:\n{request}"
+        request.contains("pass `literal: true`"),
+        "the search schema never offers the literal escape:\n{request}"
     );
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    // A run records the caller allowance, so two campaigns can be compared.
-    assert_eq!(run["max_context_read_bytes"], 1_048_576);
+    // The read budgets are Thegan's now, so a run no longer states a caller
+    // allowance of its own — the record must not claim one it does not enforce.
+    assert!(run.get("max_context_read_bytes").is_none());
+    assert!(run.get("compact_at_tokens").is_none());
 }
 
 #[test]
@@ -937,13 +955,12 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     // which errwise sends, so `require_parameters` filtered the whole pool out
     // and the run died on a 404 before any model saw the request. The client
     // now retries that one refusal without the filter.
-    // Two rounds, and the mock refuses the filtered request in both: without the
-    // once-per-run guard the same sentence would be printed per round, and a
-    // fifty-round review would bury its own progress lines.
+    // One refusal is enough. The pool refusing the filter is a fact about the
+    // run, so the second round sends the request without it from the start —
+    // which is also why the notice appears once and not once per round.
     let (url, requests, _handle) = mock_server_with_statuses(vec![
         (404, no_endpoint_for_these_parameters()),
         (200, read_body()),
-        (404, no_endpoint_for_these_parameters()),
         (200, submission_body()),
     ]);
     let repo = single_file_repo();
@@ -988,8 +1005,11 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     assert!(second.contains("\"require_parameters\":false"), "{second}");
     // The retry is a configuration change and says so — once, not once per
     // round, or a fifty-round run buries its own progress lines.
-    assert_eq!(stderr.matches("refused the request").count(), 1, "{stderr}");
-    assert!(stderr.contains("parameter filter"), "{stderr}");
+    assert_eq!(
+        stderr.matches("refused the parameter filter").count(),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1184,20 +1204,20 @@ fn health_reports_a_successful_probe() {
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["ok"], true);
     assert_eq!(report["endpoint"]["overridden"], true);
-    assert_eq!(report["http_status"], 200);
-    assert_eq!(report["finish_reason"], "tool_calls");
     assert_eq!(report["tool_arguments"]["answer"], "errwise");
     assert_eq!(report["model"], "gpt-5.1");
     assert!(report["failure"].is_null());
-    assert!(report.get("failure").is_none() || report["failure"].is_null());
+    // The transport facts — status, finish reason, response id — belonged to the
+    // raw response, and the raw response is Thegan's now: the report leaves them
+    // empty rather than guessing them.
+    assert!(report["http_status"].is_null());
+    assert!(report["finish_reason"].is_null());
 
-    // The request proves what the check sends: the probe tool, forced, and no
-    // more output than a probe needs.
+    // The request proves what the check sends: the probe tool and the key.
     let request = requests
         .recv_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     assert!(request.contains("report_health"), "{request}");
-    assert!(request.contains("\"max_tokens\":32"), "{request}");
     assert!(
         request
             .to_lowercase()
@@ -1326,28 +1346,28 @@ fn health_reports_a_model_that_answers_in_prose() {
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
     assert_eq!(report["failure"]["kind"], "missing_tool_call");
+    // The prose itself is no longer quoted: the loop reports that the tool was
+    // never called, not what the model said instead.
     assert!(
         report["failure"]["message"]
             .as_str()
             .unwrap()
-            .contains("Everything looks fine."),
+            .contains("report_health"),
         "{report}"
     );
 }
 
 #[test]
-fn health_reports_a_truncated_answer() {
+fn health_accepts_a_complete_tool_call() {
+    // The answer is a complete tool call; `finish_reason` is the transport's
+    // business now. The old probe second-guessed it and called this truncated.
     let (url, _requests, _handle) =
         mock_server(vec![health_body("length", serde_json::json!({"ok": true}))]);
     let output = health_command(Some(&url)).output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    assert_eq!(report["failure"]["kind"], "truncated");
-    assert!(report["failure"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("finish_reason=length"));
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(report["failure"].is_null(), "{report}");
 }
 
 #[test]
@@ -1358,12 +1378,15 @@ fn health_reports_a_body_that_is_not_a_chat_response() {
     assert_eq!(output.status.code(), Some(2));
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
-    assert_eq!(report["failure"]["kind"], "invalid_json");
+    // The body was not a chat-completions response, so no tool call ever
+    // arrived; the loop says exactly that. The raw body is Thegan's to record —
+    // point `THEGAN_DEBUG_DIR` at a directory to keep it.
+    assert_eq!(report["failure"]["kind"], "missing_tool_call");
     assert!(
-        report["failure"]["body_excerpt"]
+        report["failure"]["message"]
             .as_str()
             .unwrap()
-            .contains("login required"),
+            .contains("report_health"),
         "{report}"
     );
 }
@@ -1491,13 +1514,19 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
         "read round and submission\n{stderr}"
     );
     assert!(
-        server.seen()[0].body.contains("read_file"),
-        "first round must be the read"
+        server.seen()[0].body.contains("\"name\":\"read\""),
+        "first round must offer the read tool"
     );
 
     let run_json = output_dir.path().join("run.json");
     let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap_or_else(|e| {
+            panic!(
+                "no run.json ({e}):\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }))
+        .unwrap();
     assert_eq!(
         record["provider_endpoint"]["insecure_tls"], true,
         "{record:#}"

@@ -407,6 +407,7 @@ impl<'a> MultiReviewer<'a> {
             &mut report,
             &options.review.refute,
             &profile,
+            repo.root(),
             source.as_ref(),
             &files,
             &revision,
@@ -493,6 +494,7 @@ impl<'a> MultiReviewer<'a> {
             &run,
             baseline_diff.as_ref(),
             &run_runs,
+            options.review.artefacts,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -748,6 +750,9 @@ impl<'a> MultiReviewer<'a> {
         (clusters, agreement_clusters, report)
     }
 
+    /// One adjudication: Thegan's loop, one round, and one more for a refused
+    /// submission. There is no inspection tool — the prompt carries the
+    /// findings — so the model's only move is the verdict tool.
     async fn call_adjudication(
         &self,
         provider: &dyn ReviewProvider,
@@ -758,39 +763,61 @@ impl<'a> MultiReviewer<'a> {
         usage: &mut Vec<Value>,
     ) -> Result<Vec<(String, String)>> {
         let prompt = adjudication_prompt(entries, pairs);
-        let mut attempt_prompt = prompt.clone();
-        for attempt in 0..2 {
-            let completion = match provider.submit_contract(contract, &attempt_prompt).await {
-                Ok(completion) => completion,
-                Err(error) => {
-                    // A transport failure can still be billed (for example a
-                    // truncated tool call), so its usage is kept as well.
-                    *calls += 1;
-                    if let Some(reported) = error.usage.clone() {
-                        usage.push(*reported);
-                    }
-                    return Err(anyhow::anyhow!("{error}"));
-                }
-            };
-            // Record the usage before inspecting the payload: a billed call
-            // whose answer is rejected still costs money.
-            *calls += 1;
-            if let Some(reported) = completion.usage.clone() {
-                usage.push(reported);
+        let spec = json!({
+            "type": "function",
+            "function": {
+                "name": contract.tool_name,
+                "description": contract.description,
+                "parameters": contract.parameters.clone(),
             }
-            match parse_verdicts(&completion.payload, pairs) {
-                Ok(verdicts) => return Ok(verdicts),
-                Err(error) => {
-                    if attempt == 1 {
-                        anyhow::bail!("{error}");
-                    }
-                    attempt_prompt = format!(
-                        "{prompt}\n\nThe previous answer was rejected: {error}\nReturn one verdict for every pair id, using the exact ids above.\n"
-                    );
-                }
+        });
+        let submit: super::agent::Submit = {
+            let expected = pairs.to_vec();
+            std::sync::Arc::new(move |args: &Value| match parse_verdicts(args, &expected) {
+                Ok(_) => Ok(
+                    "accepted: the verdicts are recorded. Reply with one short line and stop."
+                        .to_string(),
+                ),
+                Err(error) => Err(format!(
+                    "rejected: {error}. Return one verdict for every pair id, using the exact \
+                     ids above."
+                )),
+            })
+        };
+        let turn = super::agent::run_turn(super::agent::TurnRequest {
+            provider,
+            system_prompt: contract.system_prompt,
+            user_prompt: &prompt,
+            root: None,
+            tool_name: contract.tool_name,
+            spec,
+            submit,
+            max_steps: 2,
+            require_inspection: false,
+            trace: None,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+        // Record the usage before inspecting the payload: a billed call whose
+        // answer is rejected still costs money.
+        *calls += turn
+            .usage
+            .first()
+            .and_then(|usage| usage["calls"].as_u64())
+            .unwrap_or(1) as usize;
+        usage.extend(turn.usage.iter().cloned());
+
+        match turn.accepted {
+            Some(payload) => {
+                parse_verdicts(&payload, pairs).map_err(|error| anyhow::anyhow!("{error}"))
             }
+            None => Err(anyhow::anyhow!(
+                "{}",
+                turn.error
+                    .unwrap_or_else(|| "the model never submitted verdicts".to_string())
+            )),
         }
-        unreachable!("loop either returns or bails")
     }
 }
 
@@ -958,6 +985,7 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
     let representative = &entries[ordered[0]].finding;
     Finding {
         pattern_id,
+        rule_id: merge_rule_id(&ordered, entries, representative),
         path: representative.path.clone(),
         line_start,
         line_end,
@@ -972,6 +1000,29 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
             .map(|index| entries[*index].finding.confidence)
             .fold(f64::MIN, f64::max),
     }
+}
+
+/// Majority vote over the members' rule ids.
+///
+/// A merged finding is an instance of the rule most of its members named. A
+/// member that named no rule does not vote, and a tie falls back to the
+/// representative: the merged finding must not claim a rule its members did not.
+fn merge_rule_id(
+    ordered: &[usize],
+    entries: &[UnionEntry],
+    representative: &Finding,
+) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for index in ordered {
+        if let Some(id) = entries[*index].finding.rule_id.as_deref() {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(id, _)| (*id).to_string())
+        .or_else(|| representative.rule_id.clone())
 }
 
 /// Majority vote per fact field. A tie resolves to `unknown`: the merged finding
@@ -1389,6 +1440,7 @@ fn write_union_artifacts(
     run: &MultiRunReport,
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
+    artefacts: crate::review::ArtefactMode,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
     write_json(&output.join("findings.union.json"), union)?;
@@ -1420,10 +1472,12 @@ fn write_union_artifacts(
         output.join("review.md"),
         crate::report::render_markdown(report, baseline_diff),
     )?;
-    write_json(
-        &output.join("results.sarif"),
-        &crate::report::render_sarif(report),
-    )?;
+    if artefacts.writes_sarif() {
+        write_json(
+            &output.join("results.sarif"),
+            &crate::report::render_sarif(report),
+        )?;
+    }
     Ok(())
 }
 
@@ -1569,6 +1623,7 @@ mod tests {
     ) -> Finding {
         Finding {
             pattern_id: pattern,
+            rule_id: None,
             path: "payment.py".into(),
             line_start: start,
             line_end: end,
@@ -2044,22 +2099,33 @@ mod tests {
     // One `review` entry is one submission, not one request: a submission that
     // cites a file the model has not read is refused, so the provider reads the
     // file first and answers the submission on the next round.
+    /// A model with a script, behind `Arc<Mutex<_>>` so it can be cloned into
+    /// the transport Thegan's loop drives.
+    #[derive(Clone)]
     struct ScriptedProvider {
-        review: std::sync::Mutex<std::collections::VecDeque<Value>>,
-        verdicts: std::sync::Mutex<std::collections::VecDeque<Value>>,
-        prompts: std::sync::Mutex<Vec<String>>,
-        dedup_prompts: std::sync::Mutex<Vec<String>>,
+        review: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        verdicts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        dedup_prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl ScriptedProvider {
         fn new(review: Vec<Value>, verdicts: Vec<Value>) -> Self {
             Self {
-                review: std::sync::Mutex::new(review.into()),
-                verdicts: std::sync::Mutex::new(verdicts.into()),
-                prompts: std::sync::Mutex::new(Vec::new()),
-                dedup_prompts: std::sync::Mutex::new(Vec::new()),
+                review: std::sync::Arc::new(std::sync::Mutex::new(review.into())),
+                verdicts: std::sync::Arc::new(std::sync::Mutex::new(verdicts.into())),
+                prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                dedup_prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
+    }
+
+    /// Whether the offered tools say this call is the adjudication: the one
+    /// that offers `submit_verdicts`.
+    fn is_adjudication(tools: &[Value]) -> bool {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"))
     }
 
     /// One round that reads a range of a file of the unit.
@@ -2070,9 +2136,11 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [{
+                "id": "call_read",
+                "type": "function",
                 "function": {
-                    "name": crate::providers::READ_FILE_TOOL_NAME,
-                    "arguments": json!({"path": path, "line_start": start, "line_end": end})
+                    "name": "read",
+                    "arguments": json!({"path": path, "offset": start, "limit": end})
                         .to_string()
                 }
             }]}}]}),
@@ -2101,7 +2169,8 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [
-                {"function": {"name": "submit_findings", "arguments": payload.to_string()}}
+                {"id": "call_submit", "type": "function",
+                 "function": {"name": "submit_findings", "arguments": payload.to_string()}}
             ]}}]}),
         }
     }
@@ -2113,55 +2182,114 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [
-                {"function": {"name": "submit_verdicts", "arguments": payload.to_string()}}
+                {"id": "call_test", "type": "function", "function": {"name": "submit_verdicts", "arguments": payload.to_string()}}
             ]}}]}),
+        }
+    }
+
+    /// The scripted provider as Thegan's transport.
+    impl thegan::agent::Transport for ScriptedProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round(messages, tools) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round(messages, tools)?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One round, in Thegan's shapes. The offered tools say which call this
+        /// is: the adjudication is the one that offers `submit_verdicts`.
+        fn round(
+            &self,
+            incoming: &[thegan::agent::Message],
+            tools: &[Value],
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let adjudication = tools
+                .iter()
+                .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"));
+            let completion = if adjudication {
+                self.dedup_prompts.lock().unwrap().push(String::new());
+                let payload = self
+                    .verdicts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted dedup provider ran out of responses");
+                verdict_completion(payload)
+            } else {
+                let as_values: Vec<Value> = incoming
+                    .iter()
+                    .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                    .collect();
+                self.scripted_round(&as_values)
+                    .map_err(|error| error.to_string())?
+            };
+            let mut message = completion
+                .raw_response
+                .pointer("/choices/0/message")
+                .cloned()
+                .unwrap_or_else(|| json!({ "content": "" }));
+            if message.get("role").is_none() {
+                message["role"] = json!("assistant");
+            }
+            let message: thegan::agent::Message =
+                serde_json::from_value(message).map_err(|error| error.to_string())?;
+            let usage = completion.usage.clone().unwrap_or_else(|| json!({}));
+            Ok((
+                message,
+                thegan::agent::Usage {
+                    prompt_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    completion_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    total_tokens: usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cost: usage.get("cost").and_then(Value::as_f64),
+                },
+            ))
         }
     }
 
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
-        async fn review_round(
-            &self,
-            messages: &[Value],
-        ) -> std::result::Result<Completion, ProviderError> {
-            self.prompts.lock().unwrap().push(
-                messages
-                    .iter()
-                    .map(|message| message.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-            let next = self
-                .review
-                .lock()
-                .unwrap()
-                .front()
-                .cloned()
-                .expect("scripted review provider ran out of responses");
-            let read: Vec<String> = messages
-                .iter()
-                .filter(|message| message["role"] == "assistant")
-                .filter_map(|message| message["tool_calls"].as_array().cloned())
-                .flatten()
-                .filter(|call| {
-                    call["function"]["name"].as_str() == Some(crate::providers::READ_FILE_TOOL_NAME)
-                })
-                .filter_map(|call| {
-                    let arguments: Value =
-                        serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
-                    arguments["path"].as_str().map(str::to_string)
-                })
-                .collect();
-            // Read every cited file once before submitting, so the refusal for
-            // an unread file does not turn every scripted run into a repair.
-            let missing = cited_paths(&next)
-                .into_iter()
-                .find(|path| !read.iter().any(|name| name == path));
-            if let Some(path) = missing {
-                return Ok(read_round(&path, 1, 100_000));
-            }
-            let payload = self.review.lock().unwrap().pop_front().unwrap();
-            Ok(completion(payload))
+        /// The review runs on Thegan's loop, which owns its provider; this
+        /// hands it the scripted one.
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(thegan::agent::Provider::with_transport(
+                std::sync::Arc::new(self.clone()),
+            ))
         }
 
         async fn submit_contract(
@@ -2188,6 +2316,53 @@ mod tests {
         }
     }
 
+    impl ScriptedProvider {
+        /// One scripted round: record what the model was shown, then read every
+        /// cited file once before submitting, so the refusal for an unread file
+        /// does not turn every scripted run into a repair.
+        fn scripted_round(
+            &self,
+            messages: &[Value],
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.prompts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .map(|message| message.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            let next = self
+                .review
+                .lock()
+                .unwrap()
+                .front()
+                .cloned()
+                .expect("scripted review provider ran out of responses");
+            let read: Vec<String> = messages
+                .iter()
+                .filter(|message| message["role"] == "assistant")
+                .filter_map(|message| message["tool_calls"].as_array().cloned())
+                .flatten()
+                .filter(|call| call["function"]["name"].as_str() == Some("read"))
+                .filter_map(|call| {
+                    let arguments: Value =
+                        serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
+                    arguments["path"].as_str().map(str::to_string)
+                })
+                .collect();
+            // Read every cited file once before submitting, so the refusal for
+            // an unread file does not turn every scripted run into a repair.
+            let missing = cited_paths(&next)
+                .into_iter()
+                .find(|path| !read.iter().any(|name| name == path));
+            if let Some(path) = missing {
+                return Ok(read_round(&path, 1, 100_000));
+            }
+            let payload = self.review.lock().unwrap().pop_front().unwrap();
+            Ok(completion(payload))
+        }
+    }
+
     fn payload(start: usize, end: usize, message: &str) -> Value {
         payload_full("EH02", start, end, message, "pass")
     }
@@ -2209,6 +2384,7 @@ mod tests {
     ) -> Value {
         json!({"findings": [{
             "pattern_id": pattern,
+            "rule_id": null,
             "path": path,
             "line_start": start,
             "line_end": end,
@@ -2272,6 +2448,8 @@ mod tests {
                 extend_prompt: None,
                 policy_path: None,
                 output_dir: output.to_path_buf(),
+                artefacts: crate::review::ArtefactMode::default(),
+                rules: None,
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
@@ -2281,7 +2459,6 @@ mod tests {
                 max_units: 10,
                 fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
                 baseline_aware: false,
-                max_repairs: 2,
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
                 refute: crate::review::RefuteOptions::default(),
@@ -2467,28 +2644,13 @@ mod tests {
     async fn a_failing_run_is_recorded_and_the_rest_still_merge() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct FlakyProvider {
             inner: ScriptedProvider,
-            calls: std::sync::Mutex<usize>,
+            calls: std::sync::Arc<std::sync::Mutex<usize>>,
         }
         #[async_trait::async_trait]
         impl ReviewProvider for FlakyProvider {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                // The third round is the second run's first: one read and one
-                // submission per run, so this kills run 2.
-                if call == 3 {
-                    return Err(ProviderError::http(500, "upstream exploded".into()));
-                }
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 contract: &ToolContract,
@@ -2502,6 +2664,71 @@ mod tests {
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
             }
+
+            /// The review runs on Thegan's loop, so the failure is injected
+            /// there: the wrapper is the transport, and it counts the calls.
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
+            }
+        }
+
+        impl thegan::agent::Transport for FlakyProvider {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move { self.round(messages, tools) })
+            }
+
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.round(messages, tools)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl FlakyProvider {
+            fn round(
+                &self,
+                incoming: &[thegan::agent::Message],
+                tools: &[Value],
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                // The third call is the second run's first: one read and one
+                // submission per run, so this kills run 2. Thegan retries a
+                // transport failure once, so the fourth call fails too.
+                if (3..=4).contains(&call) {
+                    // The shape a provider reports an HTTP failure in.
+                    return Err("openrouter 500: upstream exploded".into());
+                }
+                self.inner.round(incoming, tools)
+            }
         }
         let provider = FlakyProvider {
             inner: ScriptedProvider::new(
@@ -2510,7 +2737,7 @@ mod tests {
                     {"pair_id": "p000", "verdict": "same", "reason": "same"}
                 ]})],
             ),
-            calls: std::sync::Mutex::new(0),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
         };
         let outcome = MultiReviewer::new(&provider)
             .run(&multi_options(
@@ -2529,7 +2756,7 @@ mod tests {
             .error
             .as_deref()
             .unwrap()
-            .contains("HTTP 500"));
+            .contains("upstream exploded"));
         // The union still merged the two survivors.
         assert_eq!(outcome.report.findings.len(), 1);
         // The failed run is not in the denominator, and the summary says so:
@@ -2555,17 +2782,12 @@ mod tests {
     async fn a_dedup_failure_falls_back_to_exact_keys_and_says_so() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct NoDedupProvider {
             inner: ScriptedProvider,
         }
         #[async_trait::async_trait]
         impl ReviewProvider for NoDedupProvider {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 _contract: &ToolContract,
@@ -2578,6 +2800,64 @@ mod tests {
             }
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
+            }
+
+            /// The adjudication runs on Thegan's loop now, so the refusal has to
+            /// happen in the transport: this wrapper is the transport.
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
+            }
+        }
+
+        impl thegan::agent::Transport for NoDedupProvider {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    if is_adjudication(tools) {
+                        return Err("openrouter 400: no dedup endpoint".to_string());
+                    }
+                    self.inner.round(messages, tools)
+                })
+            }
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.complete_round(messages, tools)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl NoDedupProvider {
+            fn complete_round(
+                &self,
+                messages: &[thegan::agent::Message],
+                tools: &[Value],
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
+                if is_adjudication(tools) {
+                    return Err("openrouter 400: no dedup endpoint".to_string());
+                }
+                self.inner.round(messages, tools)
             }
         }
         let provider = NoDedupProvider {
@@ -2706,26 +2986,24 @@ mod tests {
             ))
             .await
             .unwrap();
+        // One turn, two model calls: the first submission was refused and the
+        // model fixed it in the second. Thegan bills the turn, so the usage is
+        // one entry that counts both calls.
         assert_eq!(outcome.run.dedup.calls, 2);
-        assert_eq!(outcome.run.dedup.usage.len(), 2);
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
     }
 
     #[tokio::test]
     async fn a_failed_adjudication_keeps_the_usage_it_already_paid_for() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct OneAnswerThenFailure {
             inner: ScriptedProvider,
-            calls: std::sync::Mutex<usize>,
+            calls: std::sync::Arc<std::sync::Mutex<usize>>,
         }
         #[async_trait::async_trait]
         impl ReviewProvider for OneAnswerThenFailure {
-            async fn review_round(
-                &self,
-                messages: &[Value],
-            ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.review_round(messages).await
-            }
             async fn submit_contract(
                 &self,
                 contract: &ToolContract,
@@ -2747,13 +3025,71 @@ mod tests {
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
             }
+
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
+            }
+        }
+
+        impl thegan::agent::Transport for OneAnswerThenFailure {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move { self.round(messages, tools) })
+            }
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.round(messages, tools)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl OneAnswerThenFailure {
+            fn round(
+                &self,
+                messages: &[thegan::agent::Message],
+                tools: &[Value],
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
+                if is_adjudication(tools) {
+                    let call = {
+                        let mut calls = self.calls.lock().unwrap();
+                        *calls += 1;
+                        *calls
+                    };
+                    if call > 1 {
+                        return Err("openrouter 400: upstream gone".to_string());
+                    }
+                }
+                self.inner.round(messages, tools)
+            }
         }
         let provider = OneAnswerThenFailure {
             inner: ScriptedProvider::new(
                 vec![payload(17, 19, "a"), payload(18, 19, "b")],
                 vec![json!({"verdicts": []})],
             ),
-            calls: std::sync::Mutex::new(0),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
         };
         let outcome = MultiReviewer::new(&provider)
             .run(&multi_options(
@@ -2765,8 +3101,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome.run.dedup.status, "fallback");
-        // One billed, rejected answer plus one failed transport call.
-        assert_eq!(outcome.run.dedup.calls, 2);
+        // The first answer was billed and rejected; the call after it failed,
+        // and a call that never returned is not billed. The usage of the one
+        // that did is kept.
+        assert_eq!(outcome.run.dedup.calls, 1);
         assert_eq!(outcome.run.dedup.usage.len(), 1);
     }
 

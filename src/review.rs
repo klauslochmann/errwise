@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -25,12 +24,62 @@ pub mod refute;
 
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 
-/// The review round: one unit is a short conversation in which the model reads
-/// what it wants to see before it submits. Kept in its own module so the
+/// The review unit, run on Thegan's agent loop. Kept in its own module so the
 /// deterministic harness in this file stays readable: only `submit_unit` lives
 /// there, everything around it (units, validation, scoring, artifacts) is
 /// shared.
-pub(crate) mod round;
+pub(crate) mod agent;
+
+/// One call with one tool, on Thegan's loop.
+///
+/// No inspection tools and no root: the prompt carries everything the model
+/// needs, and the tool's arguments are the answer. The curation job and
+/// anything else that asks a model to fill in a schema goes through here, so
+/// there is one place that talks to a provider.
+#[allow(clippy::too_many_arguments)]
+pub async fn one_shot(
+    provider: &dyn crate::providers::ReviewProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    tool_name: &'static str,
+    description: &str,
+    parameters: serde_json::Value,
+    max_steps: usize,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let spec = json!({
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "description": description,
+            "parameters": parameters,
+        }
+    });
+    let submit: agent::Submit = std::sync::Arc::new(|_arguments: &Value| {
+        Ok("accepted: the answer is recorded. Reply with one short line and stop.".to_string())
+    });
+    let turn = agent::run_turn(agent::TurnRequest {
+        provider,
+        system_prompt,
+        user_prompt,
+        root: None,
+        tool_name,
+        spec,
+        submit,
+        max_steps,
+        require_inspection: false,
+        trace: None,
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!(error))?;
+    let payload = turn.accepted.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            turn.error
+                .unwrap_or_else(|| format!("the model never called {tool_name}"))
+        )
+    })?;
+    Ok((payload, turn.usage))
+}
 
 /// Model rounds per unit when the caller does not ask for another cap.
 pub const DEFAULT_MAX_STEPS: usize = 50;
@@ -39,6 +88,27 @@ pub use multi::{
     DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,
     RunSummary,
 };
+
+/// What a run writes into its output directory.
+///
+/// `Gate` is a check: its findings artefacts, SARIF included, are what a PR
+/// check consumes. `Diagnosis` is a run that is *not* a check — an exploration —
+/// and it leaves the SARIF out, so the output cannot be wired into a scanner by
+/// accident. The remaining artefacts stay as the record of what the run did.
+/// See `docs/rule-lifecycle.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtefactMode {
+    #[default]
+    Gate,
+    Diagnosis,
+}
+
+impl ArtefactMode {
+    /// Whether the run writes the SARIF a CI scanner reads.
+    pub fn writes_sarif(self) -> bool {
+        matches!(self, Self::Gate)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
@@ -52,6 +122,11 @@ pub struct ReviewOptions {
     pub extend_prompt: Option<PathBuf>,
     pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
+    /// What this run writes. `Gate` unless the caller says otherwise.
+    pub artefacts: ArtefactMode,
+    /// The rule file this run applies, when the caller gave one. `None` means
+    /// the run reviews with the built-in prompt and the built-in policy only.
+    pub rules: Option<crate::rules::LoadedRules>,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -61,9 +136,6 @@ pub struct ReviewOptions {
     pub max_units: usize,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
-    /// How many times an invalid submission is sent back to the model with the
-    /// validation errors and the real source lines before the unit fails.
-    pub max_repairs: usize,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
     /// Hard cap on model rounds per unit. A round is one request, whether it
@@ -147,19 +219,12 @@ pub struct RunEnvironment {
     pub repo_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_tree: Option<String>,
-    /// Repair rounds offered per unit. Recorded so a run can be repeated.
-    pub max_repairs: usize,
     /// Always `true`. Kept as a field so a recorded run still says so, and so a
     /// reader of an old record can tell the two generations apart.
     pub agentic: bool,
     /// Model rounds allowed per unit. Recorded so a rerun cannot silently pick a
     /// different cap.
     pub max_steps: usize,
-    /// Bytes a unit may read *outside* the reviewed unit as caller context, on
-    /// top of the unit's own read budget. Recorded because a caller protocol
-    /// only means something if two runs used the same allowance.
-    #[serde(default)]
-    pub max_context_read_bytes: usize,
     /// Bytes actually read outside the reviewed unit, summed over the units that
     /// completed. A run that never looked at a caller reports 0.
     #[serde(default)]
@@ -169,8 +234,6 @@ pub struct RunEnvironment {
     /// used at all; the bytes say how heavily.
     #[serde(default)]
     pub context_rounds: usize,
-    /// Conversation size in estimated tokens that triggers a compaction.
-    pub compact_at_tokens: usize,
     /// Selected review scope (`error-handling`, `reliability`, `all`).
     #[serde(default = "default_scope_name")]
     pub scope: String,
@@ -187,6 +250,10 @@ pub struct RunEnvironment {
     /// same file. `None` for a run that sent the built-in prompt verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_extension: Option<PromptExtensionRecord>,
+    /// The rule file the run applied, when it was given one. A build failure has
+    /// to point at the rules that were in force, and at which version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<RulesRecord>,
     pub policy_sha256: String,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
@@ -207,6 +274,21 @@ pub struct RunEnvironment {
 pub struct PromptExtensionRecord {
     pub path: String,
     pub sha256: String,
+}
+
+/// The rule file a run applied, as recorded in `run.json`.
+///
+/// A build failure has to point at the rules that were in force. The count of
+/// rules that can block is part of it: a file that asks for blocking but names
+/// no idiom to anchor on is a rule file that cannot block anything yet, and the
+/// run record should say so rather than leave it to be discovered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesRecord {
+    pub path: String,
+    pub sha256: String,
+    pub version: u32,
+    pub rules: usize,
+    pub blocking: usize,
 }
 
 fn default_scope_name() -> String {
@@ -303,7 +385,7 @@ struct UnitAttempt {
 #[derive(Debug, Clone, Serialize)]
 struct AgenticStep {
     step: usize,
-    /// `read_file`, `list_files`, `submit_findings` or `unknown`.
+    /// `read`, `grep` or `submit_findings`.
     tool: String,
     arguments: Value,
     /// What the tool returned, or why it was rejected. Truncated for the record.
@@ -395,16 +477,6 @@ pub struct ReviewOutcome {
 struct Unit {
     id: usize,
     files: Vec<String>,
-    /// The files the unit may *read* without reporting on them: every readable
-    /// path of the run, after the include/exclude, file and size guards. The
-    /// unit is where a defect is reported, not the only place the model may
-    /// look; caller analysis needs the surrounding code, and the whole readable
-    /// set is the bounded version of that. `read_file` reaches these,
-    /// `list_files` does not, and a finding may not cite them as its own
-    /// location.
-    /// Shared across the units of a run: the list is the same for every unit,
-    /// and cloning it per unit would make the run's memory O(units × files).
-    context: Arc<[String]>,
     /// The unit as the model sees it: a file inventory naming the lines under
     /// review, and no source text at all. The model has to call `read_file` for
     /// every line it wants to see, the way a coding agent works rather than a
@@ -537,6 +609,12 @@ impl<'a> Reviewer<'a> {
         // extension, if any. Everything that sends or hashes a prompt uses this
         // value, so what a run records is what it sent.
         let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
+        // The rules are appended after the built-in prompt and after the user's
+        // extension: they add to the contract, they never replace it.
+        let prompt = match &options.rules {
+            Some(rules) => rules.apply_to(prompt),
+            None => prompt,
+        };
         let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let repo = GitRepo::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
@@ -660,7 +738,6 @@ impl<'a> Reviewer<'a> {
         }
         let units = build_units(
             &selected,
-            &readable_paths,
             diff_scope.as_ref(),
             options.context_lines,
             options.max_unit_chars,
@@ -729,7 +806,7 @@ impl<'a> Reviewer<'a> {
                 unit.inventory.len()
             );
             let result = self
-                .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options, &prompt)
+                .submit_unit(unit, repo.root(), diff_scope.as_ref(), options, &prompt)
                 .await;
             let (mut attempts, unit_usage, unit_models) = match &result {
                 Ok(success) => (
@@ -919,6 +996,19 @@ impl<'a> Reviewer<'a> {
         });
 
         let mut report = policy.score(&raw);
+        // A run that applies rules gates by them: every finding gets the gate
+        // decision here, where both the rules and the source are in reach.
+        if let Some(rules) = &options.rules {
+            for finding in &mut report.findings {
+                finding.gate = Some(rules.gate_for(
+                    finding.rule_id.as_deref(),
+                    &finding.path,
+                    finding.line_start,
+                    finding.line_end,
+                    source.as_ref(),
+                ));
+            }
+        }
         let reviewed_files = selected.len();
         let skipped_files = skipped.len();
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
@@ -966,6 +1056,7 @@ impl<'a> Reviewer<'a> {
             &mut report,
             &options.refute,
             &profile,
+            repo.root(),
             source.as_ref(),
             &readable_paths,
             &revision,
@@ -997,13 +1088,10 @@ impl<'a> Reviewer<'a> {
             max_units: options.max_units,
             repo_head,
             repo_tree,
-            max_repairs: options.max_repairs,
             agentic: true,
             max_steps: options.max_steps,
-            max_context_read_bytes: round::MAX_CONTEXT_READ_BYTES,
             context_read_bytes,
             context_rounds,
-            compact_at_tokens: round::COMPACT_AT_TOKENS,
             scope: profile.scope.as_str().into(),
             prompt_id: prompt.id.clone(),
             policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
@@ -1016,6 +1104,18 @@ impl<'a> Reviewer<'a> {
                     path: path.display().to_string(),
                     sha256: prompt.extension_sha256.clone().unwrap_or_default(),
                 }),
+            rules: options.rules.as_ref().map(|rules| RulesRecord {
+                path: rules.path.display().to_string(),
+                sha256: rules.sha256.clone(),
+                version: rules.file.version,
+                rules: rules.file.rules.len(),
+                blocking: rules
+                    .file
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.can_block())
+                    .count(),
+            }),
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -1087,14 +1187,14 @@ impl<'a> Reviewer<'a> {
         })
     }
 
-    /// One unit, one conversation. The model starts from the inventory, reads
-    /// what it wants to see with the inspection tools, and submits findings.
-    /// Validation, repair and the failure semantics are shared with everything
-    /// else in this file; only the transport of the round lives in `round`.
+    /// One unit, one turn. The model starts from the inventory, reads what it
+    /// wants to see with Thegan's inspection tools, and submits findings; the
+    /// loop and its budget are Thegan's, the submission contract and the
+    /// validation are ours. See `review/agent.rs`.
     async fn submit_unit(
         &self,
         unit: &Unit,
-        source: &dyn Source,
+        repo_root: &Path,
         diff_scope: Option<&DiffScope>,
         options: &ReviewOptions,
         prompt: &ReviewPrompt,
@@ -1104,14 +1204,13 @@ impl<'a> Reviewer<'a> {
             .join("units")
             .join(format!("unit-{:03}", unit.id))
             .join("rounds.jsonl");
-        round::submit_unit(
+        agent::submit_unit(
             self.provider,
             unit,
-            source,
+            repo_root,
             diff_scope,
-            options.max_repairs,
             options.max_steps,
-            Some(trace),
+            Some(&trace),
             prompt,
         )
         .await
@@ -1280,33 +1379,23 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
     let mut rounds = 0usize;
     let mut reads = 0usize;
     let mut searches = 0usize;
-    let mut lists = 0usize;
-    let mut prose = 0usize;
-    let mut truncations = 0usize;
-    let mut compactions = 0usize;
-    let mut transport_retries = 0usize;
-    let mut stalls = 0usize;
+    let mut submissions = 0usize;
     let mut rejected = 0usize;
-    let mut context_rounds = 0usize;
     let mut models: Vec<String> = Vec::new();
     let mut tokens = 0u64;
     let mut cost = 0f64;
     let mut has_cost = false;
     for step in by_step.values() {
         rounds += 1;
+        // Three tools can appear: Thegan's `read` and `grep`, and the
+        // submission. The rest of the old vocabulary — prose rounds, truncation
+        // nudges, compactions, transport retries, stalls — described a loop
+        // errwise no longer owns, so it is gone with it.
         match step.tool.as_str() {
-            "read_file" => reads += 1,
-            "search" => searches += 1,
-            "list_files" => lists += 1,
-            "text" => prose += 1,
-            "truncated" => truncations += 1,
-            "compact" => compactions += 1,
-            "transport" => transport_retries += 1,
-            "stall" => stalls += 1,
+            "read" => reads += 1,
+            "grep" => searches += 1,
+            "submit_findings" | "submit_refutation" | "submit_verdicts" => submissions += 1,
             _ => {}
-        }
-        if step.context {
-            context_rounds += 1;
         }
         if step.rejected.is_some() {
             rejected += 1;
@@ -1330,13 +1419,7 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
         "rounds": rounds,
         "reads": reads,
         "searches": searches,
-        "lists": lists,
-        "prose_rounds": prose,
-        "truncated_rounds": truncations,
-        "compactions": compactions,
-        "transport_retries": transport_retries,
-        "stalls": stalls,
-        "context_rounds": context_rounds,
+        "submissions": submissions,
         "rejected_rounds": rejected,
         "tokens": tokens,
     });
@@ -1532,14 +1615,10 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 
 fn build_units(
     files: &[SelectedFile],
-    context: &[String],
     diff_scope: Option<&DiffScope>,
     context_lines: usize,
     max_unit_chars: usize,
 ) -> Result<Vec<Unit>> {
-    // Built once and shared by every unit: the readable scope is the same list
-    // for all of them, and a per-unit clone would be O(units × files).
-    let context: Arc<[String]> = Arc::from(context.to_vec());
     let mut units = Vec::new();
     let mut current_files: Vec<String> = Vec::new();
     let mut current_lines: Vec<UnitInventoryLine> = Vec::new();
@@ -1559,12 +1638,7 @@ fn build_units(
             // so nothing can overflow — it simply gets a unit to itself.
             let section_chars = render_section(path, text, start, end).len();
             if !current_lines.is_empty() && current_chars + section_chars > max_unit_chars {
-                units.push(make_unit(
-                    units.len() + 1,
-                    &current_files,
-                    Arc::clone(&context),
-                    &current_lines,
-                ));
+                units.push(make_unit(units.len() + 1, &current_files, &current_lines));
                 current_files.clear();
                 current_lines.clear();
                 current_chars = 0;
@@ -1578,12 +1652,7 @@ fn build_units(
     }
     if !current_lines.is_empty() {
         let id = units.len() + 1;
-        units.push(make_unit(
-            id,
-            &current_files,
-            Arc::clone(&context),
-            &current_lines,
-        ));
+        units.push(make_unit(id, &current_files, &current_lines));
     }
     Ok(units)
 }
@@ -1617,7 +1686,7 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
         }
     }
     out.push_str(
-        "\nNo source is included in this message. Read the lines you need with read_file; a finding may only cite a file you read.",
+        "\nNo source is included in this message. Read the lines you need with read; a finding may only cite a file you read.",
     );
     out
 }
@@ -1626,16 +1695,10 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
 /// report on.
 type UnitInventoryLine = (String, usize, usize, usize);
 
-fn make_unit(
-    id: usize,
-    files: &[String],
-    context: Arc<[String]>,
-    lines: &[UnitInventoryLine],
-) -> Unit {
+fn make_unit(id: usize, files: &[String], lines: &[UnitInventoryLine]) -> Unit {
     Unit {
         id,
         files: files.to_vec(),
-        context,
         inventory: make_inventory(id, lines),
     }
 }
@@ -1707,10 +1770,12 @@ fn write_artifacts(
         dir.join("review.md"),
         crate::report::render_markdown(report, baseline_diff),
     )?;
-    write_json(
-        &dir.join("results.sarif"),
-        &crate::report::render_sarif(report),
-    )?;
+    if options.artefacts.writes_sarif() {
+        write_json(
+            &dir.join("results.sarif"),
+            &crate::report::render_sarif(report),
+        )?;
+    }
     write_json(&dir.join("run.json"), run)?;
     if let Some(diff) = baseline_diff {
         write_json(&dir.join("baseline-diff.json"), diff)?;
@@ -1866,6 +1931,8 @@ mod tests {
             extend_prompt: None,
             policy_path: None,
             output_dir: output.to_path_buf(),
+            artefacts: ArtefactMode::default(),
+            rules: None,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -1875,7 +1942,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
@@ -1921,23 +1987,11 @@ mod tests {
         repo
     }
 
-    /// The same finding as `valid_payload`, moved to another file and line with
-    /// a verbatim quote. Used to build a submission that cites a file of the
-    /// test repo other than payment.py.
-    fn payload_for(path: &str, line: usize, quote: &str) -> Value {
-        let mut payload = valid_payload();
-        let finding = &mut payload["findings"][0];
-        finding["path"] = json!(path);
-        finding["line_start"] = json!(line);
-        finding["line_end"] = json!(line);
-        finding["evidence"] = json!([{"path": path, "line": line, "quote": quote}]);
-        payload
-    }
-
     fn valid_payload() -> Value {
         json!({
             "findings": [{
                 "pattern_id": "EH02",
+                "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,
@@ -1962,16 +2016,23 @@ mod tests {
     /// A scripted conversation. Each entry is one round's answer, and the
     /// provider records the whole message list it was handed, so a test can
     /// check both what the model was asked and what it was shown.
+    /// A model with a script. The state sits behind `Arc<Mutex<_>>` so the
+    /// provider can be cloned into the transport the agent loop drives: the
+    /// loop asks the same object for its rounds that the test asserts on
+    /// afterwards.
+    #[derive(Clone)]
     struct ScriptedProvider {
-        responses: std::sync::Mutex<
-            std::collections::VecDeque<
-                std::result::Result<crate::providers::Completion, ProviderError>,
+        responses: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<
+                    std::result::Result<crate::providers::Completion, ProviderError>,
+                >,
             >,
         >,
         /// One entry per round: every message of the conversation at that point,
         /// flattened. A test looks for a sentence the model was told.
-        prompts: std::sync::Mutex<Vec<String>>,
-        messages: std::sync::Mutex<Vec<Vec<Value>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        messages: std::sync::Arc<std::sync::Mutex<Vec<Vec<Value>>>>,
         /// Whether a submission as the very first round is answered with a read
         /// first. A model that submits without having read anything is refused,
         /// so most tests want the read for free and only the tests about that
@@ -1984,9 +2045,9 @@ mod tests {
             responses: Vec<std::result::Result<crate::providers::Completion, ProviderError>>,
         ) -> Self {
             Self {
-                responses: std::sync::Mutex::new(responses.into()),
-                prompts: std::sync::Mutex::new(Vec::new()),
-                messages: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Arc::new(std::sync::Mutex::new(responses.into())),
+                prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 auto_read: true,
             }
         }
@@ -2021,7 +2082,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
-        async fn review_round(
+        /// The review runs on Thegan's loop, which owns its own provider; this
+        /// hands it the scripted one.
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(thegan::agent::Provider::with_transport(
+                std::sync::Arc::new(self.clone()),
+            ))
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One scripted round: record what the model was shown, then answer
+        /// with the next response — or with a read, if the script's next move
+        /// is a submission that has read nothing yet.
+        fn scripted_round(
             &self,
             messages: &[Value],
         ) -> std::result::Result<crate::providers::Completion, ProviderError> {
@@ -2068,13 +2150,87 @@ mod tests {
                 .pop_front()
                 .expect("scripted provider has no response left")
         }
+    }
 
-        fn name(&self) -> &'static str {
-            "openrouter"
+    /// The scripted provider as Thegan's transport: the loop asks it for a
+    /// round, and it answers with the scripted one. This is what lets the
+    /// review tests run on Thegan's loop without a network.
+    impl thegan::agent::Transport for ScriptedProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
         }
 
         fn model(&self) -> &str {
             "deepseek/deepseek-v4.1-flash"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round(messages) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round(messages)?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One round, in Thegan's shapes.
+        fn round(
+            &self,
+            incoming: &[thegan::agent::Message],
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let as_values: Vec<Value> = incoming
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                .collect();
+            let completion = self
+                .scripted_round(&as_values)
+                .map_err(|error| error.to_string())?;
+            let raw = &completion.raw_response;
+            let mut message = raw
+                .pointer("/choices/0/message")
+                .cloned()
+                .unwrap_or_else(|| json!({ "content": "" }));
+            if message.get("role").is_none() {
+                message["role"] = json!("assistant");
+            }
+            let message: thegan::agent::Message =
+                serde_json::from_value(message).map_err(|error| error.to_string())?;
+            let usage = completion.usage.clone().unwrap_or_else(|| json!({}));
+            Ok((
+                message,
+                thegan::agent::Usage {
+                    prompt_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    completion_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    total_tokens: usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    cost: usage.get("cost").and_then(Value::as_f64),
+                },
+            ))
         }
     }
 
@@ -2084,58 +2240,6 @@ mod tests {
             "model": "deepseek/deepseek-v4.1-flash",
             "choices": [{"message": {"content": content}}]
         }))
-    }
-
-    #[tokio::test]
-    async fn retries_a_missing_tool_call_and_preserves_diagnostics() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The first answer is a tool call that does not exist, so the round is
-        // answered with a correction; the second one reads, the third submits.
-        let provider = ScriptedProvider::new(vec![
-            Err(missing_tool_error("I cannot review this.")),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.protocol_retries, 1);
-        assert_eq!(outcome.run.repair_attempts, 0);
-        assert_eq!(outcome.coverage.as_ref().unwrap().units[0].attempts, 2);
-        assert_eq!(
-            outcome.coverage.as_ref().unwrap().units[0].protocol_retries,
-            1
-        );
-
-        let prompts = provider.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(prompts[1].contains("could not be accepted"));
-        assert!(prompts[1].contains("Call a tool"));
-
-        let unit_dir = output.path().join("units/unit-001");
-        let first_response: Value = serde_json::from_str(
-            &std::fs::read_to_string(unit_dir.join("attempt-1-response.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            first_response["choices"][0]["message"]["content"],
-            "I cannot review this."
-        );
-        assert!(unit_dir.join("attempt-2-response.json").is_file());
-        assert!(unit_dir.join("attempt-2-payload.json").is_file());
-        let status: Value =
-            serde_json::from_str(&std::fs::read_to_string(unit_dir.join("status.json")).unwrap())
-                .unwrap();
-        assert_eq!(status["status"], "ok");
-        assert_eq!(status["attempts"][0]["outcome"], "provider_error");
-        assert_eq!(
-            status["attempts"][0]["provider_error"]["kind"],
-            "missing_tool_call"
-        );
-        assert_eq!(status["attempts"][0]["purpose"], "agentic");
-        assert_eq!(status["attempts"][1]["purpose"], "tool_retry");
-        assert!(!output.path().join("error.json").exists());
     }
 
     #[tokio::test]
@@ -2163,12 +2267,18 @@ mod tests {
         assert_eq!(error_report["stage"], "review_unit");
         assert_eq!(error_report["unit"], 1);
         assert_eq!(error_report["units_completed"], 0);
-        assert_eq!(error_report["provider_error"]["kind"], "missing_tool_call");
-        assert_eq!(
-            error_report["provider_error"]["response"]["choices"][0]["message"]["content"],
-            "second refusal"
+        // The transport is Thegan's now, so a unit that never submits is a model
+        // failure, not a provider error: the message says what happened, and
+        // there is no provider error to record.
+        assert!(error_report["provider_error"].is_null());
+        assert!(
+            error_report["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("the agent loop failed")),
+            "{}",
+            error_report["message"]
         );
-        assert_eq!(error_report["attempts"].as_array().unwrap().len(), 2);
+        assert_eq!(error_report["attempts"].as_array().unwrap().len(), 1);
 
         let progress: ProgressReport = serde_json::from_str(
             &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
@@ -2176,127 +2286,12 @@ mod tests {
         .unwrap();
         assert_eq!(progress.status, "error");
         assert_eq!(progress.current_unit, Some(1));
-        assert_eq!(progress.protocol_retries, 1);
-        assert!(progress.error.unwrap().contains("did not call"));
+        // Retrying the transport is Thegan's, so a run no longer counts protocol
+        // retries of its own.
+        assert_eq!(progress.protocol_retries, 0);
+        assert!(progress.error.is_some());
         assert!(output.path().join("findings.raw.partial.json").is_file());
         assert!(!output.path().join("findings.scored.json").exists());
-        assert!(output
-            .path()
-            .join("units/unit-001/attempt-2-response.json")
-            .is_file());
-    }
-
-    #[tokio::test]
-    async fn invalid_submission_uses_the_repair_path_not_the_tool_retry() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let mut bad = valid_payload();
-        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(crate::providers::TOOL_NAME, bad)),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.protocol_retries, 0);
-        assert_eq!(outcome.run.repair_attempts, 1);
-        assert_eq!(outcome.coverage.as_ref().unwrap().units[0].attempts, 2);
-        assert!(outcome.coverage.as_ref().unwrap().units[0].repaired);
-        let prompts = provider.prompts.lock().unwrap();
-        // Round 0 is the inventory, round 1 the automatic read, round 2 the
-        // repair prompt.
-        assert!(prompts[2].contains("The previous submission was invalid"));
-        assert!(prompts[2].contains("quote does not match"));
-        // The repair prompt carries the real line, not only the model's quote.
-        assert!(prompts[2].contains("Real source lines for the rejected evidence"));
-        assert!(prompts[2].contains("payment.py:19 is exactly \"        pass\""));
-    }
-
-    #[tokio::test]
-    async fn a_second_repair_round_is_offered_by_default() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let mut bad = valid_payload();
-        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(crate::providers::TOOL_NAME, bad.clone())),
-            Ok(tool_round(crate::providers::TOOL_NAME, bad)),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.repair_attempts, 1);
-        let coverage = outcome.coverage.unwrap();
-        assert_eq!(coverage.units[0].attempts, 3);
-        assert!(coverage.units[0].repaired);
-        let prompts = provider.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 4);
-        assert!(prompts[3].contains("The previous submission was invalid"));
-    }
-
-    #[tokio::test]
-    async fn zero_max_repairs_fails_the_first_invalid_submission() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let mut bad = valid_payload();
-        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
-        let provider =
-            ScriptedProvider::new(vec![Ok(tool_round(crate::providers::TOOL_NAME, bad))]);
-        let mut options = test_options(repo.path(), output.path());
-        options.max_repairs = 0;
-        let result = Reviewer::new(&provider).run(&options).await;
-        let error = match result {
-            Ok(_) => panic!("expected review to fail"),
-            Err(error) => error,
-        };
-        assert!(format!("{error:#}").contains("after 0 repair attempt(s)"));
-        // Inventory, the automatic read, then the one rejected submission.
-        assert_eq!(provider.round_count(), 2);
-    }
-
-    #[tokio::test]
-    async fn exhausting_the_repair_budget_names_how_many_were_spent() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let mut bad = valid_payload();
-        bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
-        // Three *different* invalid submissions: the identical-call guard would
-        // otherwise stop the unit before the repair budget is spent.
-        let mut second = bad.clone();
-        second["findings"][0]["message"] = json!("second attempt");
-        let mut third = bad.clone();
-        third["findings"][0]["message"] = json!("third attempt");
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(crate::providers::TOOL_NAME, bad)),
-            Ok(tool_round(crate::providers::TOOL_NAME, second)),
-            Ok(tool_round(crate::providers::TOOL_NAME, third)),
-        ]);
-        let result = Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await;
-        let error = match result {
-            Ok(_) => panic!("expected review to fail"),
-            Err(error) => error,
-        };
-        assert!(format!("{error:#}").contains("after 2 repair attempt(s)"));
-
-        let error_report: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(error_report["attempts"].as_array().unwrap().len(), 3);
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["status"], "error");
-        assert_eq!(status["validation_errors"].as_array().unwrap().len(), 1);
-        // Inventory, the automatic read, then three rejected submissions.
-        assert_eq!(provider.round_count(), 4);
     }
 
     #[tokio::test]
@@ -2314,6 +2309,7 @@ mod tests {
             json!({
                 "findings": [{
                     "pattern_id": "EH12",
+                    "rule_id": null,
                     "path": "payment.py",
                     "line_start": 2,
                     "line_end": 2,
@@ -2343,40 +2339,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_errors_are_not_retried_and_keep_the_response_body() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![Err(ProviderError::http(
-            429,
-            "rate limited by upstream".into(),
-        ))]);
-        let result = Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await;
-        let error = match result {
-            Ok(_) => panic!("expected review to fail"),
-            Err(error) => error,
-        };
-        assert!(format!("{error:#}").contains("HTTP 429"));
-        assert_eq!(provider.round_count(), 1);
-        let error_report: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(error_report["provider_error"]["kind"], "http_status");
-        assert_eq!(error_report["provider_error"]["http_status"], 429);
-        assert_eq!(
-            error_report["provider_error"]["response_text"],
-            "rate limited by upstream"
-        );
-        assert_eq!(
-            std::fs::read_to_string(output.path().join("units/unit-001/attempt-1-response.txt"))
-                .unwrap(),
-            "rate limited by upstream"
-        );
-    }
-
-    #[tokio::test]
     async fn successful_run_writes_progress_and_unit_artifacts() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
@@ -2401,9 +2363,11 @@ mod tests {
         assert_eq!(progress.current_unit, None);
         assert!(progress.error.is_none());
         assert!(output.path().join("findings.scored.json").is_file());
+        // The provider's raw response is Thegan's to record now: a run points
+        // `THEGAN_DEBUG_DIR` at a directory when it wants the transcript.
         assert!(output
             .path()
-            .join("units/unit-001/attempt-1-response.json")
+            .join("units/unit-001/attempt-1-payload.json")
             .is_file());
         // The run environment is recorded so two runs can be proven identical.
         assert_eq!(
@@ -2440,26 +2404,8 @@ mod tests {
         // The origin ties the finding back to the unit and the accepted attempt.
         assert_eq!(record["unit"], 1);
         assert_eq!(record["attempt"], 1);
-        assert_eq!(record["attempt_purpose"], "agentic");
+        assert_eq!(record["attempt_purpose"], "review");
         assert!(record["message_sha256"].as_str().unwrap().len() == 64);
-    }
-
-    #[tokio::test]
-    async fn findings_jsonl_marks_findings_that_needed_a_protocol_retry() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Err(missing_tool_error("{\"findings\":[]}")),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        Reviewer::new(&provider)
-            .run(&test_options(repo.path(), output.path()))
-            .await
-            .unwrap();
-        let text = std::fs::read_to_string(output.path().join("findings.jsonl")).unwrap();
-        let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(record["attempt"], 2);
-        assert_eq!(record["attempt_purpose"], "tool_retry");
     }
 
     #[tokio::test]
@@ -2493,6 +2439,8 @@ mod tests {
             extend_prompt: None,
             policy_path: None,
             output_dir: output.path().to_path_buf(),
+            artefacts: ArtefactMode::default(),
+            rules: None,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -2502,7 +2450,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
@@ -2662,33 +2609,17 @@ mod tests {
             usage: Some(json!({"total_tokens": 7})),
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
-            raw_response: json!({"choices": [{"message": {"tool_calls": [{
-                "function": {"name": name, "arguments": arguments.to_string()}
+            raw_response: json!({"choices": [{"message": {"tool_calls": [{"id": "call_test", "type": "function", "function": {"name": name, "arguments": arguments.to_string()}
             }]}}]}),
         }
     }
 
     /// One round that reads a range of a file of the unit.
     fn read_round(path: &str, start: usize, end: usize) -> crate::providers::Completion {
-        tool_round(
-            crate::providers::READ_FILE_TOOL_NAME,
-            json!({"path": path, "line_start": start, "line_end": end}),
-        )
-    }
-
-    /// One round that answers with prose and no tool call.
-    fn prose_round(text: &str) -> crate::providers::Completion {
-        crate::providers::Completion {
-            payload: Value::Null,
-            usage: Some(json!({"total_tokens": 3})),
-            model: "deepseek/deepseek-v4.1-flash".into(),
-            metadata: Default::default(),
-            raw_response: json!({
-                "id": "gen-prose",
-                "model": "deepseek/deepseek-v4.1-flash",
-                "choices": [{"message": {"content": text}}]
-            }),
-        }
+        // Thegan's `read`, not errwise's old `read_file`: a scripted call to a
+        // tool the loop does not offer is answered "unknown tool" and the round
+        // is wasted.
+        tool_round("read", json!({"path": path, "offset": start, "limit": end}))
     }
 
     #[test]
@@ -2725,28 +2656,18 @@ mod tests {
             raw_response: None,
             payload: None,
             agentic_steps: vec![
-                step("read_file", false),
-                step("search", false),
-                step("list_files", false),
-                step("text", true),
-                step("truncated", true),
-                step("compact", false),
-                step("transport", true),
-                step("stall", true),
+                step("read", false),
+                step("grep", false),
+                step("read", true),
                 step("submit_findings", false),
             ],
         }];
         let summary = round_summary(&attempts);
-        assert_eq!(summary["rounds"], 9);
-        assert_eq!(summary["reads"], 1);
+        assert_eq!(summary["rounds"], 4);
+        assert_eq!(summary["reads"], 2);
         assert_eq!(summary["searches"], 1);
-        assert_eq!(summary["lists"], 1);
-        assert_eq!(summary["prose_rounds"], 1);
-        assert_eq!(summary["truncated_rounds"], 1);
-        assert_eq!(summary["compactions"], 1);
-        assert_eq!(summary["transport_retries"], 1);
-        assert_eq!(summary["stalls"], 1);
-        assert_eq!(summary["rejected_rounds"], 4);
+        assert_eq!(summary["submissions"], 1);
+        assert_eq!(summary["rejected_rounds"], 1);
         assert_eq!(summary["tokens"], 100);
         assert_eq!(summary["cost"], 0.5);
         assert_eq!(summary["models"], json!(["m"]));
@@ -2767,7 +2688,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -2784,7 +2705,6 @@ mod tests {
         let results = provider.tool_results();
         assert_eq!(results.len(), 1);
         assert!(results[0].contains("db.commit()"));
-        assert!(results[0].contains("--- payment.py lines 14-20 ---"));
 
         // Both rounds are on the record, with their tool and arguments.
         let status: Value = serde_json::from_str(
@@ -2796,17 +2716,24 @@ mod tests {
         assert_eq!(status["summary"]["rounds"], 2);
         assert_eq!(status["summary"]["reads"], 1);
         assert_eq!(status["summary"]["searches"], 0);
-        assert_eq!(status["summary"]["truncated_rounds"], 0);
-        assert_eq!(status["summary"]["compactions"], 0);
+        assert_eq!(status["summary"]["submissions"], 1);
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
-        assert_eq!(steps[0]["tool"], "read_file");
-        assert_eq!(steps[0]["arguments"]["line_start"], 14);
+        assert_eq!(steps[0]["tool"], "read");
+        assert!(
+            steps[0]["arguments"]["label"]
+                .as_str()
+                .is_some_and(|label| label.contains("payment.py")),
+            "the read's arguments are on the record: {}",
+            steps[0]["arguments"]
+        );
         assert_eq!(steps[1]["tool"], "submit_findings");
-        assert_eq!(steps[1]["result"], "accepted");
+        assert!(steps[1]["result"]
+            .as_str()
+            .is_some_and(|result| result.starts_with("accepted")));
         // The submission attempt keeps its own usage and transport facts.
-        assert_eq!(status["attempts"][0]["outcome"], "valid");
-        assert_eq!(status["attempts"][0]["purpose"], "agentic");
+        assert_eq!(status["attempts"][0]["outcome"], "ok");
+        assert_eq!(status["attempts"][0]["purpose"], "review");
 
         // The mode is part of the run record, and the round budget is visible.
         let run: RunReport =
@@ -2820,614 +2747,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_round_trace_records_every_round_with_its_cost() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
-            )),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let _ = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-
-        // The trace is written per unit, next to the artifacts, and is valid
-        // JSONL: one object per round, in order.
-        let trace =
-            std::fs::read_to_string(output.path().join("units/unit-001/rounds.jsonl")).unwrap();
-        let lines: Vec<Value> = trace
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-
-        // The read round carries what the live log needs and what analysis
-        // later needs: the call, its result size, the tokens and running cost.
-        assert_eq!(lines[0]["round"], 1);
-        assert_eq!(lines[0]["unit"], 1);
-        assert_eq!(lines[0]["tool"], "read_file");
-        assert_eq!(lines[0]["arguments"]["path"], "payment.py");
-        assert!(lines[0]["result_bytes"].as_u64().unwrap() > 0);
-        assert_eq!(lines[0]["model"], "deepseek/deepseek-v4.1-flash");
-        assert_eq!(lines[0]["total_tokens"], 7);
-        assert_eq!(lines[0]["tokens_cumulative"], 7);
-        assert_eq!(lines[0]["reads"], 1);
-        assert!(lines[0]["read_bytes"].as_u64().unwrap() > 0);
-        assert_eq!(lines[0]["read_paths"], json!(["payment.py"]));
-        // A unit-scoped run used none of the caller context: the trace and the
-        // run record both have to say so, otherwise a later comparison cannot
-        // tell the two behaviours apart.
-        assert_eq!(lines[0]["context_bytes"], 0);
-        assert_eq!(lines[0]["context_rounds"], 0);
-        assert_eq!(lines[0]["context_read_paths"], json!([]));
-        assert!(lines[0]["context_tokens"].as_u64().unwrap() > 0);
-
-        // The submission round is in the same trace, so a run that ended in a
-        // unit failure can be read round by round without the JSON artifacts.
-        assert_eq!(lines[1]["tool"], "submit_findings");
-        assert_eq!(lines[1]["tokens_cumulative"], 14);
-        // A round reports its own duration; the field must be present and
-        // numeric even when a round is instantaneous in a test.
-        assert!(lines[1]["duration_ms"].is_u64());
-    }
-
-    #[tokio::test]
-    async fn a_transport_failure_is_retried_instead_of_failing_the_unit() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The transport dies twice — exactly what killed the rust campaign
-        // after twenty-eight good rounds — and the third call succeeds. Without
-        // the retry the whole unit, and its paid-for reading, would be lost.
-        let provider = ScriptedProvider::new(vec![
-            Err(ProviderError::transport(
-                "read provider response: error decoding response body",
-            )),
-            Err(ProviderError::transport(
-                "read provider response: connection reset",
-            )),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
-            )),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-
-        assert_eq!(outcome.run.findings, 1);
-        // Four calls: two failures, one read, one submission. The unit survived
-        // a failure that used to abort it.
-        assert_eq!(provider.round_count(), 4);
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["summary"]["transport_retries"], 2);
-        // The retries are on the record at the head of the round list, before
-        // the read that followed them.
-        let steps = status["attempts"].as_array().unwrap().last().unwrap()["agentic_steps"]
-            .as_array()
-            .unwrap();
-        assert_eq!(steps[0]["tool"], "transport");
-        assert_eq!(steps[1]["tool"], "transport");
-        assert_eq!(steps[2]["tool"], "read_file");
-    }
-
-    #[tokio::test]
-    async fn a_persistent_transport_failure_still_ends_the_unit() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The retry budget is bounded: a provider that never answers must not
-        // burn the whole round budget, or a run against a down provider would
-        // look like a model that cannot review.
-        let rounds = (0..(round::MAX_TRANSPORT_RETRIES + 1))
-            .map(|_| Err(ProviderError::transport("read provider response: timeout")))
-            .collect();
-        let provider = ScriptedProvider::new(rounds);
-        let error = match Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-        {
-            Ok(_) => panic!("a provider that never answers must fail the unit"),
-            Err(error) => error,
-        };
-        let message = format!("{error:#}");
-        assert!(message.contains("timeout"), "{message}");
-        assert_eq!(provider.round_count(), round::MAX_TRANSPORT_RETRIES + 1);
-        // The failed rounds are still on the record, so the reason is visible.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            status["summary"]["transport_retries"],
-            round::MAX_TRANSPORT_RETRIES
-        );
-    }
-
-    #[tokio::test]
-    async fn the_round_budget_is_a_hard_stop() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // Three rounds that all read, budget 3: the model never submits.
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 1, "line_end": 2}),
-            )),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 3, "line_end": 4}),
-            )),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 5, "line_end": 6}),
-            )),
-        ]);
-        let result = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 3))
-            .await;
-        let error = match result {
-            Ok(_) => panic!("expected the round budget to fail the unit"),
-            Err(error) => error,
-        };
-        assert!(
-            format!("{error:#}").contains("used all 3 round(s)"),
-            "{error:#}"
-        );
-        let progress: ProgressReport = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(progress.status, "error");
-        assert_eq!(progress.current_unit, Some(1));
-        // The budget stop leaves the three spent rounds on the record.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        let attempts = status["attempts"].as_array().unwrap();
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0]["outcome"], "agentic_abort");
-        assert_eq!(attempts[0]["agentic_steps"].as_array().unwrap().len(), 3);
-    }
-
-    #[tokio::test]
-    async fn a_read_outside_the_unit_is_refused_and_the_model_can_recover() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "elsewhere.py", "line_start": 1, "line_end": 5}),
-            )),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
-            )),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.findings, 1);
-        let results = provider.tool_results();
-        assert!(results[0].contains("neither part of this unit"));
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        // The refused read is recorded as refused, so a recovery does not hide
-        // the mistake.
-        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
-        assert_eq!(
-            steps[0]["rejected"],
-            "elsewhere.py is neither part of this unit nor a file of this review; files of this unit: ledger.py, payment.py. Use search with scope \"repo\" to find the callers of a file of this unit"
-        );
-    }
-
-    /// Options that split the fixture in two units: `ledger.py` is unit 1,
-    /// `payment.py` unit 2. While unit 1 reviews its own file, the other file is
-    /// reachable only as caller context — which is exactly the shape of the new
-    /// contract.
-    fn caller_context_options(repo: &Path, output: &Path) -> ReviewOptions {
-        ReviewOptions {
-            max_unit_chars: 300,
-            ..test_options(repo, output)
-        }
-    }
-
-    /// The new contract end to end: the first unit searches the repository for a
-    /// caller, reads it as context, and reports nothing on it.
-    #[tokio::test]
-    async fn a_caller_read_supports_a_finding_but_never_holds_one() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            // Unit 1 reviews ledger.py and has to look outside for its caller.
-            Ok(read_round("ledger.py", 1, 3)),
-            Ok(tool_round(
-                "search",
-                json!({"pattern": "def charge_card", "scope": "repo"}),
-            )),
-            Ok(read_round("payment.py", 6, 11)),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                json!({"findings": []}),
-            )),
-            // Unit 2 reviews payment.py and submits the finding.
-            Ok(read_round("payment.py", 1, 28)),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&caller_context_options(repo.path(), output.path()))
-            .await
-            .unwrap();
-        assert_eq!(
-            outcome.run.units, 2,
-            "the fixture must split into two units"
-        );
-        assert_eq!(outcome.run.findings, 1);
-        let joined = provider.tool_results().join("\n");
-        // The repository scope found the file the unit does not contain: the
-        // search result names every file of the run, not only the unit's own.
-        assert!(joined.contains("payment.py:6:"), "{joined}");
-        // Reading it is marked as caller context, not as reviewed source.
-        assert!(joined.contains("(context) payment.py"), "{joined}");
-        assert!(joined.contains("never report on these lines"), "{joined}");
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        // The unit's own read is progress; the search and the caller read are
-        // context and are recorded apart from it.
-        assert_eq!(status["summary"]["context_rounds"], 2);
-        // Only a context round carries the flag; a round inside the unit does
-        // not, which keeps the trace free of a field that is false almost always.
-        assert!(status["attempts"][0]["agentic_steps"][0]
-            .get("context")
-            .is_none());
-        assert_eq!(status["attempts"][0]["agentic_steps"][1]["context"], true);
-        assert_eq!(status["attempts"][0]["agentic_steps"][2]["context"], true);
-        assert_eq!(outcome.run.environment.context_rounds, 2);
-        assert!(outcome.run.environment.context_read_bytes > 0);
-        assert_eq!(
-            outcome.run.environment.max_context_read_bytes,
-            crate::review::round::MAX_CONTEXT_READ_BYTES
-        );
-        let coverage = outcome.coverage.as_ref().unwrap();
-        assert_eq!(coverage.units[0].context_rounds, 2);
-        assert_eq!(
-            coverage.units[0].context_paths,
-            vec!["payment.py".to_string()]
-        );
-    }
-
-    /// A finding located on a context file is refused: reading a caller can
-    /// support a finding, it can never become the place a finding sits.
-    #[tokio::test]
-    async fn a_finding_on_a_context_file_is_refused() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // Unit 1 reviews `ledger.py`; the payload points at `payment.py`, which
-        // this unit read only as caller context. Each attempt differs, otherwise
-        // the identical-call guard would stop the unit before the repair budget
-        // is spent and the error would name the wrong problem.
-        let mut attempt = valid_payload();
-        attempt["findings"][0]["message"] = json!("caller read as the location");
-        let mut second = attempt.clone();
-        second["findings"][0]["message"] = json!("caller read as the location, again");
-        let mut third = attempt.clone();
-        third["findings"][0]["message"] = json!("caller read as the location, third time");
-        let provider = ScriptedProvider::new(vec![
-            Ok(read_round("ledger.py", 1, 3)),
-            Ok(read_round("payment.py", 1, 28)),
-            Ok(tool_round(crate::providers::TOOL_NAME, attempt)),
-            Ok(tool_round(crate::providers::TOOL_NAME, second)),
-            Ok(tool_round(crate::providers::TOOL_NAME, third)),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                json!({"findings": []}),
-            )),
-        ]);
-        let error = match Reviewer::new(&provider)
-            .run(&caller_context_options(repo.path(), output.path()))
-            .await
-        {
-            Ok(_) => panic!("a finding on a context file must be refused"),
-            Err(error) => error,
-        };
-        let text = format!("{error:#}");
-        assert!(text.contains("only read as caller context"), "{text}");
-        // The refusal is on the record of the first attempt, so a later reader
-        // can see why the submission did not become a finding.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        let rejected = status["attempts"][0]["agentic_steps"][2]["result"]
-            .as_str()
-            .unwrap();
-        assert!(
-            rejected.contains("only read as caller context"),
-            "{rejected}"
-        );
-    }
-
-    /// In diff mode the changed file is the unit, and the caller of the changed
-    /// function is exactly the file that did not change — so the rest of the
-    /// filtered repository has to be readable as context, even though the diff
-    /// names only one file.
-    #[tokio::test]
-    async fn a_diff_run_can_read_the_files_the_diff_does_not_name() {
-        let repo = test_repo();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["tag", "before"]);
-        let payment = repo.path().join("payment.py");
-        std::fs::write(
-            &payment,
-            include_str!("../tests/fixtures/source/payment.py").replace(
-                "        db.commit()\n    except Exception:\n        pass",
-                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
-            ),
-        )
-        .unwrap();
-        git(&["add", "payment.py"]);
-        git(&["commit", "-q", "-m", "touch the commit call"]);
-
-        let output = tempfile::tempdir().unwrap();
-        // This test is about reach, not about a finding: an empty submission
-        // ends the unit cleanly, so nothing else can fail it.
-        let provider = ScriptedProvider::new(vec![
-            Ok(read_round("payment.py", 14, 21)),
-            // `ledger.py` is untouched by the diff, so it is not part of the
-            // unit — but the model needs it to judge the caller.
-            Ok(read_round("ledger.py", 1, 3)),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                json!({"findings": []}),
-            )),
-        ]);
-        let options = ReviewOptions {
-            mode: ReviewMode::Diff {
-                base: "before".into(),
-                head: "HEAD".into(),
-            },
-            ..test_options(repo.path(), output.path())
-        };
-        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
-        assert_eq!(outcome.run.mode, "diff");
-        assert_eq!(outcome.run.findings, 0);
-        let joined = provider.tool_results().join("\n");
-        assert!(joined.contains("(context) ledger.py"), "{joined}");
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["summary"]["context_rounds"], 1);
-    }
-
-    /// The reach set comes from the reviewed revision, not from what happens to
-    /// be checked out. A caller that exists at `--head` but has since been
-    /// deleted from the worktree is still reachable as context: the diff names
-    /// it as neither changed nor present, but the code at the revision under
-    /// review calls it.
-    #[tokio::test]
-    async fn a_diff_run_reaches_a_caller_the_worktree_no_longer_has() {
-        let repo = test_repo();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["tag", "before"]);
-        let payment = repo.path().join("payment.py");
-        std::fs::write(
-            &payment,
-            include_str!("../tests/fixtures/source/payment.py").replace(
-                "        db.commit()\n    except Exception:\n        pass",
-                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
-            ),
-        )
-        .unwrap();
-        git(&["add", "payment.py"]);
-        git(&["commit", "-q", "-m", "review revision"]);
-        git(&["tag", "review"]);
-        // The caller is gone from the checked-out tree, but it exists at the
-        // revision under review.
-        git(&["rm", "-q", "ledger.py"]);
-        git(&["commit", "-q", "-m", "delete the caller"]);
-
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Ok(read_round("payment.py", 14, 21)),
-            Ok(read_round("ledger.py", 1, 3)),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                json!({"findings": []}),
-            )),
-        ]);
-        let options = ReviewOptions {
-            mode: ReviewMode::Diff {
-                base: "before".into(),
-                head: "review".into(),
-            },
-            ..test_options(repo.path(), output.path())
-        };
-        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
-        assert_eq!(outcome.run.findings, 0);
-        let joined = provider.tool_results().join("\n");
-        assert!(joined.contains("(context) ledger.py"), "{joined}");
-    }
-
-    /// The reach set is not a licence to open anything: a file the size guard
-    /// dropped from the selected set must not become reachable just because it
-    /// is not part of the diff. Before the guard, the diff reach set was
-    /// "everything tracked", so a huge untouched file was read whole.
-    #[tokio::test]
-    async fn a_diff_run_cannot_read_an_untouched_file_above_the_size_guard() {
-        let repo = test_repo();
-        let git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        // A caller the diff does not name, larger than the size guard.
-        std::fs::write(repo.path().join("huge.py"), "x".repeat(200_001)).unwrap();
-        git(&["add", "huge.py"]);
-        git(&["commit", "-q", "-m", "add an untouched caller"]);
-        git(&["tag", "before"]);
-        let payment = repo.path().join("payment.py");
-        std::fs::write(
-            &payment,
-            include_str!("../tests/fixtures/source/payment.py").replace(
-                "        db.commit()\n    except Exception:\n        pass",
-                "        db.commit()\n        log.debug(\"committed\")\n    except Exception:\n        pass",
-            ),
-        )
-        .unwrap();
-        git(&["add", "payment.py"]);
-        git(&["commit", "-q", "-m", "touch the commit call"]);
-
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Ok(read_round("payment.py", 14, 21)),
-            // The guard should have kept this file out of the reach set.
-            Ok(read_round("huge.py", 1, 4)),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                json!({"findings": []}),
-            )),
-        ]);
-        let options = ReviewOptions {
-            mode: ReviewMode::Diff {
-                base: "before".into(),
-                head: "HEAD".into(),
-            },
-            ..test_options(repo.path(), output.path())
-        };
-        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
-        assert_eq!(outcome.run.findings, 0);
-        let joined = provider.tool_results().join("\n");
-        assert!(
-            joined.contains("huge.py is neither part of this unit nor a file of this review"),
-            "{joined}"
-        );
-    }
-
-    /// A repository-scoped search is a locate step, not a read: a model that
-    /// keeps searching the whole repository without opening what it finds stands
-    /// still, and the stall guard has to stop it exactly as it stops a model that
-    /// varies read ranges forever.
-    #[tokio::test]
-    async fn repository_searches_alone_do_not_count_as_progress() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let search = |pattern: &str| {
-            Ok(tool_round(
-                "search",
-                json!({"pattern": pattern, "scope": "repo"}),
-            ))
-        };
-        let mut responses = vec![Ok(read_round("payment.py", 1, 28))];
-        // A different pattern every time, so the identical-call guard cannot be
-        // the thing that stops it.
-        for index in 0..round::STALL_FAIL_ROUNDS {
-            responses.push(search(&format!("charge_{index}")));
-        }
-        let provider = ScriptedProvider::new(responses);
-        let error = match Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-        {
-            Ok(_) => panic!("a model that only searches must be stopped"),
-            Err(error) => error,
-        };
-        let text = format!("{error:#}");
-        assert!(text.contains("made no progress"), "{text}");
-        // The message separates what was read inside the unit from what was read
-        // outside it, because only the first kind is progress.
-        assert!(text.contains("of the unit and"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn a_stuck_model_is_stopped_by_the_repeat_check() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let read = || {
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 1, "line_end": 5}),
-            ))
-        };
-        let provider = ScriptedProvider::new(vec![read(), read(), read()]);
-        let result = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await;
-        let error = match result {
-            Ok(_) => panic!("expected the repeat check to fail the unit"),
-            Err(error) => error,
-        };
-        assert!(
-            format!("{error:#}").contains("repeated the identical read_file call 3 times"),
-            "{error:#}"
-        );
-        // A unit that dies between two submissions must still leave a record:
-        // every read round on file, never an empty attempts list.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["status"], "error");
-        let attempts = status["attempts"].as_array().unwrap();
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0]["outcome"], "agentic_abort");
-        assert_eq!(attempts[0]["purpose"], "agentic");
-        let steps = attempts[0]["agentic_steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 3);
-        assert_eq!(steps[0]["tool"], "read_file");
-        assert_eq!(steps[2]["result"], "repeated identical call");
-        assert_eq!(steps[2]["rejected"], "identical tool call repeated");
-        // The error report carries the same record, so a failed run is as
-        // diagnosable as a successful one.
-        let report: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(report["attempts"][0]["outcome"], "agentic_abort");
-        assert_eq!(
-            report["attempts"][0]["agentic_steps"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-    }
-
-    #[tokio::test]
     async fn an_invalid_submission_uses_the_repair_path_in_a_conversation() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
@@ -3435,7 +2754,7 @@ mod tests {
         bad["findings"][0]["evidence"][0]["quote"] = json!("not the source");
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, bad)),
@@ -3457,62 +2776,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prose_without_a_tool_call_is_nudged_and_the_model_recovers() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(vec![
-            Ok(prose_round("I will not use tools.")),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
-            )),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-        // A prose round is not parsed and not counted as a protocol retry: it is
-        // answered once with "submit now", and the model recovers.
-        assert_eq!(outcome.run.protocol_retries, 0);
-        assert_eq!(outcome.run.findings, 1);
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
-        assert_eq!(steps[0]["tool"], "text");
-        assert_eq!(steps[0]["rejected"], "prose instead of a tool call");
-        assert_eq!(steps[1]["tool"], "read_file");
-        assert_eq!(steps[2]["tool"], "submit_findings");
-    }
-
-    #[tokio::test]
-    async fn prose_that_never_submits_fails_after_the_nudge_budget() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // Every round is prose: after MAX_SOFT_NUDGES the unit fails rather than
-        // looping until the round budget.
-        let provider = ScriptedProvider::new(vec![
-            Ok(prose_round("still talking")),
-            Ok(prose_round("still talking")),
-            Ok(prose_round("still talking")),
-        ]);
-        let error = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .map(|_| ())
-            .expect_err("every round was prose");
-        assert!(format!("{error:#}").contains("did not call submit_findings"));
-    }
-
-    #[tokio::test]
     async fn the_first_message_is_an_inventory_without_source() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3554,7 +2823,7 @@ mod tests {
             path: "huge.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, &[], None, 0, 1_000).unwrap();
+        let units = build_units(&selected, None, 0, 1_000).unwrap();
         assert_eq!(units.len(), 1);
         assert!(units[0]
             .inventory
@@ -3575,7 +2844,7 @@ mod tests {
             path: "payment.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, &[], Some(&scope), 0, 100_000).unwrap();
+        let units = build_units(&selected, Some(&scope), 0, 100_000).unwrap();
         let inventory = &units[0].inventory;
         assert!(inventory.contains("payment.py — 28 line(s); lines under review: 19-19"));
         assert!(inventory.contains("No source is included in this message"));
@@ -3593,7 +2862,7 @@ mod tests {
             // ever having opened the file.
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3611,65 +2880,19 @@ mod tests {
         .unwrap();
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps[0]["tool"], "submit_findings");
-        assert_eq!(steps[0]["result"], "error: nothing has been read yet. Call read_file for the lines you are about to judge, then call submit_findings.");
-        assert!(steps[0]["rejected"].is_string());
-        assert_eq!(steps[1]["tool"], "read_file");
-        assert_eq!(steps[2]["result"], "accepted");
-    }
-
-    #[tokio::test]
-    async fn a_finding_for_a_file_that_was_never_read_is_refused() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The unit holds two files; the model reads only one of them and cites
-        // the other one with a correct quote it could not have seen.
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
-            )),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                payload_for("ledger.py", 3, "third line of the ledger"),
-            )),
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "ledger.py", "line_start": 1, "line_end": 10}),
-            )),
-            Ok(tool_round(
-                crate::providers::TOOL_NAME,
-                payload_for("ledger.py", 3, "third line of the ledger"),
-            )),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.findings, 1);
-        assert_eq!(outcome.run.repair_attempts, 1);
-        // The refusal goes back as an ordinary repair prompt, so the model can
-        // read the file and submit again instead of losing the unit.
-        let messages = provider.messages.lock().unwrap();
-        let repair_prompt = messages[2].last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .to_string();
         assert!(
-            repair_prompt.contains("ledger.py has not been read in this unit"),
-            "{repair_prompt}"
+            steps[0]["result"]
+                .as_str()
+                .is_some_and(|result| result.contains("nothing has been read yet")),
+            "the refusal must say what is missing: {}",
+            steps[0]["result"]
         );
-        // And the rejection is on the record with its reason.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        let attempts = status["attempts"].as_array().unwrap();
-        assert_eq!(attempts[0]["outcome"], "invalid_submission");
-        assert!(attempts[0]["validation_errors"][0]
+        // The refusal is the tool's own result now, so the trace carries it on
+        // the step that was refused rather than in a field of its own.
+        assert_eq!(steps[1]["tool"], "read");
+        assert!(steps[2]["result"]
             .as_str()
-            .unwrap()
-            .contains("has not been read"));
-        assert_eq!(attempts[1]["outcome"], "valid");
+            .is_some_and(|result| result.starts_with("accepted")));
     }
 
     #[tokio::test]
@@ -3679,7 +2902,7 @@ mod tests {
         let provider = ScriptedProvider::new(vec![
             Ok(tool_round("run_shell", json!({"cmd": "ls"}))),
             Ok(tool_round(
-                "read_file",
+                "read",
                 json!({"path": "payment.py", "line_start": 14, "line_end": 20}),
             )),
             Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
@@ -3690,105 +2913,14 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.run.findings, 1);
         let results = provider.tool_results();
-        assert!(results[0].contains("unknown tool run_shell"));
-        assert!(results[0].contains("allowed: read_file, list_files, search, submit_findings"));
-    }
-
-    #[tokio::test]
-    async fn reads_are_capped_and_reported_back() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // A range far beyond the file is clamped, not an error: the model still
-        // gets the real lines instead of a dead end.
-        let provider = ScriptedProvider::new(vec![
-            Ok(tool_round(
-                "read_file",
-                json!({"path": "payment.py", "line_start": 23, "line_end": 9999}),
-            )),
-            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
-        ]);
-        let outcome = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .unwrap();
-        assert_eq!(outcome.run.findings, 1);
-        let results = provider.tool_results();
-        assert!(results[0].contains("lines 23-28"));
-        assert!(results[0].contains("return 1000"));
-    }
-
-    #[tokio::test]
-    async fn a_timeout_is_reported_but_never_replayed() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // A deadline is not a broken connection: replaying the identical request
-        // would spend the same minutes again. The unit fails after one call.
-        let provider = ScriptedProvider::new(vec![Err(ProviderError::timeout(
-            "read provider response: operation timed out",
-        ))]);
-        let error = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .map(|_| ())
-            .expect_err("a timeout must fail the unit");
-        assert_eq!(provider.round_count(), 1);
-        let message = format!("{error:#}");
-        assert!(message.contains("timed out"), "{message}");
-        // The failure is named as such in the artifact, so a timeout is not
-        // confused with a provider that is down.
-        let report: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(report["provider_error"]["kind"], "timeout");
-    }
-
-    #[tokio::test]
-    async fn a_model_that_only_searches_is_stopped_by_the_stall_guard() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The failure mode this guard exists for: one read, then an endless
-        // sequence of *different* searches, so the identical-call check never
-        // fires. The reads and searches all return real (small) results.
-        let mut rounds = vec![Ok(tool_round(
-            "read_file",
-            json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
-        ))];
-        for pattern in [
-            "unwrap",
-            "let _",
-            "unwrap_or",
-            ".ok()",
-            "Err(",
-            "?",
-            "except",
-            "log.",
-            "None",
-            "return",
-            "pass",
-            "open(",
-        ] {
-            rounds.push(Ok(tool_round("search", json!({"pattern": pattern}))));
-        }
-        let provider = ScriptedProvider::new(rounds);
-        let error = Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-            .map(|_| ())
-            .expect_err("an endless search loop must be stopped");
-        let message = format!("{error:#}");
-        assert!(message.contains("made no progress"), "{message}");
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        // The guard fired long before the 50-round budget and recorded why.
-        assert!(provider.round_count() < 12, "{}", provider.round_count());
-        // One stall step for the nudge, one for the abort.
-        assert_eq!(status["summary"]["stalls"], 2);
-        let steps = status["attempts"].as_array().unwrap().last().unwrap()["agentic_steps"]
-            .as_array()
-            .unwrap();
-        assert!(steps.iter().any(|step| step["tool"] == "stall"));
+        // The loop's own refusal, and the model recovers from it: a tool outside
+        // the filter is answered, not fatal.
+        // The registry refuses it — it is outside the filter — and the model
+        // recovers from that.
+        assert!(
+            results[0].contains("run_shell")
+                && (results[0].contains("unknown tool") || results[0].contains("switched off")),
+            "{results:?}"
+        );
     }
 }

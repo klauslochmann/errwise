@@ -1,5 +1,10 @@
 # Errwise gym: gpt-6-sol and gpt-6-luna on the bundled corpus
 
+> **Historical.** These runs were taken on the loop errwise used to own. The loop
+> is Thegan's now (see [review-engine.md](review-engine.md)); the tool names, the
+> round counters and the summary fields below are the ones that existed then. The
+> numbers stand as measurements.
+
 One gym run per model, on the same frozen corpus, with the model as the only
 difference. This is the first measurement the gym was built for: not "which
 findings are stable across runs" (that is the campaign work) but "which findings

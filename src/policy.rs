@@ -363,6 +363,8 @@ impl Policy {
                         unverified = true;
                         return ScoredFinding {
                             fingerprint: finding.fingerprint(),
+                            rule_id: finding.rule_id.clone(),
+                            gate: None,
                             pattern_id: finding.pattern_id,
                             path: finding.path.clone(),
                             line_start: finding.line_start,
@@ -394,6 +396,8 @@ impl Policy {
                 }
                 return ScoredFinding {
                     fingerprint: finding.fingerprint(),
+                    rule_id: finding.rule_id.clone(),
+                    gate: None,
                     pattern_id: finding.pattern_id,
                     path: finding.path.clone(),
                     line_start: finding.line_start,
@@ -420,6 +424,8 @@ impl Policy {
         }
         ScoredFinding {
             fingerprint: finding.fingerprint(),
+            rule_id: finding.rule_id.clone(),
+            gate: None,
             pattern_id: finding.pattern_id,
             path: finding.path.clone(),
             line_start: finding.line_start,

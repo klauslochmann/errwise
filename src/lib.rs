@@ -1,4 +1,6 @@
 pub mod baseline;
+pub mod curate;
+pub mod exploration;
 pub mod git;
 pub mod hash;
 pub mod health;
@@ -7,6 +9,7 @@ pub mod policy;
 pub mod providers;
 pub mod report;
 pub mod review;
+pub mod rules;
 pub mod scope;
 pub mod source;
 pub mod validate;

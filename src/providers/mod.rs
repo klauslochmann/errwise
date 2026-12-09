@@ -1,9 +1,7 @@
 mod openai;
 mod openrouter;
 
-#[cfg(test)]
-pub(crate) use openai::looks_truncated_for_test;
-pub use openai::{OpenAiCompatible, RawResponse};
+pub use openai::OpenAiCompatible;
 
 use std::fmt;
 use std::time::Duration;
@@ -15,7 +13,6 @@ use serde_json::{json, Value};
 
 use crate::model::ProviderKind;
 use crate::scope::{ReviewProfile, ReviewScope};
-use crate::validate::FINDING_SCHEMA;
 
 pub const TOOL_NAME: &str = "submit_findings";
 /// The second, independent model contract: identity of two findings, never
@@ -23,6 +20,8 @@ pub const TOOL_NAME: &str = "submit_findings";
 pub const DEDUP_TOOL_NAME: &str = "submit_verdicts";
 pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
+/// The schema a curation call submits its rule set against.
+pub const CURATION_SCHEMA: &str = include_str!("../../schemas/rules.schema.json");
 /// The third, independent model contract: the adversarial counter-check of a
 /// blocking finding. Kept in its own tool so a refutation call can never submit
 /// a finding or a severity.
@@ -429,27 +428,6 @@ fn cap_text(value: String) -> String {
 
 #[async_trait::async_trait]
 pub trait ReviewProvider: Send + Sync {
-    /// Run one review round: a multi-turn conversation whose tools are the three
-    /// read-only inspection tools plus the finding submission tool, with
-    /// `tool_choice: required`.
-    ///
-    /// This is the only way a unit reaches a model. The answer is not parsed
-    /// here: the caller dispatches on the tool name, because the request
-    /// legitimately offers more than one tool.
-    async fn review_round(&self, messages: &[Value]) -> Result<Completion, ProviderError>;
-
-    /// Run one review round under the selected scope. The default keeps the
-    /// historical provider contract for test doubles and external
-    /// implementations; the HTTP provider overrides it so the request carries
-    /// the scope's prompt and submission schema.
-    async fn review_round_with_profile(
-        &self,
-        messages: &[Value],
-        _profile: &ReviewProfile,
-    ) -> Result<Completion, ProviderError> {
-        self.review_round(messages).await
-    }
-
     fn name(&self) -> &'static str;
     fn model(&self) -> &str;
 
@@ -457,6 +435,15 @@ pub trait ReviewProvider: Send + Sync {
     /// A test double or any other in-process provider returns `None`, so a run
     /// record only ever claims an endpoint that was really used.
     fn endpoint_record(&self) -> Option<&ProviderEndpoint> {
+        None
+    }
+
+    /// A Thegan provider built from this one's vendor, key and endpoint.
+    ///
+    /// The review runs on Thegan's agent loop, and that loop owns its provider.
+    /// `None` for an in-process double: it has no transport to hand over, and a
+    /// review run therefore needs a real provider.
+    fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
         None
     }
 
@@ -494,10 +481,6 @@ pub trait ReviewProvider: Send + Sync {
             self.name()
         )))
     }
-}
-
-pub fn tool_parameters() -> Result<Value> {
-    tool_parameters_for(FINDING_SCHEMA)
 }
 
 pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
@@ -554,6 +537,17 @@ pub fn findings_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     })
 }
 
+/// The contract of a curation call: one tool, and the rule set as its payload.
+pub fn curation_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: crate::curate::SYSTEM_PROMPT,
+        tool_name: crate::curate::TOOL_NAME,
+        description: "Submit the curated rule set. Cite the observations each rule was learned \
+                      from. Never invent an observation, never assign severity.",
+        parameters: schema_parameters(CURATION_SCHEMA)?,
+    })
+}
+
 pub fn dedup_contract() -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: DEDUP_SYSTEM_PROMPT,
@@ -572,10 +566,6 @@ pub fn refutation_contract() -> Result<ToolContract> {
     })
 }
 
-pub fn read_file_contract() -> Result<ToolContract> {
-    read_file_contract_for(&ReviewScope::default().profile())
-}
-
 pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
@@ -586,10 +576,6 @@ pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     })
 }
 
-pub fn list_files_contract() -> Result<ToolContract> {
-    list_files_contract_for(&ReviewScope::default().profile())
-}
-
 pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
@@ -597,10 +583,6 @@ pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> 
         description: "List the files of the current review unit that match a glob.",
         parameters: schema_parameters(LIST_FILES_SCHEMA)?,
     })
-}
-
-pub fn search_contract() -> Result<ToolContract> {
-    search_contract_for(&ReviewScope::default().profile())
 }
 
 pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
@@ -625,19 +607,6 @@ pub fn review_tools() -> Result<Value> {
 
 pub fn review_tools_for(profile: &ReviewProfile) -> Result<Value> {
     let submission = findings_contract_for(profile)?;
-    Ok(json!([
-        tool_definition(&read_file_contract_for(profile)?),
-        tool_definition(&list_files_contract_for(profile)?),
-        tool_definition(&search_contract_for(profile)?),
-        tool_definition(&submission),
-    ]))
-}
-
-/// The tools of one refutation round: the same read-only inspection tools as a
-/// review, plus the refutation submission. The finding submission tool is
-/// deliberately absent, so a counter-check can never report a defect.
-pub fn refutation_tools_for(profile: &ReviewProfile) -> Result<Value> {
-    let submission = refutation_contract()?;
     Ok(json!([
         tool_definition(&read_file_contract_for(profile)?),
         tool_definition(&list_files_contract_for(profile)?),
@@ -1046,37 +1015,6 @@ pub fn http_client() -> Result<reqwest::Client> {
         .map_err(Into::into)
 }
 
-/// The client a provider uses. Identical to `http_client`, except that the
-/// extra headers from the environment are installed as client defaults, so
-/// every call of the run carries them — review rounds, tool contracts and the
-/// dedup adjudication alike.
-///
-/// Certificate verification is switched off only when `ERRWISE_INSECURE_TLS`
-/// asks for it, and the decision is recorded in the returned record so a run
-/// can say what it did. The rating here is a warning, not an error: an internal
-/// gateway with a self-signed certificate is a legitimate target, and the risk
-/// is that the review's *findings* would be trusted as if they came over a
-/// verified connection.
-pub fn http_client_for(
-    kind: ProviderKind,
-    insecure_tls: bool,
-) -> Result<(reqwest::Client, ProviderEndpoint)> {
-    let mut record = endpoint_record(kind)?;
-    record.insecure_tls = insecure_tls;
-    let mut builder = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .user_agent(concat!("errwise/", env!("CARGO_PKG_VERSION")))
-        .default_headers(extra_headers(kind)?);
-    if insecure_tls {
-        eprintln!(
-            "errwise: warning: {INSECURE_TLS_ENV} is set; TLS certificates are not verified for {}",
-            record.url
-        );
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    Ok((builder.build()?, record))
-}
-
 pub fn make_provider(
     kind: ProviderKind,
     model: String,
@@ -1132,31 +1070,6 @@ pub fn build_review_request_for_profile(
     Ok(request)
 }
 
-/// Build one refutation round: an explicit system prompt, an explicit tool set,
-/// and `tool_choice: required` so a round must be a tool call. The conversation
-/// in `messages` does not include the system prompt; it is prepended here.
-pub fn build_agentic_request(
-    kind: ProviderKind,
-    model: &str,
-    system_prompt: &str,
-    tools: &Value,
-    messages: &[Value],
-    sampling: Option<&SamplingOptions>,
-) -> Result<Value> {
-    let mut full = Vec::with_capacity(messages.len() + 1);
-    full.push(json!({"role": "system", "content": system_prompt}));
-    full.extend(messages.iter().cloned());
-    let mut request = json!({
-        "model": model,
-        "messages": full,
-        "tools": tools,
-        "tool_choice": "required",
-        "parallel_tool_calls": false,
-    });
-    apply_sampling_to_request(kind, &mut request, sampling);
-    Ok(request)
-}
-
 /// Apply the sampling policy of a provider to an already-built request.
 fn apply_sampling_to_request(
     kind: ProviderKind,
@@ -1196,6 +1109,58 @@ pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
 /// Opt-in switch that stops verifying TLS certificates. A name that says what
 /// it costs, because there is no harmless reason to set it.
 pub const INSECURE_TLS_ENV: &str = "ERRWISE_INSECURE_TLS";
+
+/// Thegan's own provider, built from an errwise provider's vendor and key.
+///
+/// The review runs on Thegan's agent loop now, and that loop owns its
+/// provider. `None` for an in-process double: it has no transport to hand over.
+fn thegan_api(kind: ProviderKind) -> thegan::agent::Api {
+    match kind {
+        ProviderKind::Openai => thegan::agent::Api::OpenAi,
+        ProviderKind::Openrouter => thegan::agent::Api::OpenRouter,
+    }
+}
+
+/// Translate errwise's provider environment into Thegan's.
+///
+/// `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_<KIND>`, `ERRWISE_HEADERS` and
+/// `ERRWISE_INSECURE_TLS` predate the review running on Thegan's loop, and a
+/// pipeline that sets them has to keep working. Each is copied to its Thegan
+/// name — and only when that name is not already set, so a deployment can move
+/// over at its own pace.
+///
+/// Called once, while the provider is being built, before any turn runs;
+/// `set_var` is process-global, and this is the one place that writes it.
+fn bridge_provider_env(kind: ProviderKind) {
+    let pairs = [
+        (kind.endpoint_env(), thegan_api(kind).url_env()),
+        (ENDPOINT_ENV, thegan::agent::ENDPOINT_ENV),
+        (INSECURE_TLS_ENV, thegan::agent::INSECURE_TLS_ENV),
+        (DEBUG_DIR_ENV, thegan::agent::DEBUG_DIR_ENV),
+    ];
+    for (from, to) in pairs {
+        if std::env::var_os(to).is_some() {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(from) {
+            std::env::set_var(to, value);
+        }
+    }
+    // Headers are the one place the shapes differ: Thegan has a single
+    // variable, errwise a generic one and a per-provider one. Both are merged
+    // into Thegan's list, generic first — a per-provider entry then wins,
+    // because a later pair with the same name replaces an earlier one.
+    if std::env::var_os(thegan::agent::HEADERS_ENV).is_none() {
+        let parts: Vec<String> = [HEADERS_ENV, kind.headers_env()]
+            .iter()
+            .filter_map(|var| std::env::var(var).ok())
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        if !parts.is_empty() {
+            std::env::set_var(thegan::agent::HEADERS_ENV, parts.join(";"));
+        }
+    }
+}
 
 /// Read an environment variable, treating "set but not valid UTF-8" as an
 /// error instead of a silent fallback: a mistyped endpoint or header would
@@ -1902,6 +1867,7 @@ mod reliability_schema_tests {
                 search_contract_for(&profile).unwrap(),
                 findings_contract_for(&profile).unwrap(),
                 dedup_contract().unwrap(),
+                curation_contract().unwrap(),
             ] {
                 check_strict_object(contract.tool_name, &contract.parameters, "parameters");
                 checked += 1;

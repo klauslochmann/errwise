@@ -15,6 +15,68 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
+/// Render an OpenAI-shaped completion body as the SSE frames a streaming client
+/// expects.
+///
+/// Thegan's agent loop always streams, so a mock that answers with a plain JSON
+/// body makes the client report "stream ended unexpectedly" — a transport
+/// failure, not the thing under test. The scripted bodies stay as they are;
+/// only their rendering changes. A body that is not a completion (an error, a
+/// provider refusal) goes out as one frame so the client still sees it.
+pub fn as_sse(body: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
+        return format!("data: {body}\n\ndata: [DONE]\n\n");
+    };
+    let mut out = String::new();
+    for choice in parsed["choices"].as_array().cloned().unwrap_or_default() {
+        let message = &choice["message"];
+        let mut delta = serde_json::Map::new();
+        if let Some(content) = message.get("content") {
+            if !content.is_null() {
+                delta.insert("content".into(), content.clone());
+            }
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+            let indexed: Vec<serde_json::Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(index, call)| {
+                    let mut call = call.clone();
+                    call["index"] = serde_json::json!(index);
+                    call
+                })
+                .collect();
+            delta.insert("tool_calls".into(), serde_json::Value::Array(indexed));
+        }
+        out.push_str(&format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
+            })
+        ));
+        if let Some(reason) = choice.get("finish_reason") {
+            if !reason.is_null() {
+                out.push_str(&format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]
+                    })
+                ));
+            }
+        }
+    }
+    if let Some(usage) = parsed.get("usage") {
+        if !usage.is_null() {
+            out.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [], "usage": usage})
+            ));
+        }
+    }
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
 /// One request the server saw, already TLS-decrypted.
 #[derive(Debug, Clone)]
 pub struct Seen {
@@ -125,8 +187,21 @@ impl TlsServer {
                     });
                     let index = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let body = bodies[index.min(bodies.len() - 1)].clone();
+                    // Thegan's loop streams; answer the wire the request asked
+                    // for, so a streaming client is not handed a shape a real
+                    // provider would never send.
+                    let streaming = seen
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .is_some_and(|request| request.body.contains("\"stream\":true"));
+                    let (content_type, body) = if streaming {
+                        ("text/event-stream", as_sse(&body))
+                    } else {
+                        ("application/json", body)
+                    };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );

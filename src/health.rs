@@ -23,13 +23,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
 use crate::hash::sha256_hex;
 use crate::model::ProviderKind;
 use crate::providers::{
     endpoint_record, extra_headers, insecure_tls, make_provider, ProviderEndpoint, SamplingOptions,
-    SendError, INSECURE_TLS_ENV,
+    INSECURE_TLS_ENV,
 };
 
 /// The default deadline for the health call. Far below the review deadline of
@@ -266,23 +268,6 @@ fn describe_key(env_var: &str, key: Option<&str>) -> ApiKeyReport {
         set: key.is_some(),
         length: key.map(str::len),
         sha256_prefix: key.map(|key| sha256_hex(key.as_bytes())[..12].to_string()),
-    }
-}
-
-/// Classify a transport failure. The order matters: `reqwest` sets `is_timeout`
-/// on the timeout error and also reports a source, so the timeout test comes
-/// first.
-fn classify_transport(error: &SendError) -> FailureKind {
-    match error {
-        // A body past the cap is not a transport failure at all: the endpoint
-        // answered, it just answered with more than errwise will buffer. It gets
-        // its own kind so the report names the real cause.
-        SendError::TooLarge { .. } => FailureKind::ResponseTooLarge,
-        SendError::Transport(inner) => classify_transport_parts(
-            inner.is_timeout(),
-            inner.is_connect(),
-            &format!("{inner:?}").to_lowercase(),
-        ),
     }
 }
 
@@ -524,8 +509,13 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
     };
     record.api_key = describe_key(&env_var, Some(&key));
 
+    // Everything that talks to a model goes through Thegan now, so the probe is
+    // a one-shot call with the health tool: a system prompt, a user prompt, and
+    // one tool whose arguments are the answer. The transport facts Thegan does
+    // not report (HTTP version, response headers, the response id) are left
+    // empty rather than guessed.
     // The provider is built with the real constructor, so an unhealthy report
-    // also covers "the client could not be built at all".
+    // also covers "the provider could not be built at all".
     let provider = match make_provider(
         options.kind,
         options.model.clone(),
@@ -533,7 +523,6 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
     ) {
         Ok(provider) => provider,
         Err(error) => {
-            record.latency_ms = started.elapsed().as_millis();
             record.failure = Some(Failure {
                 kind: FailureKind::InvalidConfiguration,
                 message: format!("{error:#}"),
@@ -548,214 +537,79 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         }
     };
 
-    let mut body = json!({
-        "model": options.model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": USER_PROMPT}
-        ],
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": TOOL_NAME,
-                "description": "Report that the probe was handled.",
-                "strict": true,
-                "parameters": serde_json::from_str::<Value>(SCHEMA).expect("health schema is valid JSON")
-            }
-        }],
-        "tool_choice": {"type": "function", "function": {"name": TOOL_NAME}},
-        "parallel_tool_calls": false,
-        // The smallest answer the provider will sell. A health check is not a
-        // review and must not cost like one.
-        "max_tokens": 32
-    });
-    // The probe carries the same reasoning settings a review would, in the
-    // spelling the selected provider accepts. Without it the probe answers a
-    // different question than the one that matters: on OpenAI a model that
-    // reasons at its default refuses a function tool on Chat Completions, so a
-    // defaulted probe can fail while a review would have succeeded, or pass
-    // while every review round returns 400.
-    match options.kind {
-        ProviderKind::Openai => {
-            if let Some(effort) = &options.sampling.reasoning_effort {
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-        ProviderKind::Openrouter => {
-            let mut reasoning = serde_json::Map::new();
-            if let Some(effort) = &options.sampling.reasoning_effort {
-                reasoning.insert("effort".into(), json!(effort));
-            }
-            if let Some(enabled) = options.sampling.reasoning_enabled {
-                reasoning.insert("enabled".into(), json!(enabled));
-            }
-            if !reasoning.is_empty() {
-                body["reasoning"] = Value::Object(reasoning);
-            }
-        }
-    }
+    let parameters = serde_json::from_str::<Value>(SCHEMA).expect("health schema is valid JSON");
+    let answer = crate::review::one_shot(
+        &provider,
+        SYSTEM_PROMPT,
+        USER_PROMPT,
+        TOOL_NAME,
+        "Report that the probe was handled.",
+        parameters,
+        // One round, and one more if the first answer is not a tool call.
+        2,
+    )
+    .await;
 
-    let response = match provider.post_health(body, options.timeout).await {
-        Ok(response) => response,
+    record.latency_ms = started.elapsed().as_millis();
+    match answer {
+        Ok((arguments, usage)) => {
+            record.usage = usage.first().cloned();
+            // The model the provider says it served is not reported any more:
+            // that fact belonged to the raw response, and the raw response is
+            // Thegan's now.
+            record.reported_model = None;
+            record.tool_arguments = Some(arguments);
+            record.ok = true;
+            record
+        }
         Err(error) => {
-            let kind = classify_transport(&error);
-            let detail = format!("{error}");
-            let mut message = detail.clone();
-            // reqwest hides the interesting part in the source chain: "error
-            // sending request" alone is useless, "dns error: failed to lookup
-            // address" is not.
-            let mut source: Option<&(dyn std::error::Error + 'static)> =
-                std::error::Error::source(&error);
-            let mut depth = 0;
-            while let Some(cause) = source {
-                message.push_str(&format!("\n  caused by: {cause}"));
-                source = cause.source();
-                depth += 1;
-                if depth >= 5 {
-                    break;
-                }
-            }
-            record.latency_ms = started.elapsed().as_millis();
+            let message = format!("{error:#}");
+            let kind = classify_failure(&message);
+            record.provider_error = provider_error(&message);
             record.failure = Some(Failure {
                 kind,
                 message,
                 next_steps: next_steps(kind, &env_var, &record.endpoint),
-                body_excerpt: None,
+                body_excerpt: Some(excerpt(&format!("{error:#}"))),
             });
-            return record;
-        }
-    };
-
-    record.latency_ms = started.elapsed().as_millis();
-    record.http_status = Some(response.status.as_u16());
-    record.http_version = response.http_version.map(str::to_string);
-    record.response_headers = response.notable_headers();
-    record.provider_error = provider_error(&response.body);
-
-    if !response.status.is_success() {
-        let kind = FailureKind::HttpStatus;
-        record.failure = Some(Failure {
-            kind,
-            message: format!("the endpoint answered HTTP {}", response.status),
-            next_steps: next_steps(kind, &env_var, &record.endpoint),
-            body_excerpt: Some(excerpt(&response.body)),
-        });
-        return record;
-    }
-
-    let value: Value = match serde_json::from_str(&response.body) {
-        Ok(value) => value,
-        Err(error) => {
-            let kind = FailureKind::InvalidJson;
-            record.failure = Some(Failure {
-                kind,
-                message: format!("response body is not valid JSON: {error}"),
-                next_steps: next_steps(kind, &env_var, &record.endpoint),
-                body_excerpt: Some(excerpt(&response.body)),
-            });
-            return record;
-        }
-    };
-
-    // The chat-completions shape. A gateway that answers 200 with something else
-    // (a health page, an HTML error) is caught here.
-    let message = match value.pointer("/choices/0/message") {
-        Some(message) => message,
-        None => {
-            let kind = FailureKind::InvalidResponse;
-            record.failure = Some(Failure {
-                kind,
-                message:
-                    "the body has no choices[0].message, so it is not a chat-completions response"
-                        .into(),
-                next_steps: next_steps(kind, &env_var, &record.endpoint),
-                body_excerpt: Some(excerpt(&response.body)),
-            });
-            return record;
-        }
-    };
-
-    record.response_id = value.get("id").and_then(Value::as_str).map(str::to_string);
-    record.reported_model = value
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    record.finish_reason = value
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    record.usage = value.get("usage").cloned();
-
-    if matches!(
-        record.finish_reason.as_deref(),
-        Some("length") | Some("max_tokens")
-    ) {
-        let kind = FailureKind::Truncated;
-        record.failure = Some(Failure {
-            kind,
-            message: format!(
-                "the provider stopped on the output budget (finish_reason={})",
-                record.finish_reason.as_deref().unwrap_or("length")
-            ),
-            next_steps: next_steps(kind, &env_var, &record.endpoint),
-            body_excerpt: Some(excerpt(&response.body)),
-        });
-        return record;
-    }
-
-    let call = message
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .and_then(|calls| {
-            calls.iter().find(|call| {
-                call.pointer("/function/name").and_then(Value::as_str) == Some(TOOL_NAME)
-            })
-        });
-
-    let Some(call) = call else {
-        let kind = FailureKind::MissingToolCall;
-        let prose = message
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        record.failure = Some(Failure {
-            kind,
-            message: format!(
-                "the model did not call {TOOL_NAME}; it answered in prose{}",
-                if prose.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {prose}")
-                }
-            ),
-            next_steps: next_steps(kind, &env_var, &record.endpoint),
-            body_excerpt: Some(excerpt(&response.body)),
-        });
-        return record;
-    };
-
-    let arguments = call
-        .pointer("/function/arguments")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(arguments) => {
-            record.tool_arguments = Some(arguments);
-            record.ok = true;
-        }
-        Err(error) => {
-            let kind = FailureKind::InvalidToolArguments;
-            record.failure = Some(Failure {
-                kind,
-                message: format!("the tool arguments are not valid JSON: {error}"),
-                next_steps: next_steps(kind, &env_var, &record.endpoint),
-                body_excerpt: Some(excerpt(arguments)),
-            });
+            record
         }
     }
-    record
+}
+
+/// Which failure a one-shot error is. Thegan reports a provider failure as
+/// `"<provider> <status>: <body>"` and a transport failure as `"request
+/// failed: …"` with its cause chain, so the classification is read off that.
+fn classify_failure(message: &str) -> FailureKind {
+    if message.contains("timed out") || message.contains("timeout") {
+        return FailureKind::Timeout;
+    }
+    if message.starts_with("request failed") {
+        return classify_transport_parts(
+            message.contains("timed out"),
+            message.contains("connect"),
+            message,
+        );
+    }
+    // A status is a status: the failure kind says the endpoint answered, and
+    // the message carries which one it was.
+    if http_status_of(message).is_some() {
+        return FailureKind::HttpStatus;
+    }
+    if message.contains("never called") || message.contains("did not call") {
+        return FailureKind::MissingToolCall;
+    }
+    FailureKind::InvalidResponse
+}
+
+/// The status a Thegan error names, if it names one.
+fn http_status_of(message: &str) -> Option<u16> {
+    let rest = message
+        .split_once(' ')
+        .map(|(_, rest)| rest)
+        .unwrap_or(message);
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// The health report as text. Written for a terminal first: the reader is
