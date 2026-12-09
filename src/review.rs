@@ -25,7 +25,7 @@ pub mod refute;
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 
 /// The review unit, run on Thegan's agent loop. Kept in its own module so the
-/// deterministic harness in this file stays readable: only `submit_unit` lives
+/// deterministic harness in this file stays readable: only `submit_inventory` lives
 /// there, everything around it (units, validation, scoring, artifacts) is
 /// shared.
 pub(crate) mod agent;
@@ -131,9 +131,7 @@ pub struct ReviewOptions {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub max_file_bytes: usize,
-    pub max_unit_chars: usize,
     pub context_lines: usize,
-    pub max_units: usize,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
@@ -167,7 +165,6 @@ pub struct RunReport {
     pub duration_ms: u128,
     pub base: Option<String>,
     pub head: Option<String>,
-    pub units: usize,
     pub reviewed_files: usize,
     pub skipped_files: usize,
     pub repair_attempts: usize,
@@ -209,10 +206,8 @@ pub struct RunEnvironment {
     /// comparison has to see that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    pub max_unit_chars: usize,
     pub max_file_bytes: usize,
     pub context_lines: usize,
-    pub max_units: usize,
     /// `git rev-parse HEAD` of the reviewed repository, and whether its tracked
     /// content changed during the run. `None` outside a git work tree.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -300,7 +295,7 @@ pub struct CoverageReport {
     pub complete: bool,
     pub reviewed_files: Vec<String>,
     pub skipped: Vec<SkippedFile>,
-    pub units: Vec<ReviewUnitInfo>,
+    pub review: Vec<ReviewInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,8 +305,7 @@ pub struct SkippedFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReviewUnitInfo {
-    pub id: usize,
+pub struct ReviewInfo {
     pub files: Vec<String>,
     pub chars: usize,
     pub findings: usize,
@@ -338,10 +332,7 @@ pub struct ProgressReport {
     pub mode: String,
     pub provider: String,
     pub configured_model: String,
-    pub units_total: usize,
-    pub units_completed: usize,
     pub findings: usize,
-    pub current_unit: Option<usize>,
     pub repair_attempts: usize,
     pub protocol_retries: usize,
     pub duration_ms: u128,
@@ -350,7 +341,7 @@ pub struct ProgressReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct UnitAttempt {
+struct ModelAttempt {
     attempt: usize,
     purpose: String,
     outcome: String,
@@ -418,17 +409,16 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, Serialize)]
 struct FindingOrigin {
     fingerprint: String,
-    unit: usize,
     attempt: usize,
     purpose: String,
 }
 
 #[derive(Debug)]
-struct UnitSuccess {
+struct ReviewSuccess {
     payload: Value,
     repaired: bool,
     protocol_retries: usize,
-    attempts: Vec<UnitAttempt>,
+    attempts: Vec<ModelAttempt>,
     usage: Vec<Value>,
     models: Vec<String>,
     /// Rounds that read outside the reviewed unit, and the bytes they read.
@@ -439,9 +429,9 @@ struct UnitSuccess {
 }
 
 #[derive(Debug)]
-struct UnitFailure {
+struct ReviewFailure {
     message: String,
-    attempts: Vec<UnitAttempt>,
+    attempts: Vec<ModelAttempt>,
     usage: Vec<Value>,
     models: Vec<String>,
     provider_error: Option<ProviderError>,
@@ -454,14 +444,11 @@ struct ErrorReport {
     stage: String,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    unit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     provider_error: Option<ProviderError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     validation_errors: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    attempts: Vec<UnitAttempt>,
-    units_completed: usize,
+    attempts: Vec<ModelAttempt>,
     findings: usize,
     duration_ms: u128,
 }
@@ -474,13 +461,12 @@ pub struct ReviewOutcome {
     pub coverage: Option<CoverageReport>,
 }
 
-struct Unit {
-    id: usize,
-    files: Vec<String>,
-    /// The unit as the model sees it: a file inventory naming the lines under
-    /// review, and no source text at all. The model has to call `read_file` for
-    /// every line it wants to see, the way a coding agent works rather than a
-    /// reviewer that is handed the code.
+/// What the model sees before it reads anything: the files under review and the
+/// line ranges in scope, named, with no source text. One run has one inventory —
+/// the model reads what it needs, the way a coding agent works rather than a
+/// reviewer that is handed the code.
+struct Inventory {
+    paths: Vec<String>,
     inventory: String,
 }
 
@@ -535,11 +521,6 @@ impl<'a> Reviewer<'a> {
                     .with_context(|| format!("remove stale {}", path.display()))?;
             }
         }
-        let units_dir = options.output_dir.join("units");
-        if units_dir.is_dir() {
-            std::fs::remove_dir_all(&units_dir)
-                .with_context(|| format!("remove stale {}", units_dir.display()))?;
-        }
 
         let result = self.run_inner(options, started, started_wall).await;
         if let Err(error) = &result {
@@ -549,11 +530,9 @@ impl<'a> Reviewer<'a> {
                     status: "error".into(),
                     stage: "review".into(),
                     message: format!("{error:#}"),
-                    unit: None,
                     provider_error: None,
                     validation_errors: Vec::new(),
                     attempts: Vec::new(),
-                    units_completed: 0,
                     findings: 0,
                     duration_ms: started.elapsed().as_millis(),
                 };
@@ -576,10 +555,7 @@ impl<'a> Reviewer<'a> {
                     },
                     provider: self.provider.name().into(),
                     configured_model: self.provider.model().into(),
-                    units_total: 0,
-                    units_completed: 0,
                     findings: 0,
-                    current_unit: None,
                     repair_attempts: 0,
                     protocol_retries: 0,
                     duration_ms: 0,
@@ -736,28 +712,16 @@ impl<'a> Reviewer<'a> {
             additions.sort();
             readable_paths.extend(additions);
         }
-        let units = build_units(
-            &selected,
-            diff_scope.as_ref(),
-            options.context_lines,
-            options.max_unit_chars,
-        )?;
-        if units.len() > options.max_units {
-            anyhow::bail!(
-                "review needs {} units, above --max-units {}; narrow the scope",
-                units.len(),
-                options.max_units
-            );
-        }
+        let inventory = build_inventory(&selected, diff_scope.as_ref(), options.context_lines)?;
 
         let mode_name = mode;
-        let units_dir = options.output_dir.join("units");
-        std::fs::create_dir_all(&units_dir)
-            .with_context(|| format!("create unit artifact directory {}", units_dir.display()))?;
+        let run_dir = options.output_dir.join("run");
+        std::fs::create_dir_all(&run_dir)
+            .with_context(|| format!("create run artifact directory {}", run_dir.display()))?;
         let mut raw = ReviewInput {
             findings: Vec::new(),
         };
-        let mut unit_infos = Vec::new();
+        let mut infos = Vec::new();
         let mut origins: Vec<FindingOrigin> = Vec::new();
         let mut usage = Vec::new();
         let mut observed_models = Vec::new();
@@ -769,46 +733,32 @@ impl<'a> Reviewer<'a> {
             mode_name,
             self.provider.name(),
             self.provider.model(),
-            units.len(),
-            0,
             raw.findings.len(),
-            None,
             repair_attempts,
             protocol_retries,
             started,
             "running",
             None,
         )?;
-        for unit in &units {
-            write_progress(
-                options,
-                mode_name,
-                self.provider.name(),
-                self.provider.model(),
-                units.len(),
-                unit_infos.len(),
-                raw.findings.len(),
-                Some(unit.id),
-                repair_attempts,
-                protocol_retries,
-                started,
-                "running",
-                None,
-            )?;
+        {
             // The model is seeded with the inventory, not the source. Report
-            // the bytes that actually go out, so the log does not suggest a
-            // payload the model never received.
+            // what actually goes out, so the log does not suggest a payload the
+            // model never received.
             eprintln!(
-                "errwise: unit {}/{} started ({} file(s), inventory {} chars; source is read via tools)",
-                unit.id,
-                units.len(),
-                unit.files.len(),
-                unit.inventory.len()
+                "errwise: review started ({} file(s), inventory {} chars; source is read via tools)",
+                inventory.paths.len(),
+                inventory.inventory.len()
             );
             let result = self
-                .submit_unit(unit, repo.root(), diff_scope.as_ref(), options, &prompt)
+                .submit_inventory(
+                    &inventory,
+                    repo.root(),
+                    diff_scope.as_ref(),
+                    options,
+                    &prompt,
+                )
                 .await;
-            let (mut attempts, unit_usage, unit_models) = match &result {
+            let (mut attempts, turn_usage, turn_models) = match &result {
                 Ok(success) => (
                     success.attempts.clone(),
                     success.usage.clone(),
@@ -820,28 +770,27 @@ impl<'a> Reviewer<'a> {
                     failure.models.clone(),
                 ),
             };
-            for model in unit_models {
+            for model in turn_models {
                 if !model.is_empty() && !observed_models.contains(&model) {
                     observed_models.push(model);
                 }
             }
-            usage.extend(unit_usage);
-            let unit_dir = units_dir.join(format!("unit-{:03}", unit.id));
+            usage.extend(turn_usage);
+            let artifact_dir = run_dir.clone();
             match result {
                 Ok(success) => {
                     if success.repaired {
                         repair_attempts += 1;
                     }
                     protocol_retries += success.protocol_retries;
-                    write_unit_artifacts(&unit_dir, unit, "ok", &mut attempts, None, &[])?;
+                    write_artifacts(&artifact_dir, &inventory, "ok", &mut attempts, None, &[])?;
                     let mut input: ReviewInput = serde_json::from_value(success.payload)
                         .context("deserialize validated findings")?;
                     let before = input.findings.len();
                     dedupe_findings(&mut input.findings);
                     if input.findings.len() != before {
                         warnings.push(format!(
-                            "unit {}: removed {} duplicate finding(s)",
-                            unit.id,
+                            "removed {} duplicate finding(s)",
                             before - input.findings.len()
                         ));
                     }
@@ -853,18 +802,16 @@ impl<'a> Reviewer<'a> {
                     for finding in &input.findings {
                         origins.push(FindingOrigin {
                             fingerprint: finding.fingerprint(),
-                            unit: unit.id,
                             attempt: accepted_attempt,
                             purpose: accepted_purpose.clone(),
                         });
                     }
-                    let unit_findings = input.findings.len();
+                    let finding_count = input.findings.len();
                     raw.findings.append(&mut input.findings);
-                    unit_infos.push(ReviewUnitInfo {
-                        id: unit.id,
-                        files: unit.files.clone(),
-                        chars: unit.inventory.len(),
-                        findings: unit_findings,
+                    infos.push(ReviewInfo {
+                        files: inventory.paths.clone(),
+                        chars: inventory.inventory.len(),
+                        findings: finding_count,
                         repaired: success.repaired,
                         attempts: success.attempts.len(),
                         protocol_retries: success.protocol_retries,
@@ -875,35 +822,26 @@ impl<'a> Reviewer<'a> {
                     write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
                     let partial_coverage = CoverageReport {
                         complete: false,
-                        reviewed_files: unit_infos
-                            .iter()
-                            .flat_map(|info| info.files.clone())
-                            .collect(),
+                        reviewed_files: infos.iter().flat_map(|info| info.files.clone()).collect(),
                         skipped: skipped.clone(),
-                        units: unit_infos.clone(),
+                        review: infos.clone(),
                     };
                     write_json(
                         &options.output_dir.join("coverage.partial.json"),
                         &partial_coverage,
                     )?;
                     eprintln!(
-                        "errwise: unit {}/{} complete: {} finding(s), {} total, {} protocol retries{}",
-                        unit.id,
-                        units.len(),
-                        unit_findings,
-                        raw.findings.len(),
+                        "errwise: review complete: {} finding(s), {} protocol retries{}",
+                        finding_count,
                         success.protocol_retries,
-                        unit_summary_line(&round_summary(&attempts)),
+                        summary_line(&round_summary(&attempts)),
                     );
                     write_progress(
                         options,
                         mode_name,
                         self.provider.name(),
                         self.provider.model(),
-                        units.len(),
-                        unit_infos.len(),
                         raw.findings.len(),
-                        None,
                         repair_attempts,
                         protocol_retries,
                         started,
@@ -920,7 +858,7 @@ impl<'a> Reviewer<'a> {
                     // Both the failure detail and the run summary have to be
                     // taken before the fields below are moved into the error
                     // report.
-                    let summary_tail = unit_summary_line(&round_summary(&attempts));
+                    let summary_tail = summary_line(&round_summary(&attempts));
                     let provider_detail = match failure.provider_error.as_ref() {
                         Some(error) => format!(
                             " [provider {}{}]",
@@ -932,9 +870,9 @@ impl<'a> Reviewer<'a> {
                         ),
                         None => String::new(),
                     };
-                    write_unit_artifacts(
-                        &unit_dir,
-                        unit,
+                    write_artifacts(
+                        &artifact_dir,
+                        &inventory,
                         "error",
                         &mut attempts,
                         failure.provider_error.as_ref(),
@@ -943,13 +881,11 @@ impl<'a> Reviewer<'a> {
                     write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
                     let error_report = ErrorReport {
                         status: "error".into(),
-                        stage: "review_unit".into(),
+                        stage: "review".into(),
                         message: failure.message.clone(),
-                        unit: Some(unit.id),
                         provider_error: failure.provider_error,
                         validation_errors: failure.validation_errors,
                         attempts,
-                        units_completed: unit_infos.len(),
                         findings: raw.findings.len(),
                         duration_ms: started.elapsed().as_millis(),
                     };
@@ -959,10 +895,7 @@ impl<'a> Reviewer<'a> {
                         mode_name,
                         self.provider.name(),
                         self.provider.model(),
-                        units.len(),
-                        unit_infos.len(),
                         raw.findings.len(),
-                        Some(unit.id),
                         repair_attempts,
                         protocol_retries,
                         started,
@@ -970,19 +903,13 @@ impl<'a> Reviewer<'a> {
                         Some(failure.message.clone()),
                     )?;
                     eprintln!(
-                        "errwise: unit {}/{} failed after {} attempt(s): {}{}{}",
-                        unit.id,
-                        units.len(),
+                        "errwise: review failed after {} attempt(s): {}{}{}",
                         failure.attempts.len(),
                         failure.message,
                         provider_detail,
                         summary_tail
                     );
-                    return Err(anyhow::anyhow!(
-                        "review unit {}: {}",
-                        unit.id,
-                        failure.message
-                    ));
+                    return Err(anyhow::anyhow!("review: {}", failure.message));
                 }
             }
         }
@@ -1072,20 +999,18 @@ impl<'a> Reviewer<'a> {
             complete: true,
             reviewed_files: reviewed_paths,
             skipped,
-            units: unit_infos.clone(),
+            review: infos.clone(),
         });
-        let context_read_bytes: usize = unit_infos.iter().map(|info| info.context_bytes).sum();
-        let context_rounds: usize = unit_infos.iter().map(|info| info.context_rounds).sum();
+        let context_read_bytes: usize = infos.iter().map(|info| info.context_bytes).sum();
+        let context_rounds: usize = infos.iter().map(|info| info.context_rounds).sum();
         let environment = RunEnvironment {
             requested_model: self.provider.model().into(),
             temperature: options.sampling.temperature,
             provider_slug: options.sampling.provider_slug.clone(),
             reasoning_enabled: options.sampling.reasoning_enabled,
             reasoning_effort: options.sampling.reasoning_effort.clone(),
-            max_unit_chars: options.max_unit_chars,
             max_file_bytes: options.max_file_bytes,
             context_lines: options.context_lines,
-            max_units: options.max_units,
             repo_head,
             repo_tree,
             agentic: true,
@@ -1139,7 +1064,6 @@ impl<'a> Reviewer<'a> {
             duration_ms: started.elapsed().as_millis(),
             base,
             head,
-            units: units.len(),
             reviewed_files,
             skipped_files,
             repair_attempts,
@@ -1159,17 +1083,14 @@ impl<'a> Reviewer<'a> {
             mode_name,
             self.provider.name(),
             self.provider.model(),
-            units.len(),
-            unit_infos.len(),
             raw.findings.len(),
-            None,
             repair_attempts,
             protocol_retries,
             started,
             "ok",
             None,
         )?;
-        write_artifacts(
+        write_run_report(
             options,
             &raw,
             &report,
@@ -1191,22 +1112,18 @@ impl<'a> Reviewer<'a> {
     /// wants to see with Thegan's inspection tools, and submits findings; the
     /// loop and its budget are Thegan's, the submission contract and the
     /// validation are ours. See `review/agent.rs`.
-    async fn submit_unit(
+    async fn submit_inventory(
         &self,
-        unit: &Unit,
+        inventory: &Inventory,
         repo_root: &Path,
         diff_scope: Option<&DiffScope>,
         options: &ReviewOptions,
         prompt: &ReviewPrompt,
-    ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
-        let trace = options
-            .output_dir
-            .join("units")
-            .join(format!("unit-{:03}", unit.id))
-            .join("rounds.jsonl");
-        agent::submit_unit(
+    ) -> std::result::Result<ReviewSuccess, Box<ReviewFailure>> {
+        let trace = options.output_dir.join("run").join("rounds.jsonl");
+        agent::submit_inventory(
             self.provider,
-            unit,
+            inventory,
             repo_root,
             diff_scope,
             options.max_steps,
@@ -1223,10 +1140,7 @@ fn write_progress(
     mode: &str,
     provider: &str,
     configured_model: &str,
-    units_total: usize,
-    units_completed: usize,
     findings: usize,
-    current_unit: Option<usize>,
     repair_attempts: usize,
     protocol_retries: usize,
     started: Instant,
@@ -1240,10 +1154,7 @@ fn write_progress(
             mode: mode.into(),
             provider: provider.into(),
             configured_model: configured_model.into(),
-            units_total,
-            units_completed,
             findings,
-            current_unit,
             repair_attempts,
             protocol_retries,
             duration_ms: started.elapsed().as_millis(),
@@ -1252,16 +1163,16 @@ fn write_progress(
     )
 }
 
-fn write_unit_artifacts(
+fn write_artifacts(
     dir: &Path,
-    unit: &Unit,
+    inventory: &Inventory,
     status: &str,
-    attempts: &mut [UnitAttempt],
+    attempts: &mut [ModelAttempt],
     provider_error: Option<&ProviderError>,
     validation_errors: &[String],
 ) -> Result<()> {
     std::fs::create_dir_all(dir)
-        .with_context(|| format!("create unit artifact directory {}", dir.display()))?;
+        .with_context(|| format!("create run artifact directory {}", dir.display()))?;
     for attempt in attempts.iter_mut() {
         if let Some(response) = &attempt.raw_response {
             let name = format!("attempt-{}-response.json", attempt.attempt);
@@ -1283,9 +1194,8 @@ fn write_unit_artifacts(
     }
     let status_value = json!({
         "status": status,
-        "unit": unit.id,
-        "files": unit.files,
-        "chars": unit.inventory.len(),
+        "files": inventory.paths,
+        "chars": inventory.inventory.len(),
         "summary": round_summary(attempts),
         "attempts": attempts,
         "provider_error": provider_error,
@@ -1297,7 +1207,7 @@ fn write_unit_artifacts(
 /// A short tail for the unit's stderr line: rounds, tokens and cost. A unit that
 /// never got past its first round prints a row of zeroes, which is exactly what
 /// happened.
-fn unit_summary_line(summary: &Value) -> String {
+fn summary_line(summary: &Value) -> String {
     let tokens = summary.get("tokens").and_then(Value::as_u64).unwrap_or(0);
     let cost = summary.get("cost").and_then(Value::as_f64);
     let mut line = format!(", {tokens} tokens");
@@ -1333,7 +1243,7 @@ fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
 /// unit's attempts by step number, the same way `round_summary` folds them. The
 /// round count and the byte count come from the unit's own state, which knows
 /// them exactly; this is only the path list.
-fn context_paths(attempts: &[UnitAttempt]) -> Vec<String> {
+fn context_paths(attempts: &[ModelAttempt]) -> Vec<String> {
     let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
     for attempt in attempts {
         for step in &attempt.agentic_steps {
@@ -1368,7 +1278,7 @@ fn context_paths(attempts: &[UnitAttempt]) -> Vec<String> {
 /// times. The same fold is what makes `tokens` truthful: the usage lives on the
 /// rounds, not on the attempt, so summing the attempts would report a paid-for
 /// run as zero tokens.
-fn round_summary(attempts: &[UnitAttempt]) -> Value {
+fn round_summary(attempts: &[ModelAttempt]) -> Value {
     let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
     for attempt in attempts {
         for step in &attempt.agentic_steps {
@@ -1613,16 +1523,16 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
     builder.build().context("build glob set")
 }
 
-fn build_units(
+/// Build the run's inventory from every selected file: the paths under review
+/// and the line ranges in scope, as one list. There is no grouping and no size
+/// cap — the model reads what it needs from each file.
+fn build_inventory(
     files: &[SelectedFile],
     diff_scope: Option<&DiffScope>,
     context_lines: usize,
-    max_unit_chars: usize,
-) -> Result<Vec<Unit>> {
-    let mut units = Vec::new();
-    let mut current_files: Vec<String> = Vec::new();
-    let mut current_lines: Vec<UnitInventoryLine> = Vec::new();
-    let mut current_chars = 0;
+) -> Result<Inventory> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut lines: Vec<InventoryLine> = Vec::new();
     for file in files {
         let path = &file.path;
         let text = std::str::from_utf8(&file.bytes)
@@ -1630,52 +1540,20 @@ fn build_units(
         let ranges = file_ranges(path, text, diff_scope, context_lines);
         let total_lines = text.lines().count();
         for (start, end) in ranges {
-            // The size is measured on the source, even though no source is ever
-            // put in a request: it is the yardstick that keeps a unit's worth of
-            // review comparable to a unit's worth of reading, and it is the one
-            // the measured campaigns were run with. A section that is larger
-            // than the cap on its own is no longer an error — nothing is sent,
-            // so nothing can overflow — it simply gets a unit to itself.
-            let section_chars = render_section(path, text, start, end).len();
-            if !current_lines.is_empty() && current_chars + section_chars > max_unit_chars {
-                units.push(make_unit(units.len() + 1, &current_files, &current_lines));
-                current_files.clear();
-                current_lines.clear();
-                current_chars = 0;
+            if !paths.contains(path) {
+                paths.push(path.clone());
             }
-            if !current_files.contains(path) {
-                current_files.push(path.clone());
-            }
-            current_lines.push((path.clone(), start, end, total_lines));
-            current_chars += section_chars;
+            lines.push((path.clone(), start, end, total_lines));
         }
     }
-    if !current_lines.is_empty() {
-        let id = units.len() + 1;
-        units.push(make_unit(id, &current_files, &current_lines));
-    }
-    Ok(units)
-}
-
-/// Render one numbered source section. Nothing sends this any more: the model
-/// reads what it wants with `read_file`. It survives because it is the yardstick
-/// for how large a unit is — and because it is the exact text an older
-/// single-shot run was given, which makes a historical run comparable.
-fn render_section(path: &str, text: &str, start: usize, end: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut section = format!("--- {path} lines {start}-{end} ---\n");
-    for line in start..=end {
-        section.push_str(&format!("{line:6}\t{}\n", lines[line - 1]));
-    }
-    section.push('\n');
-    section
+    Ok(make_inventory_of(&paths, &lines))
 }
 
 /// The first user message of a review: the files of the unit and the lines under
 /// review, without a single line of source. A review that was handed the source
 /// would not have to read anything.
-fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
-    let mut out = format!("review unit {id}\n\n");
+fn make_inventory(lines: &[InventoryLine]) -> String {
+    let mut out = String::from("Files under review:\n\n");
     for (path, start, end, total) in lines {
         if *start == 1 && *end == *total {
             out.push_str(&format!("{path} — whole file, {total} line(s)\n"));
@@ -1693,13 +1571,12 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
 
 /// One inventory entry: a file, and the line range of it that the review may
 /// report on.
-type UnitInventoryLine = (String, usize, usize, usize);
+type InventoryLine = (String, usize, usize, usize);
 
-fn make_unit(id: usize, files: &[String], lines: &[UnitInventoryLine]) -> Unit {
-    Unit {
-        id,
-        files: files.to_vec(),
-        inventory: make_inventory(id, lines),
+fn make_inventory_of(paths: &[String], lines: &[InventoryLine]) -> Inventory {
+    Inventory {
+        paths: paths.to_vec(),
+        inventory: make_inventory(lines),
     }
 }
 
@@ -1753,7 +1630,7 @@ fn dedupe_findings(findings: &mut Vec<Finding>) {
     });
 }
 
-fn write_artifacts(
+fn write_run_report(
     options: &ReviewOptions,
     raw: &ReviewInput,
     report: &ScoredReport,
@@ -1804,7 +1681,6 @@ fn write_findings_jsonl(
             .iter()
             .find(|origin| origin.fingerprint == finding.fingerprint);
         let extra = json!({
-            "unit": origin.map(|origin| origin.unit),
             "attempt": origin.map(|origin| origin.attempt),
             "attempt_purpose": origin.map(|origin| origin.purpose.clone()),
         });
@@ -1937,9 +1813,7 @@ mod tests {
             include: vec!["**".into()],
             exclude: default_excludes(),
             max_file_bytes: 200_000,
-            max_unit_chars: 60_000,
             context_lines: 30,
-            max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
@@ -2243,7 +2117,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_unit_writes_error_and_partial_artifacts() {
+    async fn failed_review_writes_error_and_partial_artifacts() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![
@@ -2257,16 +2131,14 @@ mod tests {
             Ok(_) => panic!("expected review to fail"),
             Err(error) => error,
         };
-        assert!(format!("{error:#}").contains("review unit 1"));
+        assert!(format!("{error:#}").contains("review:"));
 
         let error_report: Value = serde_json::from_str(
             &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(error_report["status"], "error");
-        assert_eq!(error_report["stage"], "review_unit");
-        assert_eq!(error_report["unit"], 1);
-        assert_eq!(error_report["units_completed"], 0);
+        assert_eq!(error_report["stage"], "review");
         // The transport is Thegan's now, so a unit that never submits is a model
         // failure, not a provider error: the message says what happened, and
         // there is no provider error to record.
@@ -2285,7 +2157,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(progress.status, "error");
-        assert_eq!(progress.current_unit, Some(1));
         // Retrying the transport is Thegan's, so a run no longer counts protocol
         // retries of its own.
         assert_eq!(progress.protocol_retries, 0);
@@ -2295,7 +2166,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_escape_only_difference_is_no_longer_a_failed_unit() {
+    async fn an_escape_only_difference_is_no_longer_a_failed_review() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         // The file holds `—` escaped as `\u{2014}`; the model wrote the dash.
@@ -2339,7 +2210,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_run_writes_progress_and_unit_artifacts() {
+    async fn successful_run_writes_progress_and_artifacts() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let provider = ScriptedProvider::new(vec![Ok(tool_round(
@@ -2357,18 +2228,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(progress.status, "ok");
-        assert_eq!(progress.units_total, 1);
-        assert_eq!(progress.units_completed, 1);
         assert_eq!(progress.findings, 1);
-        assert_eq!(progress.current_unit, None);
         assert!(progress.error.is_none());
         assert!(output.path().join("findings.scored.json").is_file());
         // The provider's raw response is Thegan's to record now: a run points
         // `THEGAN_DEBUG_DIR` at a directory when it wants the transcript.
-        assert!(output
-            .path()
-            .join("units/unit-001/attempt-1-payload.json")
-            .is_file());
+        assert!(output.path().join("run/attempt-1-payload.json").is_file());
         // The run environment is recorded so two runs can be proven identical.
         assert_eq!(
             outcome.run.environment.requested_model,
@@ -2402,7 +2267,6 @@ mod tests {
         assert_eq!(record["line_start"], 17);
         assert_eq!(record["priority"], "P1");
         // The origin ties the finding back to the unit and the accepted attempt.
-        assert_eq!(record["unit"], 1);
         assert_eq!(record["attempt"], 1);
         assert_eq!(record["attempt_purpose"], "review");
         assert!(record["message_sha256"].as_str().unwrap().len() == 64);
@@ -2445,9 +2309,7 @@ mod tests {
             include: vec!["**".into()],
             exclude: default_excludes(),
             max_file_bytes: 200_000,
-            max_unit_chars: 60_000,
             context_lines: 30,
-            max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
@@ -2642,7 +2504,7 @@ mod tests {
                 context: false,
             }
         };
-        let attempts = vec![UnitAttempt {
+        let attempts = vec![ModelAttempt {
             attempt: 1,
             purpose: "agentic".into(),
             outcome: "valid".into(),
@@ -2674,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn round_summary_of_a_unit_with_no_rounds_is_all_zeroes() {
+    fn round_summary_of_a_review_with_no_rounds_is_all_zeroes() {
         let summary = round_summary(&[]);
         assert_eq!(summary["rounds"], 0);
         assert_eq!(summary["tokens"], 0);
@@ -2708,7 +2570,7 @@ mod tests {
 
         // Both rounds are on the record, with their tool and arguments.
         let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+            &std::fs::read_to_string(output.path().join("run/status.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(status["status"], "ok");
@@ -2810,7 +2672,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_larger_than_the_unit_cap_is_reviewed_instead_of_refused() {
+    fn a_file_larger_than_the_cap_is_reviewed_instead_of_refused() {
         // The regression that a single-shot prompt could not survive: a section
         // bigger than `--max-unit-chars` used to abort the whole run, because
         // that text went into the request. Nothing is sent now, so the cap only
@@ -2823,13 +2685,12 @@ mod tests {
             path: "huge.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, None, 0, 1_000).unwrap();
-        assert_eq!(units.len(), 1);
-        assert!(units[0]
+        let inventory = build_inventory(&selected, None, 0).unwrap();
+        assert!(inventory
             .inventory
             .contains("huge.py — whole file, 400 line(s)"));
         // The inventory stays small even though the file does not.
-        assert!(units[0].inventory.len() < 200);
+        assert!(inventory.inventory.len() < 200);
     }
 
     #[test]
@@ -2844,13 +2705,13 @@ mod tests {
             path: "payment.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, Some(&scope), 0, 100_000).unwrap();
-        let inventory = &units[0].inventory;
-        assert!(inventory.contains("payment.py — 28 line(s); lines under review: 19-19"));
-        assert!(inventory.contains("No source is included in this message"));
-        assert!(!inventory.contains("pass"));
-        // The unit carries the file, but not one line of its text.
-        assert_eq!(units[0].files, vec!["payment.py".to_string()]);
+        let inventory = build_inventory(&selected, Some(&scope), 0).unwrap();
+        let inventory_text = &inventory.inventory;
+        assert!(inventory_text.contains("payment.py — 28 line(s); lines under review: 19-19"));
+        assert!(inventory_text.contains("No source is included in this message"));
+        assert!(!inventory_text.contains("pass"));
+        // The inventory carries the file, but not one line of its text.
+        assert_eq!(inventory.paths, vec!["payment.py".to_string()]);
     }
 
     #[tokio::test]
@@ -2875,7 +2736,7 @@ mod tests {
         let results = provider.tool_results();
         assert!(results[0].contains("nothing has been read yet"));
         let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
+            &std::fs::read_to_string(output.path().join("run/status.json")).unwrap(),
         )
         .unwrap();
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();

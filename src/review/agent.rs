@@ -42,7 +42,9 @@ use crate::scope::ReviewPrompt;
 use crate::source::WorktreeSource;
 use crate::validate::DiffScope;
 
-use super::{validate_payload_for, AgenticStep, Unit, UnitAttempt, UnitFailure, UnitSuccess};
+use super::{
+    validate_payload_for, AgenticStep, Inventory, ModelAttempt, ReviewFailure, ReviewSuccess,
+};
 
 /// The submission tool. The name is the contract the review prompt names, and
 /// the loop ends when a call to it validates.
@@ -297,23 +299,23 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     })
 }
 
-/// One unit, one turn, on Thegan's loop.
-pub(super) async fn submit_unit(
+/// One review, one turn, on Thegan's loop.
+pub(super) async fn submit_inventory(
     provider: &dyn ReviewProvider,
-    unit: &Unit,
+    inventory: &Inventory,
     repo_root: &Path,
     diff_scope: Option<&DiffScope>,
     max_steps: usize,
     trace: Option<&Path>,
     prompt: &ReviewPrompt,
-) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
+) -> std::result::Result<ReviewSuccess, Box<ReviewFailure>> {
     let source = WorktreeSource::new(repo_root.to_path_buf());
     let schema = prompt.profile.schema;
     let scope = diff_scope.cloned();
     let parameters = match tool_parameters_for(schema) {
         Ok(parameters) => parameters,
         Err(error) => {
-            return Err(Box::new(UnitFailure {
+            return Err(Box::new(ReviewFailure {
                 message: format!("submission schema is unusable: {error:#}"),
                 attempts: Vec::new(),
                 usage: Vec::new(),
@@ -332,7 +334,7 @@ pub(super) async fn submit_unit(
             // to: a malformed submission should be refused by the provider
             // rather than discovered after it was paid for.
             "strict": true,
-            "description": "Submit evidence-backed findings for the review unit. Never assign \
+            "description": "Submit evidence-backed findings for the review. Never assign \
                             severity. A submission that cites a line the source does not have, \
                             or that breaks the schema, is refused with the reason.",
             "parameters": parameters,
@@ -364,7 +366,7 @@ pub(super) async fn submit_unit(
     let turn = match run_turn(TurnRequest {
         provider,
         system_prompt: &prompt.text,
-        user_prompt: &unit.inventory,
+        user_prompt: &inventory.inventory,
         root: Some(repo_root),
         tool_name: TOOL_NAME,
         spec,
@@ -377,7 +379,7 @@ pub(super) async fn submit_unit(
     {
         Ok(turn) => turn,
         Err(error) => {
-            return Err(Box::new(UnitFailure {
+            return Err(Box::new(ReviewFailure {
                 message: error,
                 attempts: Vec::new(),
                 usage: Vec::new(),
@@ -389,7 +391,7 @@ pub(super) async fn submit_unit(
     };
 
     let model = turn.models.first().cloned().unwrap_or_default();
-    let attempt = UnitAttempt {
+    let attempt = ModelAttempt {
         attempt: 1,
         purpose: "review".into(),
         outcome: if turn.accepted.is_some() {
@@ -411,7 +413,7 @@ pub(super) async fn submit_unit(
     };
 
     match turn.accepted {
-        Some(payload) => Ok(UnitSuccess {
+        Some(payload) => Ok(ReviewSuccess {
             payload,
             // A refusal that was later fixed is a repair, and the run record
             // says how many units needed one.
@@ -434,7 +436,7 @@ pub(super) async fn submit_unit(
                 (Some(error), None) => format!("the agent loop failed: {error}"),
                 (None, None) => "the model never called submit_findings".to_string(),
             };
-            Err(Box::new(UnitFailure {
+            Err(Box::new(ReviewFailure {
                 message,
                 attempts: vec![attempt],
                 usage: turn.usage,

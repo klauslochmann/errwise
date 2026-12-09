@@ -1,7 +1,7 @@
 # The review engine
 
 Errwise is a deterministic harness around a model that reads. This document
-describes what a review unit actually is, why it is built that way, and exactly
+describes what a review actually is, why it is built that way, and exactly
 where its limits are.
 
 ## Why
@@ -19,7 +19,7 @@ independent agentic reviewer over the same 61 files at one frozen commit:
 The loop finds materially more and is not less repeatable. It also inflates
 severity by about one level and occasionally stops early. The conclusion taken
 from that experiment was: **the loop as a detector, Errwise as the gate** — and
-that is what Errwise now is. There is one way to review a unit: the model gets
+that is what Errwise now is. There is one way to review: the model gets
 the task, not the source, and has to fetch what it wants to see. The
 deterministic parts — validation, priorities, exit codes — stay exactly where
 they were.
@@ -30,20 +30,19 @@ control arm. The code path is gone; the measurements are not.
 
 **The loop itself is no longer errwise's.** It is
 [Thegan](https://github.com/klauslochmann/thegan), compiled in as a library:
-`run_turn_stream_observed`, one conversation per unit, with Thegan's own round
+`run_turn_stream_observed`, one conversation per review, with Thegan's own round
 budget, its own retries and its own compaction. What errwise still owns is what
 is errwise's: which tools the model may call, the submission contract, the
 validation that decides whether a submission is accepted, and the record of what
 happened. Everything below is about that boundary.
 
-## How a unit is reviewed
+## How a review is run
 
-- Each unit is one turn of Thegan's loop. The tools offered are Thegan's `read`
+- A review is one turn of Thegan's loop. The tools offered are Thegan's `read`
   and `grep` — both read-only — plus errwise's `submit_findings`. Everything else
   in Thegan's registry is switched off by the filter, `bash` included, so the
   model can neither write nor run a command.
-- The first message is an **inventory**, not the source: the unit number, the
-  files and, in diff mode, the line range under review of each. No source text.
+- The first message is an **inventory**, not the source: the files and, in diff mode, the line range under review of each. No source text.
   The model calls `read` for every line it wants to see, the way a coding agent
   works instead of a reviewer that is handed the code.
 - `grep {pattern, path, glob, literal, context, limit}` finds a pattern and
@@ -72,7 +71,7 @@ Does not change:
 - The finding schema. `submit_findings` is the same contract, and severity is
   still absent from it.
 - Validation and the failure semantics: a submission that never validates fails
-  the unit, and the failure names the last refusal.
+  the review, and the failure names the last refusal.
 - Scoring. Priorities still come from `Policy::score`; the model cannot assign
   one.
 - `--runs` and deduplication. A multi-run review runs this loop per run and
@@ -85,7 +84,7 @@ The read and search caps are Thegan's tool caps. What is left is errwise's own:
 
 | Limit | Value | Whose |
 |---|---|---|
-| model rounds per unit (`--max-steps`) | 50 | Thegan (`max_turns`) |
+| model rounds (`--max-steps`) | 50 | Thegan (`max_turns`) |
 | reads before a submission is accepted | 1 | errwise |
 | file size that may be read or searched | 4 MiB | Thegan |
 | lines per `read` | ~2000 | Thegan |
@@ -97,23 +96,24 @@ The read and search caps are Thegan's tool caps. What is left is errwise's own:
 
 Gone with the loop: the stall detector, the prose and truncation nudges, the
 separate read budget for caller context, the protocol-retry counter, the
-`--max-repairs` flag, and the compaction controls. Thegan owns all of that now,
+`--max-repairs` flag, and the compaction controls. Gone before it: the unit
+split and `--max-unit-chars`/`--max-units` — a review reads every selected file
+in one turn. Thegan owns all of that now,
 and errwise no longer records a number it does not enforce.
 
 ## Caller context
 
-A unit is where a defect is *reported*; it is not the only place the model may
+A review names where a defect is *reported*; it is not the only place the model may
 look. Error handling cannot be judged from one function: whether a swallowed
 error is EH02 or a deliberate fallback, whether a retry is EH09 or RE13, depends
-on the caller. So the readable scope is the repository while the reportable scope
-stays the unit.
+on the caller. So the readable scope is the repository while the reportable scope is the
+files the inventory named.
 
-- `Unit.files` is the unit's own file list — the reportable scope. It is what the
-  inventory names.
+- The inventory's file list is the reportable scope.
 - The tools are pointed at the repository root (`ToolRegistry::with_root`), so
   `read` and `grep` reach any file of the reviewed tree, and `grep` prints its
   hits relative to that root — paths the model can cite.
-- A finding may not be *located* on a file outside the unit. Its evidence may
+- A finding may not be *located* on a file outside the inventory. Its evidence may
   cite one — that is what "the caller makes this real" looks like — but the
   finding itself has to sit on a line under review, and the validator enforces
   that against the source.
@@ -122,19 +122,19 @@ stays the unit.
 
 Termination:
 
-- `submit_findings` with a valid payload ends the unit successfully, and the turn
+- `submit_findings` with a valid payload ends the review successfully, and the turn
   stops after that round.
-- A submission that never validates fails the unit; the failure names the last
+- A submission that never validates fails the review; the failure names the last
   refusal.
-- A transport failure is Thegan's to retry; if it does not recover, the unit
+- A transport failure is Thegan's to retry; if it does not recover, the review
   fails with Thegan's error, which carries the provider's status, its body and
   the cause chain.
-- The round budget is Thegan's `max_turns`; a unit that exhausts it fails.
+- The round budget is Thegan's `max_turns`; a review that exhausts it fails.
 
 ## What is recorded
 
-Each unit writes `units/unit-NNN/status.json` with one attempt, and
-`units/unit-NNN/rounds.jsonl` with the same steps. A step is:
+A review writes `run/status.json` with one attempt, and `run/rounds.jsonl` with
+the same steps. A step is:
 
 - `step`, `tool`, `arguments` (a one-line label of the call), and the `result`
   the model saw, capped at 2000 bytes,
@@ -168,12 +168,12 @@ not claim a budget nothing checks.
 
 ## Watching a run live
 
-`status.json` is written when a unit ends, which is no help while it is still
+`status.json` is written when a review ends, which is no help while it is still
 running. Two streams fill that gap.
 
 Every tool call is mirrored to stderr as it happens, by Thegan
 (`thegan: → read: payment.py`), and errwise writes the same steps to
-`units/unit-NNN/rounds.jsonl` as the turn runs.
+`run/rounds.jsonl` as the turn runs.
 
 For the full exchange — the request body, the response, the tool results — point
 `THEGAN_DEBUG_DIR` (errwise's `ERRWISE_DEBUG_DIR` is translated to it) at a
@@ -187,14 +187,14 @@ health report no longer carries it.
 A failed call is Thegan's to describe and Thegan's to retry. What errwise does
 with the failure:
 
-- the unit fails, with Thegan's message — `"<provider> <status>: <body>"` for a
+- the review fails, with Thegan's message — `"<provider> <status>: <body>"` for a
   refusal, `"request failed: … / caused by: …"` for a transport failure, so a DNS
   problem is not reported as a bad model;
-- nothing is retried at errwise's level: a unit is not replayed, because a run
+- nothing is retried at errwise's level: a review is not replayed, because a run
   that has already paid for twenty reads must not be thrown away and re-bought
-  over a dropped connection — Thegan retries the call, not the unit;
-- the failure is written to `error.json` with the stage, the unit and what the
-  unit did before it died.
+  over a dropped connection — Thegan retries the call, not the review;
+- the failure is written to `error.json` with the stage and what the review did
+  before it died.
 
 The OpenRouter parameter filter is handled below both of them, in Thegan: a `404`
 that says no endpoint advertises every parameter of the request is retried once
@@ -206,7 +206,7 @@ rest of the run.
 Every round is a billed call. A run that reads three times and then submits is
 four calls, so the round budget is the primary cost control. `--max-steps 1` is a
 single round: the model has no read behind it, the submission is refused and the
-unit fails, which is the right outcome for a budget that cannot pay for the read.
+review fails, which is the right outcome for a budget that cannot pay for the read.
 
 ## Measuring it
 

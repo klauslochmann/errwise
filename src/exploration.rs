@@ -51,7 +51,6 @@ pub struct ExplorationDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoRef>,
     pub runs: Vec<RunRef>,
-    pub unit_coverage: Vec<UnitCoverage>,
     pub observations: Vec<Observation>,
 }
 
@@ -69,17 +68,8 @@ pub struct RepoRef {
 pub struct RunRef {
     pub index: usize,
     pub status: String,
-    pub units: usize,
     pub duration_ms: u128,
     pub observations: usize,
-}
-
-/// Which files a review unit held.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UnitCoverage {
-    pub unit: usize,
-    pub files: Vec<String>,
-    pub reviewed: bool,
 }
 
 /// One observation: what the model reported, and the labels curation reads.
@@ -167,29 +157,11 @@ impl ExplorationDocument {
             .map(|summary| RunRef {
                 index: summary.index,
                 status: summary.status.clone(),
-                units: summary.units,
+
                 duration_ms: summary.duration_ms,
                 observations: summary.findings,
             })
             .collect();
-
-        // The units are the same for every run of one exploration; take them
-        // from the first run that recorded coverage.
-        let unit_coverage = runs
-            .iter()
-            .find_map(|outcome| outcome.coverage.as_ref())
-            .map(|coverage| {
-                coverage
-                    .units
-                    .iter()
-                    .map(|unit| UnitCoverage {
-                        unit: unit.id,
-                        files: unit.files.clone(),
-                        reviewed: true,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
 
         let observations = report
             .findings
@@ -213,7 +185,6 @@ impl ExplorationDocument {
                 tree: environment.repo_tree.clone(),
             }),
             runs: runs_seen,
-            unit_coverage,
             observations,
         }
     }
@@ -358,14 +329,8 @@ mod tests {
             runs: vec![RunRef {
                 index: 1,
                 status: "ok".into(),
-                units: 2,
                 duration_ms: 198_709,
                 observations: 3,
-            }],
-            unit_coverage: vec![UnitCoverage {
-                unit: 0,
-                files: vec!["src/config.rs".into()],
-                reviewed: true,
             }],
             observations: vec![Observation {
                 id: "obs-0001".into(),
