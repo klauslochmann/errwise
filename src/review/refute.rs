@@ -22,17 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::{Evidence, Priority, Refutation, ScoredFinding, ScoredReport};
-use crate::providers::{
-    extract_any_tool_call, refutation_contract, refutation_tools_for, ReviewProvider,
-    LIST_FILES_TOOL_NAME, READ_FILE_TOOL_NAME, REFUTE_SCHEMA, REFUTE_SYSTEM_PROMPT,
-    REFUTE_TOOL_NAME, SEARCH_TOOL_NAME,
-};
+use crate::providers::{ReviewProvider, REFUTE_SCHEMA, REFUTE_SYSTEM_PROMPT};
 use crate::scope::ReviewProfile;
-use crate::source::Source;
+use crate::source::{Source, WorktreeSource};
 use crate::validate::{evidence_errors, refutation_schema_errors};
-
-use super::tools::{list_files, push_tool_result, read_file, search};
-use super::Unit;
 
 /// Candidates checked per run unless the caller asks for a different count.
 pub const DEFAULT_REFUTE_MAX: usize = 10;
@@ -41,10 +34,8 @@ pub const DEFAULT_REFUTE_STEPS: usize = 8;
 /// Total bytes one refutation may pull out of the source. Smaller than the
 /// review loop's context budget: a counter-check reads the finding's file and a
 /// caller, not the whole repository. A hard stop, not a hint.
-const REFUTE_READ_BYTES: usize = 256 * 1024;
 /// How often the identical read/list/search call may be repeated before the
 /// counter-check gives up. One repeat is tolerated; a third is a stall.
-const REFUTE_MAX_IDENTICAL_CALLS: usize = 2;
 
 /// Whether the counter-check runs, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
@@ -131,9 +122,10 @@ impl Default for RefutationSummary {
 pub async fn refute_blocking(
     report: &mut ScoredReport,
     options: &RefuteOptions,
-    profile: &ReviewProfile,
+    _profile: &ReviewProfile,
+    repo_root: &Path,
     source: &dyn Source,
-    files: &[String],
+    _files: &[String],
     revision: &str,
     fail_on: &[Priority],
     baseline_aware: bool,
@@ -145,19 +137,8 @@ pub async fn refute_blocking(
         return Ok(RefutationSummary::off(&model));
     }
 
-    let contract = refutation_contract()?;
-    let tools = refutation_tools_for(profile)?;
     let prompt_sha = crate::hash::sha256_hex(REFUTE_SYSTEM_PROMPT.as_bytes());
     let schema_sha = crate::hash::sha256_hex(REFUTE_SCHEMA.as_bytes());
-
-    // The whole readable set is one synthetic unit: the counter-check is not
-    // confined to the file of the finding, it has to reach the callers.
-    let unit = Unit {
-        id: 0,
-        files: files.to_vec(),
-        context: Arc::from(files),
-        inventory: String::new(),
-    };
 
     let candidates: Vec<usize> = report
         .findings
@@ -232,16 +213,7 @@ pub async fn refute_blocking(
                 from_cache: true,
             }
         } else {
-            refute_one(
-                &finding,
-                &contract,
-                &tools,
-                &unit,
-                source,
-                provider,
-                options.steps,
-            )
-            .await
+            refute_one(&finding, repo_root, source, provider, options.steps).await
         };
 
         summary.calls += outcome.calls;
@@ -349,203 +321,100 @@ impl RefuteOutcome {
     }
 }
 
-/// One bounded conversation per finding. Every exit that is not a validated
-/// verdict returns `unsure`, which keeps the finding blocking.
+/// One bounded conversation per finding, on Thegan's loop. Every exit that is
+/// not a validated verdict returns `unsure`, which keeps the finding blocking.
+///
+/// The tools are Thegan's `read` and `grep` — both read-only — plus
+/// `submit_refutation`; `bash`, `write` and `edit` are switched off by the
+/// filter. The stall guard, the read budget and the "answer in prose" nudge of
+/// the old loop are gone with it; what stays is the one check that is about the
+/// answer rather than the loop: a verdict with nothing read behind it is an
+/// opinion, not a check.
 async fn refute_one(
     finding: &ScoredFinding,
-    contract: &crate::providers::ToolContract,
-    tools: &Value,
-    unit: &Unit,
+    repo_root: &Path,
     source: &dyn Source,
     provider: &dyn ReviewProvider,
     steps: usize,
 ) -> RefuteOutcome {
-    let mut messages: Vec<Value> = vec![json!({
-        "role": "user",
-        "content": refutation_prompt(finding),
-    })];
-    let mut read_bytes = 0usize;
-    let mut context_bytes = 0usize;
-    let mut calls = 0usize;
-    let mut usage: Vec<Value> = Vec::new();
-    let mut inspections = 0usize;
-    let mut nudged = false;
-    let mut seen_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
-
-    for _ in 0..steps.max(1) {
-        let completion = match provider
-            .agentic_round(contract.system_prompt, tools, &messages)
-            .await
-        {
-            Ok(completion) => completion,
-            Err(error) => {
-                return RefuteOutcome::unsure(
-                    format!("refutation call failed: {error}"),
-                    calls,
-                    usage,
-                )
-            }
-        };
-        calls += 1;
-        if let Some(value) = completion.usage.clone() {
-            usage.push(value);
-        }
-
-        let call = match extract_any_tool_call(&completion.raw_response) {
-            Ok(call) => call,
-            Err(_) => {
-                if nudged {
-                    return RefuteOutcome::unsure(
-                        "the model kept answering without a tool call".into(),
-                        calls,
-                        usage,
-                    );
-                }
-                nudged = true;
-                messages.push(json!({
-                    "role": "user",
-                    "content": format!(
-                        "Do not answer in prose. Inspect the code with {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME} or {SEARCH_TOOL_NAME}, then call {REFUTE_TOOL_NAME} with one verdict."
-                    )
-                }));
-                continue;
-            }
-        };
-
-        let arguments: Value = match serde_json::from_str(&call.arguments) {
-            Ok(value) => value,
-            Err(error) => {
-                let note = format!("arguments are not valid JSON: {error}");
-                push_tool_result(&mut messages, &call.name, &call.arguments, &note);
-                continue;
-            }
-        };
-
-        // A stall guard: repeating the identical read/list/search call means the
-        // model is not making progress, and retrying only burns the budget.
-        if matches!(
-            call.name.as_str(),
-            READ_FILE_TOOL_NAME | LIST_FILES_TOOL_NAME | SEARCH_TOOL_NAME
-        ) {
-            let count = seen_calls
-                .entry((call.name.clone(), call.arguments.clone()))
-                .or_insert(0);
-            *count += 1;
-            if *count > REFUTE_MAX_IDENTICAL_CALLS {
-                return RefuteOutcome::unsure(
-                    format!(
-                        "the model repeated the identical {} call {} times",
-                        call.name, *count
-                    ),
-                    calls,
-                    usage,
-                );
-            }
-        }
-
-        match call.name.as_str() {
-            READ_FILE_TOOL_NAME => {
-                match read_file(
-                    unit,
-                    source,
-                    &arguments,
-                    &mut read_bytes,
-                    &mut context_bytes,
-                ) {
-                    Ok(text) => {
-                        inspections += 1;
-                        push_tool_result(&mut messages, &call.name, &call.arguments, &text);
-                    }
-                    Err(message) => push_tool_result(
-                        &mut messages,
-                        &call.name,
-                        &call.arguments,
-                        &format!("error: {message}"),
-                    ),
-                }
-            }
-            LIST_FILES_TOOL_NAME => match list_files(unit, &arguments) {
-                Ok(text) => {
-                    inspections += 1;
-                    push_tool_result(&mut messages, &call.name, &call.arguments, &text);
-                }
-                Err(message) => push_tool_result(
-                    &mut messages,
-                    &call.name,
-                    &call.arguments,
-                    &format!("error: {message}"),
-                ),
-            },
-            SEARCH_TOOL_NAME => {
-                match search(
-                    unit,
-                    source,
-                    &arguments,
-                    &mut read_bytes,
-                    &mut context_bytes,
-                ) {
-                    Ok(text) => {
-                        inspections += 1;
-                        push_tool_result(&mut messages, &call.name, &call.arguments, &text);
-                    }
-                    Err(message) => push_tool_result(
-                        &mut messages,
-                        &call.name,
-                        &call.arguments,
-                        &format!("error: {message}"),
-                    ),
-                }
-            }
-            REFUTE_TOOL_NAME => {
-                // A verdict with nothing read behind it is an opinion, not a
-                // check. Refuse it once and ask for the read.
-                if inspections == 0 {
-                    let note = format!(
-                        "error: nothing has been read yet. Call {READ_FILE_TOOL_NAME} for the code you are judging, then call {REFUTE_TOOL_NAME}."
-                    );
-                    push_tool_result(&mut messages, &call.name, &call.arguments, &note);
-                    continue;
-                }
-                return match parse_refutation(&arguments, source) {
-                    Ok(outcome) => RefuteOutcome {
-                        calls,
-                        usage,
-                        ..outcome
-                    },
-                    Err(message) => {
-                        let note = format!("error: {message}");
-                        push_tool_result(&mut messages, &call.name, &call.arguments, &note);
-                        continue;
-                    }
-                };
-            }
-            other => {
-                // A tool outside the refutation set means the provider offered
-                // the wrong tools or the model hallucinated one. Retrying would
-                // only repeat the same call, so this is a hard unsure.
-                return RefuteOutcome::unsure(
-                    format!(
-                        "the model called {other}, which is not one of {READ_FILE_TOOL_NAME}, {LIST_FILES_TOOL_NAME}, {SEARCH_TOOL_NAME}, {REFUTE_TOOL_NAME}"
-                    ),
-                    calls,
-                    usage,
-                );
-            }
-        }
-        if read_bytes + context_bytes > REFUTE_READ_BYTES {
+    let contract = match crate::providers::refutation_contract() {
+        Ok(contract) => contract,
+        Err(error) => {
             return RefuteOutcome::unsure(
-                format!("refutation read more than {REFUTE_READ_BYTES} bytes of source"),
-                calls,
-                usage,
-            );
+                format!("refutation contract is unavailable: {error:#}"),
+                0,
+                Vec::new(),
+            )
         }
-    }
+    };
+    let spec = json!({
+        "type": "function",
+        "function": {
+            "name": contract.tool_name,
+            "description": contract.description,
+            "parameters": contract.parameters,
+        }
+    });
 
-    RefuteOutcome::unsure(
-        format!("refutation used all {steps} round(s) without a verdict"),
-        calls,
-        usage,
+    let submit: super::agent::Submit = {
+        let check_source = WorktreeSource::new(repo_root.to_path_buf());
+        let tool_name = contract.tool_name;
+        Arc::new(move |arguments: &Value| match parse_refutation(arguments, &check_source) {
+            Ok(_) => Ok(format!(
+                "accepted: the verdict is recorded. Reply with one short line and stop."
+            )),
+            Err(message) => Err(format!(
+                "rejected: {message}. Fix it and call {tool_name} again."
+            )),
+        })
+    };
+
+    let turn = match super::agent::run_turn(
+        provider,
+        contract.system_prompt,
+        &refutation_prompt(finding),
+        contract.tool_name,
+        spec,
+        submit,
+        steps,
+        None,
     )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            return RefuteOutcome::unsure(format!("refutation call failed: {error}"), 0, Vec::new())
+        }
+    };
+
+    let calls = turn
+        .usage
+        .first()
+        .and_then(|usage| usage["calls"].as_u64())
+        .unwrap_or(0) as usize;
+    if turn.accepted.is_some() && !turn.inspected {
+        return RefuteOutcome::unsure(
+            "the verdict was submitted without reading any code".into(),
+            calls,
+            turn.usage,
+        );
+    }
+    match turn.accepted {
+        Some(arguments) => match parse_refutation(&arguments, source) {
+            Ok(outcome) => RefuteOutcome {
+                calls,
+                usage: turn.usage,
+                ..outcome
+            },
+            Err(message) => RefuteOutcome::unsure(message, calls, turn.usage),
+        },
+        None => RefuteOutcome::unsure(
+            turn.error
+                .unwrap_or_else(|| format!("the model never called {}", contract.tool_name)),
+            calls,
+            turn.usage,
+        ),
+    }
 }
 
 /// Validate a submitted verdict. `Err` means the answer is malformed and the

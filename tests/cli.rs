@@ -393,7 +393,7 @@ fn mock_server_with_statuses(
                     // shape a real provider would never send.
                     let streaming = request.contains("\"stream\":true");
                     let (content_type, body) = if status == 200 && streaming {
-                        ("text/event-stream", as_sse(&body))
+                        ("text/event-stream", tls_server::as_sse(&body))
                     } else {
                         ("application/json", body)
                     };
@@ -446,68 +446,6 @@ fn body_of(request: &str) -> String {
 }
 
 /// One complete review round: read the fixture file, then submit a finding.
-/// Render an OpenAI-shaped completion body as the SSE frames a streaming client
-/// expects.
-///
-/// Thegan's agent loop always streams, so a mock that answers with a plain JSON
-/// body makes the client report "stream ended unexpectedly" — a transport
-/// failure, not the thing under test. The scripted bodies stay as they are;
-/// only their rendering changes. A body that is not a completion (an error, a
-/// provider refusal) goes out as one frame so the client still sees it.
-fn as_sse(body: &str) -> String {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
-        return format!("data: {body}\n\ndata: [DONE]\n\n");
-    };
-    let mut out = String::new();
-    for choice in parsed["choices"].as_array().cloned().unwrap_or_default() {
-        let message = &choice["message"];
-        let mut delta = serde_json::Map::new();
-        if let Some(content) = message.get("content") {
-            if !content.is_null() {
-                delta.insert("content".into(), content.clone());
-            }
-        }
-        if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
-            let indexed: Vec<serde_json::Value> = calls
-                .iter()
-                .enumerate()
-                .map(|(index, call)| {
-                    let mut call = call.clone();
-                    call["index"] = serde_json::json!(index);
-                    call
-                })
-                .collect();
-            delta.insert("tool_calls".into(), serde_json::Value::Array(indexed));
-        }
-        out.push_str(&format!(
-            "data: {}\n\n",
-            serde_json::json!({
-                "choices": [{"index": 0, "delta": delta, "finish_reason": serde_json::Value::Null}]
-            })
-        ));
-        if let Some(reason) = choice.get("finish_reason") {
-            if !reason.is_null() {
-                out.push_str(&format!(
-                    "data: {}\n\n",
-                    serde_json::json!({
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]
-                    })
-                ));
-            }
-        }
-    }
-    if let Some(usage) = parsed.get("usage") {
-        if !usage.is_null() {
-            out.push_str(&format!(
-                "data: {}\n\n",
-                serde_json::json!({"choices": [], "usage": usage})
-            ));
-        }
-    }
-    out.push_str("data: [DONE]\n\n");
-    out
-}
-
 fn tool_call_round(name: &str, arguments: serde_json::Value) -> String {
     serde_json::json!({
         "id": "gen-test",
@@ -559,9 +497,12 @@ fn submission_body() -> String {
 }
 
 fn read_body() -> String {
+    // Thegan's `read`, not errwise's old `read_file`: a scripted call to a tool
+    // the loop does not offer is answered with "unknown tool", and the round is
+    // wasted — which made a test pass without anything having been read.
     tool_call_round(
-        "read_file",
-        serde_json::json!({"path": "payment.py", "line_start": 1, "line_end": 28}),
+        "read",
+        serde_json::json!({"path": "payment.py", "offset": 1, "limit": 28}),
     )
 }
 
@@ -1566,13 +1507,17 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
         "read round and submission\n{stderr}"
     );
     assert!(
-        server.seen()[0].body.contains("read_file"),
-        "first round must be the read"
+        server.seen()[0].body.contains("\"name\":\"read\""),
+        "first round must offer the read tool"
     );
 
     let run_json = output_dir.path().join("run.json");
-    let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap()).unwrap();
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&run_json).unwrap_or_else(|e| {
+            panic!("no run.json ({e}):\n{}", String::from_utf8_lossy(&output.stderr))
+        }),
+    )
+    .unwrap();
     assert_eq!(
         record["provider_endpoint"]["insecure_tls"], true,
         "{record:#}"

@@ -53,17 +53,185 @@ const TOOL_NAME: &str = "submit_findings";
 /// `edit`, `web_*`, `spawn`, `memory` — is left out by the filter.
 const ALLOWED_TOOLS: &[&str] = &["read", "grep", TOOL_NAME];
 
-/// What the handler collected while the turn ran.
-#[derive(Default)]
-struct Capture {
-    /// The last submission that validated. `None` means the model never landed
-    /// one, which is a failed unit.
-    accepted: Option<Value>,
-    /// How many submissions were refused. More than zero means the run
-    /// repaired, which the run record reports.
-    rejections: usize,
-    /// The errors of the last refusal, for the failure report.
-    last_errors: Vec<String>,
+/// The submission tool a caller adds to the agent's registry.
+///
+/// `Ok` is the line the model is shown when the submission is accepted; `Err`
+/// is the refusal, returned as the tool's own result so the model repairs it in
+/// the next turn of the same loop.
+pub(super) type Submit = Arc<dyn Fn(&Value) -> std::result::Result<String, String> + Send + Sync>;
+
+/// What one agent turn produced.
+pub(super) struct Turn {
+    /// The submission that validated. `None` means the model never landed one.
+    pub accepted: Option<Value>,
+    /// How many submissions were refused; more than zero means the run repaired.
+    pub rejections: usize,
+    /// The errors of the last refusal, for a failure report.
+    pub last_errors: Vec<String>,
+    /// The tool calls the model made, in order.
+    pub steps: Vec<AgenticStep>,
+    /// Whether the model read or searched anything at all.
+    pub inspected: bool,
+    /// One entry per turn, in Thegan's shape.
+    pub usage: Vec<Value>,
+    /// The model the provider reported, when it reported one.
+    pub models: Vec<String>,
+    /// The loop's own error, when the turn failed.
+    pub error: Option<String>,
+}
+
+/// Run one agent turn: Thegan's loop, Thegan's read-only `read` and `grep`, and
+/// one submission tool the caller owns.
+///
+/// Everything else in Thegan's registry is switched off by the filter, `bash`
+/// included, so the model can neither write nor run a command. The submission
+/// is validated by `submit`, on the tool thread; what it refuses comes back to
+/// the model as the tool's result.
+pub(super) async fn run_turn(
+    provider: &dyn ReviewProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    tool_name: &str,
+    spec: Value,
+    submit: Submit,
+    max_steps: usize,
+    trace: Option<&Path>,
+) -> std::result::Result<Turn, String> {
+    let Some(thegan_provider) = provider.thegan_provider() else {
+        return Err(format!(
+            "provider {} cannot run the agent loop: it has no transport to hand over",
+            provider.name()
+        ));
+    };
+
+    let accepted = Arc::new(Mutex::new(None::<Value>));
+    let rejections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let last_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let inspected = Arc::new(AtomicBool::new(false));
+    let steps: Mutex<Vec<AgenticStep>> = Mutex::new(Vec::new());
+    // Set when the submission was accepted. The turn ends on the next round:
+    // once the answer is in, another round can only repeat it, and a model that
+    // keeps calling the tool would otherwise spend the whole round budget
+    // re-submitting what was already recorded.
+    let done = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let handler_accepted = accepted.clone();
+    let handler_done = done.clone();
+    let handler_cancel = cancel.clone();
+    let handler_rejections = rejections.clone();
+    let handler_errors = last_errors.clone();
+    let registry = ToolRegistry::new(std::env::temp_dir())
+        .with_tool(tool_name, spec, move |args: &Value| {
+            match submit(args) {
+                Ok(message) => {
+                    *handler_accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(args.clone());
+                    handler_done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    handler_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    message
+                }
+                Err(message) => {
+                    handler_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    *handler_errors.lock().unwrap_or_else(|e| e.into_inner()) = vec![message.clone()];
+                    message
+                }
+            }
+        })
+        .with_filter(
+            ALLOWED_TOOLS
+                .iter()
+                .filter(|name| **name != TOOL_NAME)
+                .map(|name| (*name).to_string())
+                .chain(std::iter::once(tool_name.to_string()))
+                .collect(),
+            Vec::new(),
+        );
+
+    let cfg = Config {
+        system_prompt: system_prompt.to_string(),
+        max_turns: max_steps.max(1) as u32,
+        ..Config::default()
+    };
+    let mut agent = Agent::with_provider(cfg, registry, thegan_provider, system_prompt.to_string());
+    let inspected_by_tool = inspected.clone();
+    let error = agent
+        .run_turn_stream(
+            user_prompt,
+            |_| {},
+            |label| {
+                let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
+                let step = steps.len() + 1;
+                let (tool, arguments) = label.split_once(' ').unwrap_or((label, ""));
+                if tool == "read" || tool == "grep" {
+                    inspected_by_tool.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                steps.push(AgenticStep {
+                    step,
+                    tool: tool.to_string(),
+                    arguments: json!({ "label": arguments }),
+                    result: String::new(),
+                    model: None,
+                    usage: None,
+                    metadata: None,
+                    rejected: None,
+                    context: false,
+                });
+            },
+            &cancel,
+        )
+        .await
+        .err();
+    // A turn that ended because the submission was accepted did not fail; the
+    // loop's "stopped" message would be the wrong thing to report.
+    let error = if done.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        error
+    };
+
+    let stats = agent.last_stats().cloned();
+    let usage = stats
+        .as_ref()
+        .map(|stats| {
+            json!({
+                "prompt_tokens": stats.prompt_tokens,
+                "completion_tokens": stats.completion_tokens,
+                "total_tokens": stats.total_tokens,
+                "calls": stats.calls,
+            })
+        })
+        .into_iter()
+        .collect::<Vec<Value>>();
+    let models = stats
+        .as_ref()
+        .map(|stats| vec![stats.model.clone()])
+        .filter(|models| !models[0].is_empty())
+        .unwrap_or_default();
+    let steps = std::mem::take(&mut *steps.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(path) = trace {
+        if let Err(error) = write_trace(path, &steps) {
+            eprintln!(
+                "errwise: warning: cannot write {}: {error:#}",
+                path.display()
+            );
+        }
+    }
+
+    let accepted = accepted.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rejection_count = rejections.load(std::sync::atomic::Ordering::Relaxed);
+    let last_errors = last_errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let inspected = inspected.load(std::sync::atomic::Ordering::Relaxed);
+    drop(agent);
+    Ok(Turn {
+        accepted,
+        rejections: rejection_count,
+        last_errors,
+        steps,
+        inspected,
+        usage,
+        models,
+        error,
+    })
 }
 
 /// One unit, one turn, on Thegan's loop.
@@ -76,27 +244,6 @@ pub(super) async fn submit_unit(
     trace: Option<&Path>,
     prompt: &ReviewPrompt,
 ) -> std::result::Result<UnitSuccess, Box<UnitFailure>> {
-    let Some(thegan_provider) = provider.thegan_provider() else {
-        // A test double has no transport. Saying so is better than a run that
-        // silently produces nothing.
-        return Err(Box::new(UnitFailure {
-            message: format!(
-                "provider {} cannot run the agent loop: it has no transport to hand over",
-                provider.name()
-            ),
-            attempts: Vec::new(),
-            usage: Vec::new(),
-            models: Vec::new(),
-            provider_error: None,
-            validation_errors: Vec::new(),
-        }));
-    };
-
-    let capture = Arc::new(Mutex::new(Capture::default()));
-    let steps: Mutex<Vec<AgenticStep>> = Mutex::new(Vec::new());
-
-    // The submission is validated against the tree the tools read, so what the
-    // model cites and what the validator sees cannot disagree.
     let source = WorktreeSource::new(repo_root.to_path_buf());
     let schema = prompt.profile.schema;
     let scope = diff_scope.cloned();
@@ -129,150 +276,101 @@ pub(super) async fn submit_unit(
         }
     });
 
-    let handler_capture = capture.clone();
-    let handler_source = source.clone();
-    let registry = ToolRegistry::new(std::env::temp_dir())
-        .with_tool(TOOL_NAME, spec, move |args: &Value| {
-            let errors = validate_payload_for(args, &handler_source, scope.as_ref(), schema);
-            let mut capture = handler_capture.lock().unwrap_or_else(|e| e.into_inner());
+    let submit: Submit = {
+        let source = source.clone();
+        Arc::new(move |args: &Value| {
+            let errors = validate_payload_for(args, &source, scope.as_ref(), schema);
             if errors.is_empty() {
-                capture.accepted = Some(args.clone());
-                format!(
+                return Ok(format!(
                     "accepted: {TOOL_NAME} is recorded. Do not call it again — reply with one \
                      short line and stop."
-                )
-            } else {
-                capture.rejections += 1;
-                capture.last_errors = errors.clone();
-                // The real source lines, not just the model's own quote: a
-                // repair prompt that repeats the rejected evidence gives the
-                // model nothing to compare against.
-                let hints = super::evidence_hints(args, &handler_source);
-                format!(
-                    "rejected. Fix exactly these problems and call {TOOL_NAME} again:\n{}\n\n\
-                     Real source lines for the rejected evidence:\n{hints}",
-                    errors.join("\n")
-                )
+                ));
             }
+            // The real source lines, not just the model's own quote: a repair
+            // prompt that repeats the rejected evidence gives the model nothing
+            // to compare against.
+            let hints = super::evidence_hints(args, &source);
+            Err(format!(
+                "rejected. Fix exactly these problems and call {TOOL_NAME} again:\n{}\n\n\
+                 Real source lines for the rejected evidence:\n{hints}",
+                errors.join("\n")
+            ))
         })
-        .with_filter(
-            ALLOWED_TOOLS.iter().map(|s| s.to_string()).collect(),
-            Vec::new(),
-        );
-
-    let cfg = Config {
-        system_prompt: prompt.text.clone(),
-        max_turns: max_steps.max(1) as u32,
-        ..Config::default()
-    };
-    let mut agent = Agent::with_provider(cfg, registry, thegan_provider, prompt.text.clone());
-    let cancel = AtomicBool::new(false);
-    let answer = agent
-        .run_turn_stream(
-            &unit.inventory,
-            |_| {},
-            |label| {
-                let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
-                let step = steps.len() + 1;
-                let (tool, arguments) = label.split_once(' ').unwrap_or((label, ""));
-                steps.push(AgenticStep {
-                    step,
-                    tool: tool.to_string(),
-                    arguments: json!({ "label": arguments }),
-                    result: String::new(),
-                    model: None,
-                    usage: None,
-                    metadata: None,
-                    rejected: None,
-                    context: false,
-                });
-            },
-            &cancel,
-        )
-        .await;
-
-    let stats = agent.last_stats().cloned();
-    let usage = stats
-        .as_ref()
-        .map(|stats| {
-            json!({
-                "prompt_tokens": stats.prompt_tokens,
-                "completion_tokens": stats.completion_tokens,
-                "total_tokens": stats.total_tokens,
-                "calls": stats.calls,
-            })
-        })
-        .into_iter()
-        .collect::<Vec<Value>>();
-    let model = stats
-        .as_ref()
-        .map(|stats| stats.model.clone())
-        .unwrap_or_default();
-    let models = if model.is_empty() {
-        Vec::new()
-    } else {
-        vec![model.clone()]
     };
 
-    let capture = capture.lock().unwrap_or_else(|e| e.into_inner());
-    let steps = std::mem::take(&mut *steps.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Some(path) = trace {
-        if let Err(error) = write_trace(path, &steps) {
-            eprintln!(
-                "errwise: warning: cannot write {}: {error:#}",
-                path.display()
-            );
+    let turn = match run_turn(
+        provider,
+        &prompt.text,
+        &unit.inventory,
+        TOOL_NAME,
+        spec,
+        submit,
+        max_steps,
+        trace,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            return Err(Box::new(UnitFailure {
+                message: error,
+                attempts: Vec::new(),
+                usage: Vec::new(),
+                models: Vec::new(),
+                provider_error: None,
+                validation_errors: Vec::new(),
+            }))
         }
-    }
+    };
 
-    let accepted = capture.accepted.clone();
+    let model = turn.models.first().cloned().unwrap_or_default();
     let attempt = UnitAttempt {
         attempt: 1,
         purpose: "review".into(),
-        outcome: if accepted.is_some() { "ok" } else { "failed" }.into(),
+        outcome: if turn.accepted.is_some() { "ok" } else { "failed" }.into(),
         model: (!model.is_empty()).then(|| model.clone()),
-        usage: usage.first().cloned(),
+        usage: turn.usage.first().cloned(),
         metadata: None,
         response_file: None,
         payload_file: None,
         provider_error: None,
-        validation_errors: capture.last_errors.clone(),
+        validation_errors: turn.last_errors.clone(),
         raw_response: None,
-        payload: accepted.clone(),
-        agentic_steps: steps,
+        payload: turn.accepted.clone(),
+        agentic_steps: turn.steps,
     };
 
-    match accepted {
+    match turn.accepted {
         Some(payload) => Ok(UnitSuccess {
             payload,
             // A refusal that was later fixed is a repair, and the run record
             // says how many units needed one.
-            repaired: capture.rejections > 0,
+            repaired: turn.rejections > 0,
             // Thegan retries the transport itself, so there is no separate
             // protocol-retry count to report.
             protocol_retries: 0,
             attempts: vec![attempt],
-            usage,
-            models,
+            usage: turn.usage,
+            models: turn.models,
             // Reading is Thegan's now, and it does not charge it separately.
             context_rounds: 0,
             context_bytes: 0,
         }),
         None => {
-            let message = match (&answer, capture.last_errors.first()) {
+            let message = match (&turn.error, turn.last_errors.first()) {
                 (_, Some(error)) => format!(
                     "the model never submitted findings that validate; last refusal: {error}"
                 ),
-                (Err(error), None) => format!("the agent loop failed: {error}"),
-                (Ok(_), None) => "the model never called submit_findings".to_string(),
+                (Some(error), None) => format!("the agent loop failed: {error}"),
+                (None, None) => "the model never called submit_findings".to_string(),
             };
             Err(Box::new(UnitFailure {
                 message,
                 attempts: vec![attempt],
-                usage,
-                models,
+                usage: turn.usage,
+                models: turn.models,
                 provider_error: None,
-                validation_errors: capture.last_errors.clone(),
+                validation_errors: turn.last_errors,
             }))
         }
     }

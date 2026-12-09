@@ -407,6 +407,7 @@ impl<'a> MultiReviewer<'a> {
             &mut report,
             &options.review.refute,
             &profile,
+            repo.root(),
             source.as_ref(),
             &files,
             &revision,

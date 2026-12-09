@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -30,10 +29,6 @@ pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 /// there, everything around it (units, validation, scoring, artifacts) is
 /// shared.
 pub(crate) mod agent;
-
-/// The read-only inspection tools errwise still owns, for the passes that have
-/// not moved to Thegan's loop yet.
-pub(crate) mod tools;
 
 /// Model rounds per unit when the caller does not ask for another cap.
 pub const DEFAULT_MAX_STEPS: usize = 50;
@@ -436,16 +431,6 @@ pub struct ReviewOutcome {
 struct Unit {
     id: usize,
     files: Vec<String>,
-    /// The files the unit may *read* without reporting on them: every readable
-    /// path of the run, after the include/exclude, file and size guards. The
-    /// unit is where a defect is reported, not the only place the model may
-    /// look; caller analysis needs the surrounding code, and the whole readable
-    /// set is the bounded version of that. `read_file` reaches these,
-    /// `list_files` does not, and a finding may not cite them as its own
-    /// location.
-    /// Shared across the units of a run: the list is the same for every unit,
-    /// and cloning it per unit would make the run's memory O(units × files).
-    context: Arc<[String]>,
     /// The unit as the model sees it: a file inventory naming the lines under
     /// review, and no source text at all. The model has to call `read_file` for
     /// every line it wants to see, the way a coding agent works rather than a
@@ -707,7 +692,6 @@ impl<'a> Reviewer<'a> {
         }
         let units = build_units(
             &selected,
-            &readable_paths,
             diff_scope.as_ref(),
             options.context_lines,
             options.max_unit_chars,
@@ -1026,6 +1010,7 @@ impl<'a> Reviewer<'a> {
             &mut report,
             &options.refute,
             &profile,
+            repo.root(),
             source.as_ref(),
             &readable_paths,
             &revision,
@@ -1601,14 +1586,10 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 
 fn build_units(
     files: &[SelectedFile],
-    context: &[String],
     diff_scope: Option<&DiffScope>,
     context_lines: usize,
     max_unit_chars: usize,
 ) -> Result<Vec<Unit>> {
-    // Built once and shared by every unit: the readable scope is the same list
-    // for all of them, and a per-unit clone would be O(units × files).
-    let context: Arc<[String]> = Arc::from(context.to_vec());
     let mut units = Vec::new();
     let mut current_files: Vec<String> = Vec::new();
     let mut current_lines: Vec<UnitInventoryLine> = Vec::new();
@@ -1628,12 +1609,7 @@ fn build_units(
             // so nothing can overflow — it simply gets a unit to itself.
             let section_chars = render_section(path, text, start, end).len();
             if !current_lines.is_empty() && current_chars + section_chars > max_unit_chars {
-                units.push(make_unit(
-                    units.len() + 1,
-                    &current_files,
-                    Arc::clone(&context),
-                    &current_lines,
-                ));
+                units.push(make_unit(units.len() + 1, &current_files, &current_lines));
                 current_files.clear();
                 current_lines.clear();
                 current_chars = 0;
@@ -1647,12 +1623,7 @@ fn build_units(
     }
     if !current_lines.is_empty() {
         let id = units.len() + 1;
-        units.push(make_unit(
-            id,
-            &current_files,
-            Arc::clone(&context),
-            &current_lines,
-        ));
+        units.push(make_unit(id, &current_files, &current_lines));
     }
     Ok(units)
 }
@@ -1695,16 +1666,10 @@ fn make_inventory(id: usize, lines: &[UnitInventoryLine]) -> String {
 /// report on.
 type UnitInventoryLine = (String, usize, usize, usize);
 
-fn make_unit(
-    id: usize,
-    files: &[String],
-    context: Arc<[String]>,
-    lines: &[UnitInventoryLine],
-) -> Unit {
+fn make_unit(id: usize, files: &[String], lines: &[UnitInventoryLine]) -> Unit {
     Unit {
         id,
         files: files.to_vec(),
-        context,
         inventory: make_inventory(id, lines),
     }
 }
