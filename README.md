@@ -97,12 +97,12 @@ errwise exploration repo --repo . --include 'src/**' \
   --provider openrouter --model <model> --output .errwise/exploration
 
 # Curate: turn what was seen into rules. A frontier model authors; you accept.
-errwise curate --rules rules/error-handling.yaml \
+errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \
   --provider openrouter --model <model>
 
-# Gate: apply the rules. This is the only command a CI job should run.
-errwise review repo --rules rules/error-handling.next.yaml \
+# Gate: apply the accepted rules. This is the only command a CI job should run.
+errwise review repo --rules errwise-rules.yaml \
   --repo . --include 'src/**' --provider openrouter --model <model>
 ```
 
