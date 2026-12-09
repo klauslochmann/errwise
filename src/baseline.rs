@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{BaselineStatus, ReviewInput, ScoredFinding, ScoredReport};
+use crate::model::{BaselineStatus, ReviewInput, ScoredReport};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,7 +14,6 @@ pub struct BaselineEntry {
     pub path: String,
     pub line_start: usize,
     pub line_end: usize,
-    pub facts: crate::model::Facts,
     pub message: String,
     #[serde(default = "default_status")]
     pub status: BaselineStatus,
@@ -72,7 +71,6 @@ impl Baseline {
                 path: finding.path.clone(),
                 line_start: finding.line_start,
                 line_end: finding.line_end,
-                facts: finding.facts.clone(),
                 message: finding.message.clone(),
                 status: BaselineStatus::Known,
             })
@@ -119,7 +117,7 @@ impl Baseline {
                     finding.baseline_status = BaselineStatus::FalsePositive;
                     BaselineChangeKind::FalsePositive
                 }
-                Some(entry) if entry_facts_match(entry, finding) => {
+                Some(entry) if entry.message == finding.message => {
                     finding.baseline_status = BaselineStatus::Known;
                     BaselineChangeKind::Known
                 }
@@ -167,10 +165,6 @@ impl Baseline {
     pub fn known_fingerprint_count(&self) -> usize {
         self.entries.len()
     }
-}
-
-fn entry_facts_match(entry: &BaselineEntry, finding: &ScoredFinding) -> bool {
-    entry.facts == finding.facts && entry.message == finding.message
 }
 
 pub fn baseline_summary(diff: &BaselineDiff) -> BTreeMap<&'static str, usize> {

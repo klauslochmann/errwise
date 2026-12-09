@@ -5,17 +5,7 @@
       "path": "payment.py",
       "line_start": 17,
       "line_end": 19,
-      "facts": {
-        "failure_point": "persistence",
-        "failure_effect": "silent_wrong_persisted",
-        "data_class": "money",
-        "blast_radius": "request",
-        "exposure": "unknown",
-        "test_covers_path": "unknown",
-        "observability": "neither",
-        "recoverability": "unknown"
-      },
-      "evidence": [
+            "evidence": [
         {"path": "payment.py", "line": 19, "quote": "pass"}
       ],
       "message": "A failed ledger commit is swallowed; the caller receives success and a missing transaction goes unnoticed.",

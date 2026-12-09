@@ -19,7 +19,6 @@
         "path",
         "line_start",
         "line_end",
-        "facts",
         "evidence",
         "message",
         "suggestion",
@@ -33,7 +32,6 @@
         "path": { "type": "string" },
         "line_start": { "type": "integer" },
         "line_end": { "type": "integer" },
-        "facts": { "$ref": "#/definitions/facts" },
         "evidence": {
           "type": "array",
           "items": { "$ref": "#/definitions/evidence" }
@@ -43,54 +41,6 @@
           "anyOf": [{ "type": "string" }, { "type": "null" }]
         },
         "confidence": { "type": "number" }
-      }
-    },
-    "facts": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "failure_point",
-        "failure_effect",
-        "data_class",
-        "blast_radius",
-        "exposure",
-        "test_covers_path",
-        "observability",
-        "recoverability"
-      ],
-      "properties": {
-        "failure_point": {
-          "type": "string",
-          "enum": ["untrusted_input", "parse", "network", "io", "persistence", "auth", "concurrency", "none_observable", "unknown"]
-        },
-        "failure_effect": {
-          "type": "string",
-          "enum": ["crash", "hang", "silent_wrong_value", "silent_wrong_persisted", "data_loss", "partial_write", "leak", "auth_bypass", "degraded_only", "unknown"]
-        },
-        "data_class": {
-          "type": "string",
-          "enum": ["secret", "pii", "money", "business_critical", "none", "unknown"]
-        },
-        "blast_radius": {
-          "type": "string",
-          "enum": ["single_call", "request", "process", "service", "system", "unknown"]
-        },
-        "exposure": {
-          "type": "string",
-          "enum": ["external_untrusted", "internal_authenticated", "operator_only", "unknown"]
-        },
-        "test_covers_path": {
-          "type": "string",
-          "enum": ["true", "false", "unknown"]
-        },
-        "observability": {
-          "type": "string",
-          "enum": ["logged", "propagated", "neither", "unknown"]
-        },
-        "recoverability": {
-          "type": "string",
-          "enum": ["recoverable_by_retry", "recoverable_by_fallback", "fatal", "unknown"]
-        }
       }
     },
     "evidence": {

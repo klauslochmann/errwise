@@ -150,7 +150,6 @@ pub struct Observation {
     pub id: String,
     pub fingerprint: String,
     pub reported: Reported,
-    pub derived: DerivedFacts,
     pub support: Support,
     /// The model's own classification, as today's submission still asks for it.
     ///
@@ -173,26 +172,6 @@ pub struct Reported {
     pub line_end: usize,
     pub quote: String,
     pub note: String,
-}
-
-/// Facts the tool established, each with the analyser that established it.
-///
-/// All three are `unknown` with no source until the analysers exist. They are
-/// the only facts left that a rule can be softened by: `exposure`,
-/// `data_class` and `blast_radius` only ever drove `P0`/`P1`, and the two-level
-/// gate does not need them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DerivedFacts {
-    pub observability: FactView,
-    pub test_covers_path: FactView,
-    pub recoverability: FactView,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactView {
-    pub value: String,
-    /// The analyser that established the value, or `None` for `unknown`.
-    pub source: Option<String>,
 }
 
 /// How many runs reported this observation.
@@ -291,11 +270,6 @@ impl Observation {
                 quote: quote_for(finding),
                 note: finding.message.clone(),
             },
-            derived: DerivedFacts {
-                observability: unknown_fact(),
-                test_covers_path: unknown_fact(),
-                recoverability: unknown_fact(),
-            },
             support: Support {
                 runs: supporting_runs(finding, runs),
                 seen: agreement.map(|a| a.runs_seen).unwrap_or(0),
@@ -313,13 +287,6 @@ impl Observation {
                     reason: refutation.reason.clone(),
                 }),
         }
-    }
-}
-
-fn unknown_fact() -> FactView {
-    FactView {
-        value: "unknown".into(),
-        source: None,
     }
 }
 
@@ -414,11 +381,6 @@ mod tests {
                     line_end: 563,
                     quote: "std::fs::read_to_string(model_choice_file())".into(),
                     note: "The I/O error is discarded with .ok().".into(),
-                },
-                derived: DerivedFacts {
-                    observability: unknown_fact(),
-                    test_covers_path: unknown_fact(),
-                    recoverability: unknown_fact(),
                 },
                 support: Support {
                     runs: vec![1],

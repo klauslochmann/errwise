@@ -4,17 +4,15 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
-use errwise::model::{Priority, ProviderKind, ReviewInput};
-// The curation call goes through the provider trait, not the concrete type.
-use errwise::policy::Policy;
+use errwise::model::{ProviderKind, ReviewInput};
 use errwise::review::multi::DedupMode;
 use errwise::review::{
-    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
-    ReviewOptions, Reviewer,
+    default_excludes, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode, ReviewOptions,
+    Reviewer,
 };
 use errwise::scope::ReviewScope;
 use errwise::validate::semantic_errors;
-use errwise::{EXIT_BLOCKED, EXIT_ERROR, EXIT_OK};
+use errwise::{EXIT_ERROR, EXIT_OK};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -44,15 +42,8 @@ enum Command {
     /// Turn exploration files into a rule file. Writes a candidate; a human
     /// accepts it.
     Curate(CurateArgs),
-    /// Re-score an existing findings.raw.json without calling an LLM.
-    Score(ScoreArgs),
     /// Validate a findings JSON file against the schema and source evidence.
     Validate(ValidateArgs),
-    /// Validate a policy file, or the built-in policy when omitted.
-    Policy {
-        #[command(subcommand)]
-        command: PolicyCommand,
-    },
     /// Create a baseline from findings JSON.
     Baseline {
         #[command(subcommand)]
@@ -173,21 +164,10 @@ struct GymScoreArgs {
     /// vocabularies; choose a narrower scope to grade only its cases.
     #[arg(long, value_enum, default_value_t = ReviewScope::All)]
     scope: ReviewScope,
-    /// Policy used when the input is a raw findings file.
-    #[arg(long)]
-    policy: Option<PathBuf>,
     /// Where gym.json and gym.md are written.
     #[arg(long, default_value = ".errwise-gym")]
     output: PathBuf,
 }
-
-/// The gate a run uses when it was given no rule file.
-///
-/// `--fail-on` is gone: with two levels there is nothing to choose, and where a
-/// finding blocks is decided by the rule file it was routed to. A run without
-/// rules keeps the historical P0/P1 band, so an existing pipeline does not go
-/// silent on the day the flag disappears, and every such run says so on stderr.
-const LEGACY_PRIORITY_GATE: &str = "P0,P1";
 
 #[derive(Debug, Subcommand)]
 enum ReviewCommand {
@@ -222,7 +202,7 @@ struct ReviewCommon {
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Review profile: error-handling (default), reliability, or all.
-    /// Selects prompt, submission schema and built-in policy together.
+    /// Selects prompt, submission schema and pattern vocabulary together.
     #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
     scope: ReviewScope,
     /// Extra review rules appended after the built-in prompt of the scope.
@@ -234,9 +214,6 @@ struct ReviewCommon {
     /// the idioms of a language the model keeps missing.
     #[arg(long, value_name = "FILE")]
     extend_prompt: Option<PathBuf>,
-    /// Policy YAML; defaults to the built-in policy of the selected scope.
-    #[arg(long)]
-    policy: Option<PathBuf>,
     /// Provider.
     #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
     provider: ProviderKind,
@@ -386,26 +363,6 @@ struct CurateArgs {
 }
 
 #[derive(Debug, Args)]
-struct ScoreArgs {
-    /// findings.raw.json or any JSON matching the selected scope's schema.
-    #[arg(long)]
-    input: PathBuf,
-    /// Review profile used for schema validation and the built-in policy.
-    #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
-    scope: ReviewScope,
-    #[arg(long)]
-    policy: Option<PathBuf>,
-    #[arg(long)]
-    baseline: Option<PathBuf>,
-    #[arg(long, default_value = ".errwise")]
-    output: PathBuf,
-    #[arg(long, default_value = "P0,P1")]
-    fail_on: String,
-    #[arg(long)]
-    baseline_aware: bool,
-}
-
-#[derive(Debug, Args)]
 struct ValidateArgs {
     #[arg(long)]
     input: PathBuf,
@@ -418,23 +375,6 @@ struct ValidateArgs {
     /// Unified diff; findings outside new-file hunk ranges are rejected.
     #[arg(long)]
     diff: Option<PathBuf>,
-}
-
-#[derive(Debug, Subcommand)]
-enum PolicyCommand {
-    /// Parse and validate a policy.
-    Check {
-        /// Policy file; built-in policy of the selected scope when omitted.
-        path: Option<PathBuf>,
-        /// Review profile whose built-in policy is used when no path is given.
-        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
-        scope: ReviewScope,
-    },
-    /// Print the built-in policy of the selected scope.
-    ShowBuiltin {
-        #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
-        scope: ReviewScope,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -472,13 +412,11 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             marker.push_str(" REFUTED");
         }
         println!(
-            "{} {}:{}-{} {} [{}]{} {}",
-            finding.priority.map(|p| p.as_str()).unwrap_or("-"),
+            "{}:{}-{} {}{} {}",
             finding.path,
             finding.line_start,
             finding.line_end,
             finding.baseline_status.as_str(),
-            finding.matched_rule.as_deref().unwrap_or("default"),
             marker,
             finding.message
         );
@@ -531,7 +469,6 @@ fn pipeline_options(
     common: &ReviewCommon,
     output: PathBuf,
     mode: ReviewMode,
-    fail_on: Vec<Priority>,
     baseline_path: Option<PathBuf>,
     baseline_aware: bool,
     sampling: errwise::providers::SamplingOptions,
@@ -547,7 +484,6 @@ fn pipeline_options(
         scope: Some(common.scope),
         phase: errwise::scope::PromptPhase::Review,
         extend_prompt: common.extend_prompt.clone(),
-        policy_path: common.policy.clone(),
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
         rules: None,
@@ -557,7 +493,6 @@ fn pipeline_options(
         max_file_bytes: common.max_file_bytes,
         context_lines: common.context_lines,
         strict: common.strict,
-        fail_on,
         baseline_aware,
         sampling,
         max_steps: common.max_steps,
@@ -611,7 +546,6 @@ async fn run(cli: Cli) -> Result<i32> {
             // `args` keeps naming the shared flags: the rest of this arm reads
             // them, and only the gate settings differ from `exploration`.
             let args = common;
-            let fail_on = parse_fail_on(LEGACY_PRIORITY_GATE)?;
 
             // Validate the prompt extension before anything else: a bad file
             // must fail once, up front, and not after a multi-run has already
@@ -635,7 +569,6 @@ async fn run(cli: Cli) -> Result<i32> {
                 &args,
                 output.clone(),
                 review_mode,
-                fail_on,
                 baseline,
                 baseline_aware,
                 sampling,
@@ -669,7 +602,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             } else {
                 eprintln!(
-                    "errwise: warning: no --rules given; reviewing with the built-in prompt and policy only. This will become an error (see docs/rule-lifecycle.md)"
+                    "errwise: warning: no --rules given; nothing the run finds can block (see docs/rule-lifecycle.md)"
                 );
             }
             if args.runs <= 1 {
@@ -826,7 +759,6 @@ async fn run(cli: Cli) -> Result<i32> {
                     mode: review_mode,
                     scope: Some(args.common.scope),
                     extend_prompt: args.common.extend_prompt.clone(),
-                    policy_path: args.common.policy.clone(),
                     output_dir: args.output.clone(),
                     include: args.common.include.clone(),
                     exclude: args.common.exclude.clone(),
@@ -987,39 +919,11 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
-        Command::Score(args) => {
-            let profile = args.scope.profile();
-            let input = errwise::validate::read_input_for(&args.input, profile.schema)?;
-            let policy = Policy::load_profile(args.policy.as_deref(), &profile)?;
-            let mut report = policy.score(&input);
-            if let Some(path) = &args.baseline {
-                let baseline = Baseline::load(path)?;
-                let diff = baseline.apply(&mut report);
-                std::fs::create_dir_all(&args.output)?;
-                write_json(&args.output.join("baseline-diff.json"), &diff)?;
-            }
-            let fail_on = parse_fail_on(&args.fail_on)?;
-            let blocking = report.blocks(&fail_on, args.baseline_aware);
-            std::fs::create_dir_all(&args.output)?;
-            write_json(&args.output.join("findings.scored.json"), &report)?;
-            std::fs::write(
-                args.output.join("review.md"),
-                errwise::report::render_markdown(&report, None),
-            )?;
-            write_json(
-                &args.output.join("results.sarif"),
-                &errwise::report::render_sarif(&report),
-            )?;
-            println!(
-                "errwise: scored {} finding(s), exit {} — artifacts in {}",
-                report.findings.len(),
-                i32::from(blocking),
-                args.output.display()
-            );
-            Ok(if blocking { EXIT_BLOCKED } else { EXIT_OK })
-        }
         Command::Validate(args) => {
-            let value = errwise::policy::load_json_value(&args.input)?;
+            let text = std::fs::read_to_string(&args.input)
+                .with_context(|| format!("read {}", args.input.display()))?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("parse {} as JSON", args.input.display()))?;
             let errors = errwise::validate::schema_errors_for(args.scope.profile().schema, &value)?;
             if !errors.is_empty() {
                 for error in &errors {
@@ -1049,22 +953,6 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             Ok(EXIT_OK)
         }
-        Command::Policy { command } => match command {
-            PolicyCommand::Check { path, scope } => {
-                let policy = Policy::load_profile(path.as_deref(), &scope.profile())?;
-                println!(
-                    "errwise: policy {} v{} valid ({} rules)",
-                    policy.policy,
-                    policy.version,
-                    policy.rules.len()
-                );
-                Ok(EXIT_OK)
-            }
-            PolicyCommand::ShowBuiltin { scope } => {
-                print!("{}", scope.profile().policy);
-                Ok(EXIT_OK)
-            }
-        },
         Command::Gym { command } => match command {
             GymCommand::Prepare {
                 repo_dir,
@@ -1125,25 +1013,9 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             GymCommand::Score(args) => {
                 let cases = errwise::gym::Cases::load(args.cases.as_deref())?;
-                let value = errwise::policy::load_json_value(&args.input)?;
-                // A scored report has the policy next to the findings; a raw
-                // findings file has only the `findings` array. Looking at the
-                // first finding does not work for an empty report.
-                let is_scored = value
-                    .get("policy")
-                    .and_then(|policy| policy.as_str())
-                    .is_some()
-                    && value
-                        .get("policy_version")
-                        .and_then(|version| version.as_str())
-                        .is_some();
                 let profile = args.scope.profile();
-                let scored = if is_scored {
-                    serde_json::from_value(value).context("deserialize scored findings")?
-                } else {
-                    let input = errwise::validate::read_input_for(&args.input, profile.schema)?;
-                    Policy::load_profile(args.policy.as_deref(), &profile)?.score(&input)
-                };
+                let input = errwise::validate::read_input_for(&args.input, profile.schema)?;
+                let scored = errwise::model::ScoredReport::unscored(&input.findings);
                 let report = errwise::gym::score_report_for_scope(&cases, &scored, args.scope);
                 std::fs::create_dir_all(&args.output)?;
                 write_json(&args.output.join("gym.json"), &report)?;

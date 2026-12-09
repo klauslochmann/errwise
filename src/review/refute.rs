@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::{Evidence, Priority, Refutation, ScoredFinding, ScoredReport};
+use crate::model::{Evidence, Refutation, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, REFUTE_SCHEMA, REFUTE_SYSTEM_PROMPT};
 use crate::scope::ReviewProfile;
 use crate::source::{Source, WorktreeSource};
@@ -127,7 +127,6 @@ pub async fn refute_findings(
     files: &[String],
     strict: bool,
     revision: &str,
-    fail_on: &[Priority],
     baseline_aware: bool,
     provider: &dyn ReviewProvider,
     output: &Path,
@@ -140,15 +139,15 @@ pub async fn refute_findings(
     let prompt_sha = crate::hash::sha256_hex(REFUTE_SYSTEM_PROMPT.as_bytes());
     let schema_sha = crate::hash::sha256_hex(REFUTE_SCHEMA.as_bytes());
 
-    // `All` checks every finding; `Blocking` only the ones a `fail_on` priority
-    // would gate on. The mode is the only difference — the pass itself and the
-    // record it writes are the same.
+    // `All` checks every finding; `Blocking` only the ones the rules would let
+    // block. The mode is the only difference — the pass itself and the record it
+    // writes are the same.
     let candidates: Vec<usize> = report
         .findings
         .iter()
         .enumerate()
         .filter(|(_, finding)| match options.mode {
-            RefuteMode::Blocking => finding.blocks(fail_on, baseline_aware),
+            RefuteMode::Blocking => finding.blocks(baseline_aware),
             _ => true,
         })
         .map(|(index, _)| index)
@@ -197,7 +196,7 @@ pub async fn refute_findings(
         let finding = report.findings[index].clone();
         let finding_key = finding_key(&finding);
         let key = cache_key(&finding_key, revision, &prompt_sha, &schema_sha, &model);
-        let mut candidate = json!({
+        let candidate = json!({
             "record": "candidate",
             "phase": "start",
             "index": position + 1,
@@ -208,11 +207,6 @@ pub async fn refute_findings(
             "line_end": finding.line_end,
             "elapsed_ms": started.elapsed().as_millis(),
         });
-        // A scored run records the priority it is checking; an unscored one has
-        // none to record.
-        if let Some(priority) = finding.priority {
-            candidate["priority"] = json!(priority);
-        }
         log.append(&candidate)?;
         let candidate_started = Instant::now();
         let outcome = if let Some(hit) = cache.get(&key) {
@@ -520,10 +514,6 @@ fn refutation_prompt(finding: &ScoredFinding) -> String {
         prompt.push_str(&format!("  pattern: {} ({})\n", pattern, pattern.title()));
     }
     prompt.push_str(&format!("  message: {}\n", finding.message));
-    prompt.push_str(&format!(
-        "  facts: {}\n",
-        serde_json::to_string(&finding.facts).unwrap_or_else(|_| "{}".into())
-    ));
     if !finding.evidence.is_empty() {
         prompt.push_str("  evidence:\n");
         for item in &finding.evidence {
@@ -544,7 +534,6 @@ fn finding_key(finding: &ScoredFinding) -> String {
         "line_start": finding.line_start,
         "line_end": finding.line_end,
         "message": finding.message,
-        "facts": finding.facts,
         "evidence": finding.evidence,
     });
     crate::hash::sha256_hex(canonical.to_string().as_bytes())
@@ -778,32 +767,30 @@ mod tests {
         repo
     }
 
-    fn p1_report() -> ScoredReport {
+    fn blocking_report() -> ScoredReport {
         let input: ReviewInput = serde_json::from_value(json!({"findings": [{
-            "pattern_id": "EH02",
-            "rule_id": null,
+            "rule_id": "er-r01",
             "path": "payment.py",
             "line_start": 17,
             "line_end": 19,
-            "facts": {
-                "failure_point": "persistence",
-                "failure_effect": "silent_wrong_persisted",
-                "data_class": "money",
-                "blast_radius": "request",
-                "exposure": "unknown",
-                "test_covers_path": "unknown",
-                "observability": "neither",
-                "recoverability": "unknown"
-            },
             "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
             "message": "commit failure is swallowed",
             "suggestion": null,
             "confidence": 0.9
         }]}))
         .unwrap();
-        let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
-        let report = policy.score(&input);
-        assert_eq!(report.findings[0].priority, Some(Priority::P1));
+        let mut report = ScoredReport::unscored(&input.findings);
+        report.findings[0].gate = Some(crate::model::Gate {
+            rule_id: Some("er-r01".into()),
+            disposition: crate::rules::Disposition::Blocking,
+            anchor: crate::model::Anchor {
+                hint: Some("pass".into()),
+                line: Some(19),
+                matched: true,
+                reason: None,
+            },
+        });
+        assert!(report.blocks(false));
         report
     }
 
@@ -843,7 +830,6 @@ mod tests {
             &["payment.py".to_string()],
             false,
             revision,
-            &[Priority::P0, Priority::P1],
             false,
             provider,
             output,
@@ -861,7 +847,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
             )),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -873,16 +859,13 @@ mod tests {
         .await;
 
         let finding = &report.findings[0];
-        assert_eq!(
-            finding.priority,
-            Some(Priority::P1),
-            "priority must not change"
-        );
+        // The rule still routes it; only the refutation stops the block.
+        assert_eq!(finding.rule_id.as_deref(), Some("er-r01"));
         let refutation = finding.refutation.as_ref().unwrap();
         assert!(refutation.refuted());
         assert_eq!(refutation.verdict, "refuted");
         assert_eq!(refutation.evidence.len(), 1);
-        assert!(!report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(!report.blocks(false));
         assert_eq!(summary.refuted, 1);
         assert_eq!(summary.calls, 2);
         assert!(output.path().join("refutation.jsonl").is_file());
@@ -897,7 +880,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "not the real line"}]),
             )),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -912,7 +895,7 @@ mod tests {
             report.findings[0].refutation.as_ref().unwrap().verdict,
             "unsure"
         );
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(report.blocks(false));
         assert_eq!(summary.invalid_evidence, 1);
         assert_eq!(summary.unsure, 1);
     }
@@ -923,7 +906,7 @@ mod tests {
             Ok(read_round()),
             Ok(verdict_round("stands", json!([]))),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -938,7 +921,7 @@ mod tests {
             report.findings[0].refutation.as_ref().unwrap().verdict,
             "stands"
         );
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(report.blocks(false));
         assert_eq!(summary.stands, 1);
     }
 
@@ -949,7 +932,7 @@ mod tests {
             Ok(read_round()),
             Ok(verdict_round("stands", json!([]))),
         ]);
-        (provider, p1_report(), tempfile::tempdir().unwrap())
+        (provider, blocking_report(), tempfile::tempdir().unwrap())
     }
 
     #[tokio::test]
@@ -971,7 +954,6 @@ mod tests {
             false,
             "rev-all",
             // Only P0 gates, so the P1 finding would not block.
-            &[Priority::P0],
             false,
             &provider,
             output.path(),
@@ -991,7 +973,9 @@ mod tests {
     async fn blocking_mode_skips_a_finding_that_would_not_block() {
         // An empty provider would panic if the pass called the model at all.
         let provider = MockProvider::new(vec![]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
+        // Nothing routes this finding to a blocking rule, so it cannot block.
+        report.findings[0].gate = None;
         let output = tempfile::tempdir().unwrap();
         let repo = repo_with_payment();
         let source = crate::source::WorktreeSource::new(repo.path());
@@ -1008,7 +992,6 @@ mod tests {
             &["payment.py".to_string()],
             false,
             "rev-blocking",
-            &[Priority::P0],
             false,
             &provider,
             output.path(),
@@ -1016,7 +999,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(summary.mode, "blocking");
-        assert_eq!(summary.candidates, 0, "nothing blocks under a P0-only gate");
+        assert_eq!(summary.candidates, 0, "nothing blocks without a rule");
         assert_eq!(summary.calls, 0);
     }
 
@@ -1027,7 +1010,7 @@ mod tests {
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -1042,7 +1025,7 @@ mod tests {
             report.findings[0].refutation.as_ref().unwrap().verdict,
             "unsure"
         );
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(report.blocks(false));
         assert_eq!(summary.unsure, 1);
     }
 
@@ -1060,7 +1043,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
             )),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -1086,7 +1069,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
             )),
         ]);
-        let mut first = p1_report();
+        let mut first = blocking_report();
         let profile = crate::scope::ReviewScope::default().profile();
         let repo = repo_with_payment();
         let source = crate::source::WorktreeSource::new(repo.path());
@@ -1104,7 +1087,6 @@ mod tests {
             &["payment.py".to_string()],
             false,
             "rev-1",
-            &[Priority::P0, Priority::P1],
             false,
             &provider,
             output.path(),
@@ -1117,7 +1099,7 @@ mod tests {
         // The second run would panic if it called the model: the verdict is a
         // cache hit for the same revision.
         let empty = MockProvider::new(vec![]);
-        let mut second = p1_report();
+        let mut second = blocking_report();
         let summary = refute_findings(
             &mut second,
             &options,
@@ -1127,7 +1109,6 @@ mod tests {
             &["payment.py".to_string()],
             false,
             "rev-1",
-            &[Priority::P0, Priority::P1],
             false,
             &empty,
             output.path(),
@@ -1143,7 +1124,7 @@ mod tests {
             Ok(read_round()),
             Ok(verdict_round("stands", json!([]))),
         ]);
-        let mut third = p1_report();
+        let mut third = blocking_report();
         let summary = refute_findings(
             &mut third,
             &options,
@@ -1153,7 +1134,6 @@ mod tests {
             &["payment.py".to_string()],
             false,
             "rev-2",
-            &[Priority::P0, Priority::P1],
             false,
             &provider,
             output.path(),
@@ -1167,7 +1147,7 @@ mod tests {
     #[tokio::test]
     async fn refute_off_leaves_the_report_untouched() {
         let provider = MockProvider::new(vec![]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -1180,13 +1160,13 @@ mod tests {
 
         assert_eq!(summary.mode, "off");
         assert!(report.findings[0].refutation.is_none());
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(report.blocks(false));
         assert_eq!(*provider.calls.lock().unwrap(), 0);
     }
 
     #[test]
     fn the_block_gate_combines_quorum_and_refutation() {
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let finding = &mut report.findings[0];
 
         // No quorum alone already unblocks, even without a refutation.
@@ -1197,7 +1177,7 @@ mod tests {
             quorum: false,
             advisory: true,
         });
-        assert!(!finding.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(!finding.blocks(false));
 
         // A quorum with a refuted verdict unblocks too.
         finding.agreement = Some(crate::model::Agreement {
@@ -1216,18 +1196,18 @@ mod tests {
             schema_sha256: String::new(),
             usage: None,
         });
-        assert!(!finding.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(!finding.blocks(false));
 
         // A quorum without a refutation blocks: neither condition dropped the
         // other when the two gates were merged.
         finding.refutation = None;
-        assert!(finding.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(finding.blocks(false));
     }
 
     #[tokio::test]
     async fn a_finding_without_a_quorum_is_not_a_refutation_candidate() {
         let provider = MockProvider::new(vec![]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         report.findings[0].agreement = Some(crate::model::Agreement {
             runs_seen: 1,
             runs_total: 3,
@@ -1258,7 +1238,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "a paraphrase"}]),
             )),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
             &provider,
@@ -1273,7 +1253,7 @@ mod tests {
         assert_eq!(refutation.verdict, "stands");
         assert!(refutation.evidence.is_empty());
         assert_eq!(summary.invalid_evidence, 0);
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
+        assert!(report.blocks(false));
     }
 
     #[tokio::test]
@@ -1283,7 +1263,7 @@ mod tests {
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         run(
             &provider,
@@ -1313,7 +1293,7 @@ mod tests {
                 json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
             )),
         ]);
-        let mut report = p1_report();
+        let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
         run(
             &provider,

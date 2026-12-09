@@ -15,13 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::ScoredReport;
 use crate::review::{
-    default_excludes, parse_fail_on, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode,
-    ReviewOptions, Reviewer,
+    default_excludes, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode, ReviewOptions,
+    Reviewer,
 };
 use crate::scope::ReviewScope;
 
 pub const DEFAULT_CASES: &str = include_str!("../tests/fixtures/gym/cases.json");
-pub const DEFAULT_POLICY: &str = include_str!("../policies/default.yaml");
 const FIXTURE_FILES: &[(&str, &str)] = &[
     (
         "src/api.rs",
@@ -172,7 +171,7 @@ pub fn prepare_repo(dir: &Path) -> Result<()> {
     prepare_repo_for_scope(dir, ReviewScope::default())
 }
 
-pub fn prepare_repo_for_scope(dir: &Path, scope: ReviewScope) -> Result<()> {
+pub fn prepare_repo_for_scope(dir: &Path, _scope: ReviewScope) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create gym repo {}", dir.display()))?;
     let git = |args: &[&str]| -> Result<()> {
         let status = Command::new("git")
@@ -201,7 +200,6 @@ pub fn prepare_repo_for_scope(dir: &Path, scope: ReviewScope) -> Result<()> {
         std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     }
     std::fs::write(dir.join("cases.json"), DEFAULT_CASES)?;
-    std::fs::write(dir.join("policy.yaml"), scope.profile().policy)?;
     if fresh {
         git(&["add", "."])?;
         git(&[
@@ -221,7 +219,6 @@ pub struct FindingHit {
     pub path: String,
     pub line_start: usize,
     pub line_end: usize,
-    pub priority: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -229,7 +226,6 @@ pub struct Hit {
     pub case_id: String,
     pub finding_id: String,
     pub pattern_id: String,
-    pub priority: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,8 +267,6 @@ pub struct GymMetrics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GymReport {
-    pub policy: String,
-    pub policy_version: String,
     /// Scope that was graded; `all` grades every case.
     #[serde(default = "default_gym_scope")]
     pub scope: String,
@@ -382,10 +376,6 @@ fn score_report_inner(
                     .map(|p| p.as_str())
                     .unwrap_or("")
                     .to_string(),
-                priority: finding
-                    .priority
-                    .map(|p| p.as_str().to_string())
-                    .unwrap_or_default(),
             })
             .collect();
         let detected = !hits.is_empty();
@@ -488,8 +478,6 @@ fn score_report_inner(
     };
 
     GymReport {
-        policy: report.policy.clone(),
-        policy_version: report.policy_version.clone(),
         scope: ReviewScope::All.as_str().into(),
         cases_total: cases.cases.len(),
         defects_total: true_positive_cases + false_negative_cases,
@@ -525,10 +513,6 @@ fn score_report_inner(
                 path: finding.path.clone(),
                 line_start: finding.line_start,
                 line_end: finding.line_end,
-                priority: finding
-                    .priority
-                    .map(|p| p.as_str().to_string())
-                    .unwrap_or_default(),
             })
             .collect(),
         cases: outcomes,
@@ -574,7 +558,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         scope: options.scope,
         phase: crate::scope::PromptPhase::Review,
         extend_prompt: options.extend_prompt,
-        policy_path: None,
         output_dir: options.output_dir,
         // The gym measures quality against an answer key; it reads the run's
         // own artefacts, so it keeps the gate set.
@@ -588,7 +571,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         max_file_bytes: options.max_file_bytes,
         context_lines: 30,
         strict: false,
-        fail_on: parse_fail_on("P0,P1")?,
         baseline_aware: false,
         sampling,
         max_steps: options.max_steps,
@@ -618,12 +600,8 @@ pub fn render_summary(report: &GymReport) -> String {
     let metrics = &report.metrics;
     let mut out = String::new();
     out.push_str(&format!(
-        "Errwise gym · scope {} · policy {} v{} · {} seeded defects, {} benign cases\n",
-        report.scope,
-        report.policy,
-        report.policy_version,
-        report.defects_total,
-        report.benign_total
+        "Errwise gym · scope {} · {} seeded defects, {} benign cases\n",
+        report.scope, report.defects_total, report.benign_total
     ));
     out.push_str(&format!(
         "findings: {} ({} on seeded defects, {} on benign, {} outside known cases)\n",
@@ -652,13 +630,8 @@ pub fn render_summary(report: &GymReport) -> String {
             ));
             for hit in &case.hits {
                 out.push_str(&format!(
-                    "    {}: {} {} at {}:{}-{}\n",
-                    hit.pattern_id,
-                    hit.priority,
-                    hit.finding_id,
-                    case.path,
-                    case.line_start,
-                    case.line_end
+                    "    {}: {} at {}:{}-{}\n",
+                    hit.pattern_id, hit.finding_id, case.path, case.line_start, case.line_end
                 ));
             }
         }
@@ -696,14 +669,10 @@ pub fn outcomes_by_id(report: &GymReport) -> BTreeMap<String, bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Evidence, Priority, ScoredFinding, ScoredReport};
+    use crate::model::{Evidence, ScoredFinding, ScoredReport};
 
     fn scored(findings: Vec<ScoredFinding>) -> ScoredReport {
-        ScoredReport {
-            policy: "error-handling".into(),
-            policy_version: "0.2.0".into(),
-            findings,
-        }
+        ScoredReport { findings }
     }
 
     fn finding(path: &str, start: usize, end: usize, pattern: crate::PatternId) -> ScoredFinding {
@@ -713,25 +682,9 @@ mod tests {
             path: path.into(),
             line_start: start,
             line_end: end,
-            priority: Some(Priority::P2),
             baseline_status: crate::model::BaselineStatus::New,
-            matched_rule: Some("eh-r99".into()),
             rule_id: None,
             gate: None,
-            reason: "test".into(),
-            unverified: false,
-            facts: serde_json::from_value(serde_json::json!({
-                "failure_point": "unknown",
-                "failure_effect": "unknown",
-                "data_class": "unknown",
-                "blast_radius": "unknown",
-                "exposure": "unknown",
-                "test_covers_path": "unknown",
-                "observability": "unknown",
-                "recoverability": "unknown"
-            }))
-            .unwrap(),
-            facts_used: Vec::new(),
             message: "test".into(),
             suggestion: None,
             evidence: Vec::<Evidence>::new(),

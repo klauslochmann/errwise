@@ -59,8 +59,7 @@ Rules:
    finding stays on the reviewed line even when the caller is what makes it
    real, and the caller line is added as further evidence.
 3. Never emit severity, priority, risk or confidence-as-severity.
-4. Use a fact value only if the code you read supports it, otherwise "unknown".
-5. If no defect is supported by what you read, submit {"findings": []}.
+4. If no defect is supported by what you read, submit {"findings": []}.
 
 The list below is a starting point, not a boundary: a vocabulary for what
 to look for, not a checklist to search for. Report anything related to

@@ -332,7 +332,9 @@ pub fn read_input(path: &Path) -> Result<ReviewInput> {
 }
 
 pub fn read_input_for(path: &Path, schema_text: &str) -> Result<ReviewInput> {
-    let value = crate::policy::load_json_value(path)?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let value: Value =
+        serde_json::from_str(&text).with_context(|| format!("parse {} as JSON", path.display()))?;
     let errors = schema_errors_for(schema_text, &value)?;
     if !errors.is_empty() {
         anyhow::bail!(

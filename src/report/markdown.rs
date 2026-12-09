@@ -1,23 +1,21 @@
 use std::fmt::Write;
 
 use crate::baseline::{baseline_summary, BaselineDiff};
-use crate::model::{Priority, ScoredFinding, ScoredReport};
+use crate::model::{ScoredFinding, ScoredReport};
 
 pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
     let mut out = String::new();
-    let counts = report.counts();
     let _ = writeln!(out, "## Errwise error-handling and reliability review");
     let _ = writeln!(out);
+    let blocking = report
+        .findings
+        .iter()
+        .filter(|finding| finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
+        .count();
     let _ = writeln!(
         out,
-        "Policy `{}` v{} · {} finding(s): P0 {}, P1 {}, P2 {}, P3 {}",
-        report.policy,
-        report.policy_version,
-        report.findings.len(),
-        counts[0],
-        counts[1],
-        counts[2],
-        counts[3]
+        "{} finding(s); {blocking} blocking",
+        report.findings.len()
     );
     if let Some(baseline) = baseline {
         let summary = baseline_summary(baseline);
@@ -59,18 +57,29 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             "{refuted} finding(s) were refuted by the counter-check and do not block."
         );
     }
-    for priority in [Priority::P0, Priority::P1, Priority::P2, Priority::P3] {
-        let findings: Vec<&ScoredFinding> = report
-            .findings
-            .iter()
-            .filter(|finding| finding.priority == Some(priority))
-            .collect();
-        if findings.is_empty() {
+
+    // A rule decides what is blocking, so a reader sees the blocking findings
+    // first and everything else as reported.
+    let blocking_findings: Vec<&ScoredFinding> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
+        .collect();
+    let reported: Vec<&ScoredFinding> = report
+        .findings
+        .iter()
+        .filter(|finding| !finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
+        .collect();
+    for (heading, group) in [
+        ("### Blocking", blocking_findings),
+        ("### Reported", reported),
+    ] {
+        if group.is_empty() {
             continue;
         }
         let _ = writeln!(out);
-        let _ = writeln!(out, "### {priority}");
-        for finding in findings {
+        let _ = writeln!(out, "{heading}");
+        for finding in group {
             let label = finding
                 .rule_id
                 .clone()
@@ -89,19 +98,35 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             let _ = writeln!(out);
             let _ = writeln!(out, "{}", finding.message);
             let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "- Rule: `{}` · {}{}",
-                finding.matched_rule.as_deref().unwrap_or("default"),
-                finding.reason,
-                if finding.unverified {
-                    " · **unverified**"
-                } else {
-                    ""
+            match &finding.gate {
+                Some(gate) => {
+                    let _ = writeln!(
+                        out,
+                        "- Rule: `{}` · {} · anchor {}{}",
+                        gate.rule_id.as_deref().unwrap_or("none"),
+                        if gate.blocks() {
+                            "blocking"
+                        } else {
+                            "advisory"
+                        },
+                        if gate.anchor.matched {
+                            "matched".to_string()
+                        } else {
+                            format!(
+                                "not matched — {}",
+                                gate.anchor.reason.as_deref().unwrap_or("no reason")
+                            )
+                        },
+                        if finding.rule_id.is_none() {
+                            " · the finding named no rule"
+                        } else {
+                            ""
+                        }
+                    );
                 }
-            );
-            if !finding.facts_used.is_empty() {
-                let _ = writeln!(out, "- Facts: {}", finding.facts_used.join(", "));
+                None => {
+                    let _ = writeln!(out, "- No rule file: this finding cannot block.");
+                }
             }
             if let Some(agreement) = &finding.agreement {
                 let _ = writeln!(

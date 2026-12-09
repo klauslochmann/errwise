@@ -1,0 +1,13 @@
+kind: errwise-rules
+version: 1
+scope: error-handling
+applies_to: ["**/*.py"]
+rules:
+  - id: R1
+    statement: An error must not be swallowed; a failing path must be visible.
+    default: blocking
+    idiom_hints: ["pass"]
+  - id: R2
+    statement: A failing path must not silently substitute a default.
+    default: blocking
+    idiom_hints: ["return 1000"]

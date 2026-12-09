@@ -6,8 +6,10 @@ use crate::model::ScoredReport;
 /// file, else the legacy pattern it still carries, else the tool itself.
 fn rule_id_of(finding: &crate::model::ScoredFinding) -> String {
     finding
-        .rule_id
-        .clone()
+        .gate
+        .as_ref()
+        .and_then(|gate| gate.rule_id.clone())
+        .or_else(|| finding.rule_id.clone())
         .or_else(|| {
             finding
                 .pattern_id
@@ -38,28 +40,22 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
     let results: Vec<Value> = report
         .findings
         .iter()
-        .filter_map(|finding| {
-            // SARIF is a gate artefact, written only by a run that scored its
-            // findings; one with no priority has no level to give it here.
-            let priority = finding.priority?;
+        .map(|finding| {
             let advisory = finding.agreement.is_some_and(|a| a.advisory);
             let refuted = finding
                 .refutation
                 .as_ref()
                 .is_some_and(|refutation| refutation.refuted());
-            // An advisory or refuted P0/P1 is reported but must not look like a
-            // hard failure to a code-scanning consumer.
-            let level = if advisory || refuted {
-                "warning"
-            } else {
-                priority.sarif_level()
-            };
-            Some(json!({
+            // Only an anchored rule of a blocking disposition fails a scan. An
+            // advisory finding, one below its quorum, or one the counter-check
+            // refuted is reported but must not look like a hard failure.
+            let blocking =
+                finding.gate.as_ref().is_some_and(|gate| gate.blocks()) && !advisory && !refuted;
+            let level = if blocking { "error" } else { "warning" };
+            json!({
                 "ruleId": rule_id_of(finding),
                 "level": level,
-                "message": {
-                    "text": format!("{}: {}", priority, finding.message)
-                },
+                "message": { "text": finding.message },
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": { "uri": finding.path },
@@ -73,14 +69,10 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                     "errwiseFingerprint": finding.fingerprint
                 },
                 "properties": {
-                    "priority": priority.as_str(),
-                    "policy": report.policy,
-                    "policyVersion": report.policy_version,
-                    "matchedRule": finding.matched_rule,
+                    "rule": finding.gate.as_ref().and_then(|gate| gate.rule_id.clone()),
                     "baselineStatus": finding.baseline_status.as_str(),
-                    "unverified": finding.unverified,
-                    "facts": finding.facts_used,
                     "confidence": finding.confidence,
+                    "blocking": blocking,
                     "advisory": advisory,
                     "agreement": finding.agreement.map(|a| json!({
                         "runsSeen": a.runs_seen,
@@ -95,7 +87,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "evidence": refutation.evidence,
                     }))
                 }
-            }))
+            })
         })
         .collect();
     json!({
@@ -118,24 +110,47 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Policy;
+    use crate::model::{Anchor, ReviewInput, ScoredReport};
+    use crate::rules::Disposition;
 
-    #[test]
-    fn sarif_has_rule_and_fingerprint() {
-        let input: crate::model::ReviewInput = serde_json::from_str(
-            r#"{"findings":[{"pattern_id":"EH10","path":"src/a.java","line_start":1,"line_end":2,"facts":{"failure_point":"network","failure_effect":"silent_wrong_persisted","data_class":"money","blast_radius":"request","exposure":"external_untrusted","test_covers_path":"false","observability":"logged","recoverability":"unknown"},"evidence":[{"path":"src/a.java","line":1,"quote":"x"}],"message":"m","suggestion":null,"confidence":0.9}]}"#,
+    fn report_with(disposition: Disposition, anchor_matched: bool) -> ScoredReport {
+        let input: ReviewInput = serde_json::from_str(
+            r#"{"findings":[{"pattern_id":"EH10","path":"src/a.java","line_start":1,"line_end":2,"evidence":[{"path":"src/a.java","line":1,"quote":"x"}],"message":"m","suggestion":null,"confidence":0.9}]}"#,
         )
         .unwrap();
-        let report = Policy::from_yaml(crate::policy::BUILTIN_POLICY)
-            .unwrap()
-            .score(&input);
+        let mut report = ScoredReport::unscored(&input.findings);
+        report.findings[0].gate = Some(crate::model::Gate {
+            rule_id: Some("er-r01".into()),
+            disposition,
+            anchor: Anchor {
+                hint: Some("pass".into()),
+                line: Some(1),
+                matched: anchor_matched,
+                reason: (!anchor_matched).then(|| "the idiom is not on the line".into()),
+            },
+        });
+        report
+    }
+
+    #[test]
+    fn sarif_names_the_rule_and_the_fingerprint() {
+        let report = report_with(Disposition::Blocking, true);
         let sarif = render_sarif(&report);
-        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "EH10");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "er-r01");
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
         assert!(
             sarif["runs"][0]["results"][0]["partialFingerprints"]["errwiseFingerprint"]
                 .as_str()
                 .unwrap()
                 .contains("EH10")
         );
+    }
+
+    #[test]
+    fn an_unanchored_or_advisory_finding_is_only_a_warning() {
+        let unanchored = render_sarif(&report_with(Disposition::Blocking, false));
+        assert_eq!(unanchored["runs"][0]["results"][0]["level"], "warning");
+        let advisory = render_sarif(&report_with(Disposition::Advisory, true));
+        assert_eq!(advisory["runs"][0]["results"][0]["level"], "warning");
     }
 }

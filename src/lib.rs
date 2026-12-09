@@ -5,7 +5,6 @@ pub mod git;
 pub mod hash;
 pub mod health;
 pub mod model;
-pub mod policy;
 pub mod providers;
 pub mod report;
 pub mod review;
@@ -15,8 +14,7 @@ pub mod source;
 pub mod validate;
 pub mod workspace;
 
-pub use model::{PatternId, Priority};
-pub use policy::Policy;
+pub use model::PatternId;
 pub use review::{
     DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, RefuteMode,
     RefuteOptions, ReviewOptions, ReviewOutcome, Reviewer,

@@ -63,9 +63,8 @@ Rules:
    finding stays on the reviewed line even when the caller is what makes it
    real, and the caller line is added as further evidence.
 3. Never emit severity, priority, risk or confidence-as-severity.
-4. Use a fact value only if the code you read supports it, otherwise "unknown".
-5. If no defect is supported by what you read, submit {"findings": []}.
-6. Reliability patterns need visible proof in source you read. Do not infer a
+4. If no defect is supported by what you read, submit {"findings": []}.
+5. Reliability patterns need visible proof in source you read. Do not infer a
    missing timeout, retry limit, lock or idempotency guard from code you have not
    seen, and do not report the mere absence of a resilience mechanism. The
    caller is part of that proof: a guard you found by reading the caller counts,

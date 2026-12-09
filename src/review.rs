@@ -9,12 +9,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::baseline::{Baseline, BaselineDiff};
-use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
-use crate::policy::Policy;
+use crate::model::{Finding, ReviewInput, ScoredReport};
 use crate::providers::{
     ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
 };
-use crate::scope::{PromptPhase, ReviewProfile, ReviewPrompt, ReviewScope};
+use crate::scope::{PromptPhase, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 use crate::workspace::Workspace;
@@ -123,7 +122,6 @@ pub struct KernelOptions {
     /// stable default (`error-handling`); `Some` is an explicit user choice.
     pub scope: Option<ReviewScope>,
     pub extend_prompt: Option<PathBuf>,
-    pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -147,7 +145,6 @@ impl KernelOptions {
             mode: self.mode.clone(),
             scope: self.scope,
             extend_prompt: self.extend_prompt.clone(),
-            policy_path: self.policy_path.clone(),
             output_dir: self.output_dir.clone(),
             include: self.include.clone(),
             exclude: self.exclude.clone(),
@@ -161,7 +158,6 @@ impl KernelOptions {
             artefacts: ArtefactMode::Diagnosis,
             rules: None,
             baseline_path: None,
-            fail_on: Vec::new(),
             baseline_aware: false,
         }
     }
@@ -180,12 +176,11 @@ pub struct ReviewOptions {
     /// Optional prompt extension appended after the built-in prompt of the
     /// scope. Used for language-specific or project-specific review rules.
     pub extend_prompt: Option<PathBuf>,
-    pub policy_path: Option<PathBuf>,
     pub output_dir: PathBuf,
     /// What this run writes. `Gate` unless the caller says otherwise.
     pub artefacts: ArtefactMode,
     /// The rule file this run applies, when the caller gave one. `None` means
-    /// the run reviews with the built-in prompt and the built-in policy only.
+    /// the run reviews with the built-in prompt alone.
     pub rules: Option<crate::rules::LoadedRules>,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
@@ -198,7 +193,6 @@ pub struct ReviewOptions {
     /// scope: a `read` of anything else is refused, `grep` searches only the
     /// listed files, and `list` shows only them.
     pub strict: bool,
-    pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
@@ -223,8 +217,6 @@ pub struct RunReport {
     pub mode: String,
     pub provider: String,
     pub model: String,
-    pub policy: String,
-    pub policy_version: String,
     pub findings: usize,
     pub blocking: bool,
     pub exit_code: i32,
@@ -242,7 +234,7 @@ pub struct RunReport {
     /// from before the counter-check existed.
     #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
-    /// SHA-256 over the canonical raw findings, the effective policy and
+    /// SHA-256 over the canonical raw findings and
     /// scoring-relevant metadata. Identical inputs produce identical values.
     pub input_fingerprint: String,
     /// Everything below is recorded for reproducibility: it does not influence
@@ -315,7 +307,6 @@ pub struct RunEnvironment {
     /// to point at the rules that were in force, and at which version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<RulesRecord>,
-    pub policy_sha256: String,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
     /// environment variable, and the *names* of the extra headers that were
@@ -754,21 +745,17 @@ impl<'a> Reviewer<'a> {
     }
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
-        self.run_with(options, true).await
+        self.run_with(options).await
     }
 
-    /// The same run without the policy: the findings are recorded as they were
-    /// reported — no priority, no gate, nothing the policy would have added.
-    /// The exploration's entry point on the shared driver.
+    /// A run that records the findings as they were reported. The exploration's
+    /// entry point on the shared driver; a review differs only by the rules it
+    /// attaches to each finding.
     pub async fn run_unscored(&self, kernel: &KernelOptions) -> Result<ReviewOutcome> {
-        self.run_with(&kernel.without_gate(), false).await
+        self.run_with(&kernel.without_gate()).await
     }
 
-    pub(crate) async fn run_with(
-        &self,
-        options: &ReviewOptions,
-        score: bool,
-    ) -> Result<ReviewOutcome> {
+    pub(crate) async fn run_with(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
         let started = Instant::now();
         let started_wall = std::time::SystemTime::now();
         std::fs::create_dir_all(&options.output_dir)
@@ -778,8 +765,7 @@ impl<'a> Reviewer<'a> {
             "progress.json",
             "findings.raw.json",
             "findings.raw.partial.json",
-            "findings.scored.json",
-            "findings.reported.json",
+            "findings.json",
             "findings.jsonl",
             "refutation.jsonl",
             "review.md",
@@ -796,7 +782,7 @@ impl<'a> Reviewer<'a> {
             }
         }
 
-        let result = self.run_inner(options, score, started, started_wall).await;
+        let result = self.run_inner(options, started, started_wall).await;
         if let Err(error) = &result {
             let error_path = options.output_dir.join("error.json");
             if !error_path.exists() {
@@ -1088,7 +1074,6 @@ impl<'a> Reviewer<'a> {
     async fn run_inner(
         &self,
         options: &ReviewOptions,
-        score: bool,
         started: Instant,
         started_wall: std::time::SystemTime,
     ) -> Result<ReviewOutcome> {
@@ -1104,7 +1089,6 @@ impl<'a> Reviewer<'a> {
             Some(rules) => rules.apply_to(prompt),
             None => prompt,
         };
-        let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let workspace = Workspace::discover(&options.repo)?;
         let unit = select_unit(&workspace, options)?;
         let UnitSelection {
@@ -1147,11 +1131,7 @@ impl<'a> Reviewer<'a> {
             protocol_retries,
         } = turn;
 
-        let mut report = if score {
-            policy.score(&raw)
-        } else {
-            ScoredReport::unscored(&policy.policy, &policy.version, &raw.findings)
-        };
+        let mut report = ScoredReport::unscored(&raw.findings);
         // A run that applies rules gates by them: every finding gets the gate
         // decision here, where both the rules and the source are in reach.
         if let Some(rules) = &options.rules {
@@ -1170,12 +1150,8 @@ impl<'a> Reviewer<'a> {
         let reviewed_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
         // Tagged, so a finding set produced by this generation of the tool can
         // never be mistaken for one an older single-shot run produced.
-        let input_fingerprint = fingerprint_input_tagged_for(
-            &raw,
-            &policy,
-            "errwise-agentic-input-v3",
-            prompt.schema(),
-        )?;
+        let input_fingerprint =
+            fingerprint_input_tagged_for(&raw, "errwise-agentic-input-v3", prompt.schema())?;
         let baseline_diff = match &options.baseline_path {
             Some(path) if path.is_file() => {
                 let baseline = Baseline::load(path)?;
@@ -1205,13 +1181,12 @@ impl<'a> Reviewer<'a> {
             &readable_paths,
             options.strict,
             &revision,
-            &options.fail_on,
             options.baseline_aware,
             self.refute_provider.unwrap_or(self.provider),
             &options.output_dir,
         )
         .await?;
-        let blocking = report.blocks(&options.fail_on, options.baseline_aware);
+        let blocking = report.blocks(options.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
         let coverage = (mode == "repo").then_some(CoverageReport {
             complete: true,
@@ -1237,7 +1212,6 @@ impl<'a> Reviewer<'a> {
             context_rounds,
             scope: profile.scope.as_str().into(),
             prompt_id: prompt.id.clone(),
-            policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
             schema_sha256: format!("sha256:{}", sha256_hex(prompt.schema().as_bytes())),
             agentic_prompt_sha256: format!("sha256:{}", sha256_hex(prompt.text.as_bytes())),
             prompt_extension: prompt
@@ -1274,8 +1248,6 @@ impl<'a> Reviewer<'a> {
             } else {
                 observed_models.join(",")
             },
-            policy: policy.policy.clone(),
-            policy_version: policy.version.clone(),
             findings: report.findings.len(),
             blocking,
             exit_code,
@@ -1310,7 +1282,6 @@ impl<'a> Reviewer<'a> {
         )?;
         write_run_report(
             options,
-            score,
             &raw,
             &report,
             &run,
@@ -1568,7 +1539,6 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
 /// older generation of the tool.
 pub(crate) fn fingerprint_input_tagged_for(
     raw: &ReviewInput,
-    policy: &Policy,
     tag: &str,
     schema_text: &str,
 ) -> Result<String> {
@@ -1576,8 +1546,6 @@ pub(crate) fn fingerprint_input_tagged_for(
     hasher.update(tag.as_bytes());
     hasher.update(b"\0");
     hasher.update(serde_json::to_vec(raw)?);
-    hasher.update(b"\0policy\0");
-    hasher.update(serde_json::to_vec(policy)?);
     hasher.update(b"\0schema\0");
     hasher.update(schema_text.as_bytes());
     Ok(format!("sha256:{:x}", hasher.finalize()))
@@ -1625,22 +1593,6 @@ pub(crate) fn revision_hash(
         parts.push(format!("repo_tree={repo_tree}"));
     }
     parts.join(":")
-}
-
-/// SHA-256 of the policy source text, so a run recorded a hash that changes if
-/// the on-disk policy changes even when the parsed struct happens to match.
-pub fn policy_source_sha256(path: Option<&Path>) -> Result<String> {
-    policy_source_sha256_for(path, &ReviewScope::default().profile())
-}
-
-pub fn policy_source_sha256_for(path: Option<&Path>, profile: &ReviewProfile) -> Result<String> {
-    let text = match path {
-        Some(path) => {
-            std::fs::read(path).with_context(|| format!("read policy {}", path.display()))?
-        }
-        None => profile.policy.as_bytes().to_vec(),
-    };
-    Ok(format!("sha256:{}", sha256_hex(&text)))
 }
 
 /// RFC 3339 / ISO-8601 UTC timestamp without pulling in a date library.
@@ -1854,7 +1806,6 @@ fn dedupe_findings(findings: &mut Vec<Finding>) {
 #[allow(clippy::too_many_arguments)]
 fn write_run_report(
     options: &ReviewOptions,
-    score: bool,
     raw: &ReviewInput,
     report: &ScoredReport,
     run: &RunReport,
@@ -1864,15 +1815,7 @@ fn write_run_report(
 ) -> Result<()> {
     let dir = &options.output_dir;
     write_json(&dir.join("findings.raw.json"), raw)?;
-    // A scored run ranks its findings, so the file says so; an unscored one
-    // (an exploration) writes the same findings under a name that does not
-    // claim they were scored.
-    let report_file = if score {
-        "findings.scored.json"
-    } else {
-        "findings.reported.json"
-    };
-    write_json(&dir.join(report_file), report)?;
+    write_json(&dir.join("findings.json"), report)?;
     write_findings_jsonl(&dir.join("findings.jsonl"), report, origins)?;
     std::fs::write(
         dir.join("review.md"),
@@ -1894,11 +1837,11 @@ fn write_run_report(
     Ok(())
 }
 
-/// One line per scored finding, flattened for stability analysis: the anchor
-/// (path, pattern, line range), the assigned priority and rule, the facts that
-/// were actually consulted, and where the finding was produced.
+/// One line per finding, flattened for stability analysis: the anchor (path,
+/// pattern, line range), the rule that routed it, and where the finding was
+/// produced.
 ///
-/// The scored JSON already contains most of this, but it is nested, lacks the
+/// The report JSON already contains most of this, but it is nested, lacks the
 /// round/attempt origin, and is rewritten wholesale on every run. A line-oriented
 /// file is what an analysis script wants to diff across runs.
 fn write_findings_jsonl(
@@ -1930,25 +1873,12 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "path": finding.path,
         "line_start": finding.line_start,
         "line_end": finding.line_end,
-        "facts": finding.facts,
         "confidence": finding.confidence,
         "message": finding.message,
         "message_sha256": crate::hash::sha256_hex(finding.message.as_bytes()),
         "suggestion": finding.suggestion,
         "evidence": finding.evidence,
     });
-    // The policy's verdict is present only when the run scored its findings. An
-    // exploration carries each one as it was reported: no priority, and nothing
-    // the policy would have added.
-    if finding.priority.is_some() {
-        if let Some(object) = record.as_object_mut() {
-            object.insert("priority".into(), json!(finding.priority));
-            object.insert("matched_rule".into(), json!(finding.matched_rule));
-            object.insert("reason".into(), json!(finding.reason));
-            object.insert("unverified".into(), json!(finding.unverified));
-            object.insert("facts_used".into(), json!(finding.facts_used));
-        }
-    }
     // The counter-check fields are only present when the pass ran, so a report
     // from `--refute off` is byte-identical to one from before the pass existed.
     if let Some(refutation) = &finding.refutation {
@@ -2000,24 +1930,13 @@ pub fn default_excludes() -> Vec<String> {
     .collect()
 }
 
-pub fn parse_fail_on(value: &str) -> Result<Vec<Priority>> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::parse)
-        .collect()
-}
-
 pub fn baseline_from_file(path: &Path) -> Result<Baseline> {
     let input = crate::validate::read_input(path)?;
     Ok(Baseline::from_input(&input))
 }
 
-pub fn empty_report(policy: &Policy) -> ScoredReport {
-    policy.score(&ReviewInput {
-        findings: Vec::new(),
-    })
+pub fn empty_report() -> ScoredReport {
+    ScoredReport::unscored(&[])
 }
 
 pub fn json_findings(findings: Vec<Finding>) -> Value {
@@ -2029,21 +1948,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fail_on_parser_accepts_priorities() {
-        assert_eq!(
-            parse_fail_on("P0, P1").unwrap(),
-            vec![Priority::P0, Priority::P1]
-        );
-    }
-
-    #[test]
     fn the_gateless_kernel_runs_in_the_exploration_phase() {
         let kernel = KernelOptions {
             repo: PathBuf::from("/tmp"),
             mode: ReviewMode::Repo,
             scope: None,
             extend_prompt: None,
-            policy_path: None,
             output_dir: PathBuf::from("/tmp"),
             include: Vec::new(),
             exclude: Vec::new(),
@@ -2065,7 +1975,6 @@ mod tests {
             scope: None,
             phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
-            policy_path: None,
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
@@ -2075,7 +1984,6 @@ mod tests {
             max_file_bytes: 200_000,
             context_lines: 30,
             strict: false,
-            fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
@@ -2129,17 +2037,7 @@ mod tests {
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,
-                "facts": {
-                    "failure_point": "persistence",
-                    "failure_effect": "silent_wrong_persisted",
-                    "data_class": "money",
-                    "blast_radius": "request",
-                    "exposure": "unknown",
-                    "test_covers_path": "unknown",
-                    "observability": "neither",
-                    "recoverability": "unknown"
-                },
-                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
                 "message": "commit failure is swallowed",
                 "suggestion": null,
                 "confidence": 0.9
@@ -2443,17 +2341,7 @@ mod tests {
                     "path": "payment.py",
                     "line_start": 2,
                     "line_end": 2,
-                    "facts": {
-                        "failure_point": "unknown",
-                        "failure_effect": "unknown",
-                        "data_class": "unknown",
-                        "blast_radius": "unknown",
-                        "exposure": "unknown",
-                        "test_covers_path": "unknown",
-                        "observability": "neither",
-                        "recoverability": "unknown"
-                    },
-                    "evidence": [{"path": "payment.py", "line": 2, "quote": "    return \"exit — crash\""}],
+                                        "evidence": [{"path": "payment.py", "line": 2, "quote": "    return \"exit — crash\""}],
                     "message": "context is erased",
                     "suggestion": null,
                     "confidence": 0.4
@@ -2489,7 +2377,7 @@ mod tests {
         assert_eq!(progress.status, "ok");
         assert_eq!(progress.findings, 1);
         assert!(progress.error.is_none());
-        assert!(output.path().join("findings.scored.json").is_file());
+        assert!(output.path().join("findings.json").is_file());
         // The provider's raw response is Thegan's to record now: a run points
         // `THEGAN_DEBUG_DIR` at a directory when it wants the transcript.
         assert!(output.path().join("run/attempt-1-payload.json").is_file());
@@ -2498,7 +2386,6 @@ mod tests {
             outcome.run.environment.requested_model,
             "deepseek/deepseek-v4.1-flash"
         );
-        assert!(outcome.run.environment.policy_sha256.starts_with("sha256:"));
         assert!(outcome.run.environment.repo_tree.is_some());
         assert!(outcome.run.environment.repo_head.is_some());
         assert!(outcome.run.environment.started_at.ends_with('Z'));
@@ -2527,7 +2414,10 @@ mod tests {
             "the finding record no longer carries a pattern"
         );
         assert_eq!(record["line_start"], 17);
-        assert_eq!(record["priority"], "P1");
+        assert!(
+            record.get("priority").is_none(),
+            "a finding no longer carries a priority"
+        );
         // The origin ties the finding back to the round and the accepted attempt.
         assert_eq!(record["attempt"], 1);
         assert_eq!(record["attempt_purpose"], "review");
@@ -2564,7 +2454,6 @@ mod tests {
             scope: None,
             phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
-            policy_path: None,
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
@@ -2574,7 +2463,6 @@ mod tests {
             max_file_bytes: 200_000,
             context_lines: 30,
             strict: false,
-            fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
@@ -2695,10 +2583,6 @@ mod tests {
         assert_eq!(
             plain.run.environment.schema_sha256,
             extended.run.environment.schema_sha256
-        );
-        assert_eq!(
-            plain.run.environment.policy_sha256,
-            extended.run.environment.policy_sha256
         );
     }
 

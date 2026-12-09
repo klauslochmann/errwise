@@ -20,10 +20,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::{
-    Agreement, BaselineStatus, Evidence, Facts, Finding, ReviewInput, ScoredReport,
-};
-use crate::policy::Policy;
+use crate::model::{Agreement, BaselineStatus, Evidence, Finding, ReviewInput, ScoredReport};
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
@@ -92,7 +89,6 @@ pub struct RunSummary {
     pub directory: String,
     pub status: String,
     pub findings: usize,
-    pub priorities: BTreeMap<String, usize>,
     pub blocking: bool,
     pub exit_code: i32,
     pub duration_ms: u128,
@@ -228,11 +224,11 @@ impl<'a> MultiReviewer<'a> {
     }
 
     pub async fn run(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
-        self.run_with(options, true).await
+        self.run_with(options).await
     }
 
-    /// The same union without the policy: no priority, no gate. The
-    /// exploration's entry point on the shared driver.
+    /// The union without a rule file. The exploration's entry point on the
+    /// shared driver; a review differs only by the rules it attaches.
     pub async fn run_unscored(
         &self,
         kernel: &crate::review::KernelOptions,
@@ -244,14 +240,10 @@ impl<'a> MultiReviewer<'a> {
             runs,
             dedup: dedup.clone(),
         };
-        self.run_with(&options, false).await
+        self.run_with(&options).await
     }
 
-    async fn run_with(
-        &self,
-        options: &MultiReviewOptions,
-        score: bool,
-    ) -> Result<MultiReviewOutcome> {
+    async fn run_with(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
         let started = Instant::now();
         let output = options.review.output_dir.clone();
         std::fs::create_dir_all(&output)
@@ -276,18 +268,14 @@ impl<'a> MultiReviewer<'a> {
                 started,
             )?;
             eprintln!("errwise: run {index}/{runs} started");
-            let run = Reviewer::new(self.provider)
-                .run_with(&run_options, score)
-                .await;
+            let run = Reviewer::new(self.provider).run_with(&run_options).await;
             match run {
                 Ok(outcome) => {
-                    let counts = outcome.report.counts();
                     summaries.push(RunSummary {
                         index,
                         directory: format!("run-{index}"),
                         status: outcome.run.status.clone(),
                         findings: outcome.report.findings.len(),
-                        priorities: priority_map(&outcome.report),
                         blocking: outcome.run.blocking,
                         exit_code: outcome.run.exit_code,
                         duration_ms: outcome.run.duration_ms,
@@ -297,12 +285,8 @@ impl<'a> MultiReviewer<'a> {
                         error: None,
                     });
                     eprintln!(
-                        "errwise: run {index}/{runs} complete: {} finding(s) (P0 {}, P1 {}, P2 {}, P3 {})",
-                        outcome.report.findings.len(),
-                        counts[0],
-                        counts[1],
-                        counts[2],
-                        counts[3]
+                        "errwise: run {index}/{runs} complete: {} finding(s)",
+                        outcome.report.findings.len()
                     );
                     outcomes.push(outcome);
                 }
@@ -314,7 +298,6 @@ impl<'a> MultiReviewer<'a> {
                         directory: format!("run-{index}"),
                         status: "error".into(),
                         findings: 0,
-                        priorities: BTreeMap::new(),
                         blocking: false,
                         exit_code: 2,
                         duration_ms: 0,
@@ -355,7 +338,6 @@ impl<'a> MultiReviewer<'a> {
         }
 
         let profile = options.review.scope.unwrap_or_default().profile();
-        let policy = Policy::load_profile(options.review.policy_path.as_deref(), &profile)?;
         let runs_total = outcomes.len();
         let (union_input, dedup_report, run_runs, agreement_runs) = build_union(
             self.dedup_provider,
@@ -367,11 +349,7 @@ impl<'a> MultiReviewer<'a> {
         )
         .await?;
 
-        let mut report = if score {
-            policy.score(&union_input)
-        } else {
-            ScoredReport::unscored(&policy.policy, &policy.version, &union_input.findings)
-        };
+        let mut report = ScoredReport::unscored(&union_input.findings);
         let baseline_diff = match &options.review.baseline_path {
             Some(path) if path.is_file() => {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
@@ -389,22 +367,6 @@ impl<'a> MultiReviewer<'a> {
         // cluster that could confirm a finding across runs. The gate is
         // disabled there rather than turning every finding into a hint.
         let gate_enabled = options.dedup.mode != DedupMode::Off;
-        if gate_enabled {
-            // After the baseline, so `advisory` sees the final baseline
-            // status: a finding the baseline already excludes never blocks for
-            // a quorum reason, so it must not be reported as a quorum hint.
-            annotate_agreement(
-                &mut report,
-                &agreement_runs,
-                runs_total,
-                &options.review.fail_on,
-                options.review.baseline_aware,
-            );
-        } else {
-            eprintln!(
-                "errwise: agreement gate disabled: --dedup off keeps every run's findings separate"
-            );
-        }
         // The counter-check runs on the union, once, and only on the findings
         // that would block. It runs after the agreement gate, so a finding
         // without a quorum is not a candidate. It needs a source and the
@@ -428,6 +390,35 @@ impl<'a> MultiReviewer<'a> {
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
+        // The rules gate the union exactly as they gate a single run: the union
+        // finding carries the rule the model named, and the anchor is looked for
+        // in the source the runs read.
+        if let Some(rules) = &options.review.rules {
+            for finding in &mut report.findings {
+                finding.gate = Some(rules.gate_for(
+                    finding.rule_id.as_deref(),
+                    &finding.path,
+                    finding.line_start,
+                    finding.line_end,
+                    source.as_ref(),
+                ));
+            }
+        }
+        if gate_enabled {
+            // After the baseline and the gate, so `advisory` sees the final
+            // blocking decision: a finding the baseline or the rules already
+            // exclude never blocks for a quorum reason.
+            annotate_agreement(
+                &mut report,
+                &agreement_runs,
+                runs_total,
+                options.review.baseline_aware,
+            );
+        } else {
+            eprintln!(
+                "errwise: agreement gate disabled: --dedup off keeps every run's findings separate"
+            );
+        }
         let first = &outcomes[0].run;
         let revision = revision_hash(
             &first.mode,
@@ -445,13 +436,12 @@ impl<'a> MultiReviewer<'a> {
             &files,
             options.review.strict,
             &revision,
-            &options.review.fail_on,
             options.review.baseline_aware,
             self.refute_provider.unwrap_or(self.provider),
             &output,
         )
         .await?;
-        let blocking = report.blocks(&options.review.fail_on, options.review.baseline_aware);
+        let blocking = report.blocks(options.review.baseline_aware);
         let exit_code = if blocking { 1 } else { 0 };
         let runs_failed = failures.len();
         let agreement = AgreementSummary {
@@ -468,9 +458,7 @@ impl<'a> MultiReviewer<'a> {
             blocking: report
                 .findings
                 .iter()
-                .filter(|finding| {
-                    finding.blocks(&options.review.fail_on, options.review.baseline_aware)
-                })
+                .filter(|finding| finding.blocks(options.review.baseline_aware))
                 .count(),
             advisory: report
                 .findings
@@ -494,7 +482,6 @@ impl<'a> MultiReviewer<'a> {
         // never mistaken for one and the same input.
         let input_fingerprint = super::fingerprint_input_tagged_for(
             &union_input,
-            &policy,
             "errwise-agentic-input-v3",
             profile.schema,
         )?;
@@ -529,7 +516,6 @@ impl<'a> MultiReviewer<'a> {
             baseline_diff.as_ref(),
             &run_runs,
             options.review.artefacts,
-            score,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -872,16 +858,6 @@ fn sort_entries(entries: &mut [UnionEntry]) {
     });
 }
 
-fn priority_map(report: &ScoredReport) -> BTreeMap<String, usize> {
-    let counts = report.counts();
-    BTreeMap::from([
-        ("P0".to_string(), counts[0]),
-        ("P1".to_string(), counts[1]),
-        ("P2".to_string(), counts[2]),
-        ("P3".to_string(), counts[3]),
-    ])
-}
-
 /// Findings sharing a path and (overlapping or near) line ranges.
 fn candidate_pairs(entries: &[UnionEntry], window: usize) -> Vec<(usize, usize)> {
     let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1019,7 +995,6 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
         path: representative.path.clone(),
         line_start,
         line_end,
-        facts: merge_facts(&ordered, entries),
         evidence: merge_evidence(&ordered, entries),
         message: representative.message.clone(),
         suggestion: ordered
@@ -1053,56 +1028,6 @@ fn merge_rule_id(
         .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
         .map(|(id, _)| (*id).to_string())
         .or_else(|| representative.rule_id.clone())
-}
-
-/// Majority vote per fact field. A tie resolves to `unknown`: the merged finding
-/// must not look more certain than its sources.
-fn merge_facts(ordered: &[usize], entries: &[UnionEntry]) -> Facts {
-    const FIELDS: [&str; 8] = [
-        "failure_point",
-        "failure_effect",
-        "data_class",
-        "blast_radius",
-        "exposure",
-        "test_covers_path",
-        "observability",
-        "recoverability",
-    ];
-    let values: Vec<Value> = ordered
-        .iter()
-        .map(|index| serde_json::to_value(&entries[*index].finding.facts).unwrap_or(Value::Null))
-        .collect();
-    let mut merged = serde_json::Map::new();
-    for field in FIELDS {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for value in &values {
-            let key = match value.get(field) {
-                Some(Value::Bool(true)) => "true".to_string(),
-                Some(Value::Bool(false)) => "false".to_string(),
-                Some(Value::String(text)) => text.clone(),
-                _ => continue,
-            };
-            *counts.entry(key).or_default() += 1;
-        }
-        let best = counts.values().copied().max().unwrap_or(0);
-        let mut winners: Vec<&String> = counts
-            .iter()
-            .filter(|(_, count)| **count == best)
-            .map(|(key, _)| key)
-            .collect();
-        winners.sort();
-        // A majority wins; a tie resolves to `unknown`, never to one of the
-        // tied values: a merged finding must not look more certain than its
-        // sources, and a tie is exactly the case where the sources disagree.
-        let chosen = if winners.len() == 1 {
-            winners[0].clone()
-        } else {
-            "unknown".to_string()
-        };
-        merged.insert(field.to_string(), Value::String(chosen));
-    }
-    serde_json::from_value(Value::Object(merged))
-        .unwrap_or_else(|_| entries[ordered[0]].finding.facts.clone())
 }
 
 /// Union of the evidence, deduplicated and ordered.
@@ -1202,7 +1127,6 @@ fn annotate_agreement(
     report: &mut ScoredReport,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     runs_total: usize,
-    fail_on: &[crate::model::Priority],
     baseline_aware: bool,
 ) {
     let required = runs_total / 2 + 1;
@@ -1222,7 +1146,7 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            advisory: finding.priority.is_some_and(|p| fail_on.contains(&p))
+            advisory: finding.gate.as_ref().is_some_and(|gate| gate.blocks())
                 && baseline_blocks
                 && !quorum,
         });
@@ -1473,16 +1397,10 @@ fn write_union_artifacts(
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     artefacts: crate::review::ArtefactMode,
-    score: bool,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
     write_json(&output.join("findings.union.json"), union)?;
-    let report_file = if score {
-        "findings.scored.json"
-    } else {
-        "findings.reported.json"
-    };
-    write_json(&output.join(report_file), report)?;
+    write_json(&output.join("findings.json"), report)?;
     write_json(&output.join("run.json"), run)?;
     let mut jsonl = String::new();
     for finding in &report.findings {
@@ -1628,40 +1546,17 @@ impl DedupReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{
-        BlastRadius, DataClass, Exposure, FailureEffect, FailurePoint, Observability, PatternId,
-        Recoverability, TestCoverage,
-    };
+    use crate::model::PatternId;
     use crate::providers::{Completion, ProviderError};
     use crate::review::{ReviewMode, SamplingOptions};
 
-    fn facts(effect: FailureEffect, exposure: Exposure, test: TestCoverage) -> Facts {
-        Facts {
-            failure_point: FailurePoint::Persistence,
-            failure_effect: effect,
-            data_class: DataClass::Money,
-            blast_radius: BlastRadius::Request,
-            exposure,
-            test_covers_path: test,
-            observability: Observability::Neither,
-            recoverability: Recoverability::Unknown,
-        }
-    }
-
-    fn finding(
-        pattern: PatternId,
-        start: usize,
-        end: usize,
-        message: &str,
-        facts: Facts,
-    ) -> Finding {
+    fn finding(pattern: PatternId, start: usize, end: usize, message: &str) -> Finding {
         Finding {
             pattern_id: Some(pattern),
             rule_id: None,
             path: "payment.py".into(),
             line_start: start,
             line_end: end,
-            facts,
             evidence: vec![Evidence {
                 path: "payment.py".into(),
                 line: end,
@@ -1683,65 +1578,13 @@ mod tests {
     #[test]
     fn candidate_pairs_need_the_same_path_and_a_near_range_or_pattern() {
         let mut entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
             // same file, 2 lines later, different pattern: still a candidate
-            entry(
-                finding(
-                    PatternId::EH01,
-                    21,
-                    22,
-                    "b",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH01, 21, 22, "b"), 2),
             // same file, far away, different pattern: not a candidate
-            entry(
-                finding(
-                    PatternId::EH05,
-                    400,
-                    405,
-                    "c",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                3,
-            ),
+            entry(finding(PatternId::EH05, 400, 405, "c"), 3),
             // same pattern, far away: a candidate anyway
-            entry(
-                finding(
-                    PatternId::EH02,
-                    900,
-                    901,
-                    "d",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                4,
-            ),
+            entry(finding(PatternId::EH02, 900, 901, "d"), 4),
         ];
         let pairs = candidate_pairs(&entries, DEFAULT_DEDUP_WINDOW);
         assert!(pairs.contains(&(0, 1)));
@@ -1757,151 +1600,22 @@ mod tests {
     }
 
     #[test]
-    fn merge_takes_the_modal_range_and_the_majority_facts() {
-        let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "swallowed",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::InternalAuthenticated,
-                        TestCoverage::False,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "swallowed commit",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::InternalAuthenticated,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    18,
-                    19,
-                    "commit ignored",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::ExternalUntrusted,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                3,
-            ),
-        ];
-        let clusters = vec![None, Some(0), Some(0)];
-        let merged = merge_clusters(&entries, &clusters);
-        assert_eq!(merged.len(), 1);
-        let merged = &merged[0];
-        // 17-19 was reported twice, 18-19 once.
-        assert_eq!((merged.line_start, merged.line_end), (17, 19));
-        assert_eq!(
-            merged.facts.failure_effect,
-            FailureEffect::SilentWrongPersisted
-        );
-        assert_eq!(merged.facts.exposure, Exposure::InternalAuthenticated);
-        // test_covers_path is 1x false and 2x unknown: unknown wins on majority.
-        assert_eq!(merged.facts.test_covers_path, TestCoverage::Unknown);
-        // Evidence is the union, deduplicated: all three shared the same quote.
-        assert_eq!(merged.evidence.len(), 1);
-    }
-
-    #[test]
     fn a_tied_fact_resolves_to_unknown_not_to_a_confident_value() {
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::ExternalUntrusted,
-                        TestCoverage::False,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "b",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::InternalAuthenticated,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "b"), 2),
         ];
         let merged = merge_clusters(&entries, &[None, Some(0)]);
-        // 1:1 tie: the merged finding must not claim a definite exposure.
-        assert_eq!(merged[0].facts.exposure, Exposure::Unknown);
+        assert_eq!(merged.len(), 1);
     }
 
     #[test]
     fn exact_dedup_merges_only_identical_fingerprints() {
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a reworded",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "a reworded"), 2),
             // same defect, drifted range: not merged under exact keys
-            entry(
-                finding(
-                    PatternId::EH02,
-                    18,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                3,
-            ),
+            entry(finding(PatternId::EH02, 18, 19, "a"), 3),
         ];
         let clusters = exact_clusters(&entries);
         assert_eq!(clusters, vec![None, Some(0), None]);
@@ -1911,48 +1625,9 @@ mod tests {
     #[test]
     fn run_indexes_union_the_runs_that_reported_a_cluster() {
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                3,
-            ),
-            entry(
-                finding(
-                    PatternId::EH05,
-                    40,
-                    41,
-                    "b",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 3),
+            entry(finding(PatternId::EH05, 40, 41, "b"), 2),
         ];
         let clusters = vec![None, Some(0), None];
         let indexes = run_indexes(&entries, &clusters);
@@ -1998,28 +1673,8 @@ mod tests {
 
     #[test]
     fn the_cache_key_is_order_independent() {
-        let a = finding(
-            PatternId::EH02,
-            17,
-            19,
-            "a",
-            facts(
-                FailureEffect::SilentWrongPersisted,
-                Exposure::Unknown,
-                TestCoverage::Unknown,
-            ),
-        );
-        let b = finding(
-            PatternId::EH02,
-            17,
-            19,
-            "b",
-            facts(
-                FailureEffect::SilentWrongPersisted,
-                Exposure::Unknown,
-                TestCoverage::Unknown,
-            ),
-        );
+        let a = finding(PatternId::EH02, 17, 19, "a");
+        let b = finding(PatternId::EH02, 17, 19, "b");
         assert_eq!(pair_cache_key(&a, &b), pair_cache_key(&b, &a));
         assert_ne!(pair_cache_key(&a, &b), pair_cache_key(&a, &a));
     }
@@ -2034,48 +1689,9 @@ mod tests {
     #[test]
     fn identical_findings_across_runs_collapse_to_one() {
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                3,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 2),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 3),
         ];
         let clusters = components(entries.len(), &[(0, 1), (1, 2)]);
         let merged = merge_clusters(&entries, &clusters);
@@ -2089,34 +1705,8 @@ mod tests {
     #[test]
     fn adjudication_prompt_names_every_pair_and_shows_no_severity() {
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "swallowed commit",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    20,
-                    21,
-                    "ignored insert",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "swallowed commit"), 1),
+            entry(finding(PatternId::EH02, 20, 21, "ignored insert"), 2),
         ];
         let prompt = adjudication_prompt(&entries, &[(0, 1)]);
         assert!(prompt.contains("Pair p000"));
@@ -2410,21 +2000,11 @@ mod tests {
 
     fn payload_in(path: &str, start: usize, end: usize, message: &str, quote: &str) -> Value {
         json!({"findings": [{
-            "rule_id": null,
+            "rule_id": "R1",
             "path": path,
             "line_start": start,
             "line_end": end,
-            "facts": {
-                "failure_point": "persistence",
-                "failure_effect": "silent_wrong_persisted",
-                "data_class": "money",
-                "blast_radius": "request",
-                "exposure": "unknown",
-                "test_covers_path": "unknown",
-                "observability": "neither",
-                "recoverability": "unknown"
-            },
-            "evidence": [{"path": path, "line": end, "quote": quote}],
+                        "evidence": [{"path": path, "line": end, "quote": quote}],
             "message": message,
             "suggestion": null,
             "confidence": 0.9
@@ -2473,17 +2053,15 @@ mod tests {
                 scope: None,
                 phase: crate::scope::PromptPhase::Review,
                 extend_prompt: None,
-                policy_path: None,
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
-                rules: None,
+                rules: Some(blocking_rules()),
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
                 max_file_bytes: 200_000,
                 context_lines: 30,
                 strict: false,
-                fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
                 baseline_aware: false,
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
@@ -3209,34 +2787,8 @@ mod tests {
         // Two runs report the exact same anchor: the union must contain it once
         // even without any model call, and the run count must be 2.
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 2),
         ];
         let clusters = exact_clusters(&entries);
         assert_eq!(clusters, vec![None, Some(0)]);
@@ -3250,34 +2802,8 @@ mod tests {
         // sets must be unioned, not overwritten, or agreement would hang on the
         // order the runs happened to finish.
         let entries = vec![
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                1,
-            ),
-            entry(
-                finding(
-                    PatternId::EH02,
-                    17,
-                    19,
-                    "a",
-                    facts(
-                        FailureEffect::SilentWrongPersisted,
-                        Exposure::Unknown,
-                        TestCoverage::Unknown,
-                    ),
-                ),
-                2,
-            ),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 1),
+            entry(finding(PatternId::EH02, 17, 19, "a"), 2),
         ];
         let clusters = vec![None, None];
         let runs = merged_runs(&entries, &clusters);
@@ -3288,6 +2814,12 @@ mod tests {
 
     fn finding_of(payload: Value) -> Value {
         payload["findings"][0].clone()
+    }
+
+    fn blocking_rules() -> crate::rules::LoadedRules {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rules/error-handling.yaml");
+        crate::rules::LoadedRules::load(&path, crate::scope::ReviewScope::ErrorHandling).unwrap()
     }
 
     fn by_anchor<'a>(
@@ -3302,21 +2834,33 @@ mod tests {
             .unwrap_or_else(|| panic!("no finding for {path}:{line_start}"))
     }
 
+    fn blocking_gate() -> crate::model::Gate {
+        crate::model::Gate {
+            rule_id: Some("er-r01".into()),
+            disposition: crate::rules::Disposition::Blocking,
+            anchor: crate::model::Anchor {
+                hint: Some("pass".into()),
+                line: Some(19),
+                matched: true,
+                reason: None,
+            },
+        }
+    }
+
     #[test]
     fn the_agreement_gate_is_a_strict_majority() {
-        let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
         let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
-        let fail_on = [crate::model::Priority::P0, crate::model::Priority::P1];
-
-        // A single run or a re-scoring pass leaves agreement unset; the finding
-        // then blocks on priority alone, as before the gate existed.
-        let mut report = policy.score(&input);
+        let mut report = ScoredReport::unscored(&input.findings);
+        // A rule decides what blocks; without an agreement record the finding
+        // blocks on the rule alone, as before the agreement gate existed.
+        report.findings[0].gate = Some(blocking_gate());
         assert!(report.findings[0].agreement.is_none());
+        assert!(report.blocks(false));
 
         // 2 of 4 is not a majority: the finding is a hint, not a block.
         let fingerprint = report.findings[0].fingerprint.clone();
         let runs = BTreeMap::from([(fingerprint.clone(), BTreeSet::from([1, 2]))]);
-        annotate_agreement(&mut report, &runs, 4, &fail_on, false);
+        annotate_agreement(&mut report, &runs, 4, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert_eq!(
             (
@@ -3328,35 +2872,33 @@ mod tests {
         );
         assert!(!agreement.quorum);
         assert!(agreement.advisory);
-        assert!(!report.blocks(&fail_on, false));
+        assert!(!report.blocks(false));
 
         // 3 of 4 is: the finding blocks.
         let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2, 3]))]);
-        annotate_agreement(&mut report, &runs, 4, &fail_on, false);
+        annotate_agreement(&mut report, &runs, 4, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(agreement.quorum);
         assert!(!agreement.advisory);
-        assert!(report.blocks(&fail_on, false));
+        assert!(report.blocks(false));
     }
 
     #[test]
     fn a_baseline_excluded_finding_is_not_a_quorum_hint() {
-        let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
         let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
-        let fail_on = [crate::model::Priority::P0, crate::model::Priority::P1];
-
-        let mut report = policy.score(&input);
+        let mut report = ScoredReport::unscored(&input.findings);
+        report.findings[0].gate = Some(blocking_gate());
         let fingerprint = report.findings[0].fingerprint.clone();
         report.findings[0].baseline_status = BaselineStatus::Known;
         // 2 of 4: no quorum, but the baseline already excludes the finding, so
         // the baseline, not the quorum, is why it does not block. It must not
         // be reported as a quorum hint.
         let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2]))]);
-        annotate_agreement(&mut report, &runs, 4, &fail_on, true);
+        annotate_agreement(&mut report, &runs, 4, true);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(!agreement.quorum);
         assert!(!agreement.advisory);
-        assert!(!report.blocks(&fail_on, true));
+        assert!(!report.blocks(true));
     }
 
     #[tokio::test]
@@ -3367,13 +2909,9 @@ mod tests {
         let y = finding_of(payload_in("ledger.py", 3, 5, "swallowed commit", "pass"));
         // A third defect, far enough from X in a different pattern that only
         // the adjudication keeps them apart.
-        let z = finding_of(payload_in(
-            "payment.py",
-            23,
-            28,
-            "silent default",
-            "return 1000",
-        ));
+        let mut z_finding = payload_in("payment.py", 23, 28, "silent default", "return 1000");
+        z_finding["findings"][0]["rule_id"] = serde_json::json!("R2");
+        let z = finding_of(z_finding);
         let provider = ScriptedProvider::new(
             vec![
                 json!({"findings": [x.clone(), y.clone()]}),

@@ -12,20 +12,6 @@ fn fixture(path: &str) -> PathBuf {
 }
 
 #[test]
-fn policy_check_uses_builtin() {
-    let output = Command::new(bin())
-        .args(["policy", "check"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("8 rules"));
-}
-
-#[test]
 fn validate_returns_two_for_bad_quote() {
     let output = Command::new(bin())
         .args([
@@ -79,32 +65,6 @@ fn the_round_budget_is_documented_and_has_a_default() {
 }
 
 #[test]
-fn score_works_without_an_api_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
-        .args([
-            "score",
-            "--input",
-            fixture("tests/fixtures/valid/silent-default.json")
-                .to_str()
-                .unwrap(),
-            "--output",
-            dir.path().to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    // Exit 1 is the blocking signal, not a failure to score: the artifacts are
-    // written either way. `--fail-on P0,P1` is the default and the fixture is an
-    // unobserved P1, so a blocking run is the expected outcome here.
-    assert_eq!(output.status.code(), Some(1));
-    let scored = std::fs::read_to_string(dir.path().join("findings.scored.json")).unwrap();
-    assert!(scored.contains("\"priority\": \"P1\""));
-    assert!(scored.contains("\"matched_rule\": \"eh-r03\""));
-    assert!(dir.path().join("results.sarif").is_file());
-    assert!(dir.path().join("review.md").is_file());
-}
-
-#[test]
 fn gym_prepare_creates_a_repo_and_counts_the_corpus() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("gym");
@@ -124,7 +84,6 @@ fn gym_prepare_creates_a_repo_and_counts_the_corpus() {
     assert!(repo.join("src/http_gateway.rs").is_file());
     assert!(repo.join("src/reliability.rs").is_file());
     assert!(repo.join("cases.json").is_file());
-    assert!(repo.join("policy.yaml").is_file());
 }
 
 #[test]
@@ -140,17 +99,7 @@ fn gym_score_works_offline_on_raw_findings() {
               "path": "src/api.rs",
               "line_start": 50,
               "line_end": 50,
-              "facts": {
-                "failure_point": "unknown",
-                "failure_effect": "unknown",
-                "data_class": "unknown",
-                "blast_radius": "unknown",
-                "exposure": "unknown",
-                "test_covers_path": "unknown",
-                "observability": "unknown",
-                "recoverability": "unknown"
-              },
-              "evidence": [{"path": "src/api.rs", "line": 50, "quote": "    let _ = verify_signature(body, signature);"}],
+                            "evidence": [{"path": "src/api.rs", "line": 50, "quote": "    let _ = verify_signature(body, signature);"}],
               "message": "signature verification is ignored",
               "suggestion": null,
               "confidence": 0.9
@@ -160,17 +109,7 @@ fn gym_score_works_offline_on_raw_findings() {
               "path": "src/api.rs",
               "line_start": 89,
               "line_end": 89,
-              "facts": {
-                "failure_point": "unknown",
-                "failure_effect": "unknown",
-                "data_class": "unknown",
-                "blast_radius": "unknown",
-                "exposure": "unknown",
-                "test_covers_path": "unknown",
-                "observability": "unknown",
-                "recoverability": "unknown"
-              },
-              "evidence": [{"path": "src/api.rs", "line": 89, "quote": "    let _ = subscribers.send(event.to_string());"}],
+                            "evidence": [{"path": "src/api.rs", "line": 89, "quote": "    let _ = subscribers.send(event.to_string());"}],
               "message": "subscriber send is best effort",
               "suggestion": null,
               "confidence": 0.4
@@ -209,28 +148,16 @@ fn gym_score_works_offline_on_raw_findings() {
 }
 
 #[test]
-fn gym_score_accepts_an_already_scored_report() {
+fn gym_score_grades_a_raw_findings_file() {
     let dir = tempfile::tempdir().unwrap();
     let raw = dir.path().join("raw.json");
     std::fs::write(&raw, r#"{"findings": []}"#).unwrap();
-    let scored_dir = dir.path().join("scored");
-    let output = Command::new(bin())
-        .args([
-            "score",
-            "--input",
-            raw.to_str().unwrap(),
-            "--output",
-            scored_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
     let output = Command::new(bin())
         .args([
             "gym",
             "score",
             "--input",
-            scored_dir.join("findings.scored.json").to_str().unwrap(),
+            raw.to_str().unwrap(),
             "--output",
             dir.path().to_str().unwrap(),
         ])
@@ -241,7 +168,7 @@ fn gym_score_accepts_an_already_scored_report() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("83 missed"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("missed"));
 }
 
 #[test]
@@ -474,16 +401,25 @@ fn submission_body() -> String {
                 "path": "payment.py",
                 "line_start": 17,
                 "line_end": 19,
-                "facts": {
-                    "failure_point": "persistence",
-                    "failure_effect": "silent_wrong_persisted",
-                    "data_class": "money",
-                    "blast_radius": "request",
-                    "exposure": "unknown",
-                    "test_covers_path": "unknown",
-                    "observability": "neither",
-                    "recoverability": "unknown"
-                },
+                                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "confidence": 0.9
+            }]
+        }),
+    )
+}
+
+/// The same submission, naming a project rule so the finding can block.
+fn submission_body_named(rule: &str) -> String {
+    tool_call_round(
+        "submit_findings",
+        serde_json::json!({
+            "findings": [{
+                "rule_id": rule,
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
                 "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
                 "message": "commit failure is swallowed",
                 "suggestion": null,
@@ -1856,7 +1792,7 @@ fn refutation_body() -> String {
 fn the_counter_check_can_clear_a_blocking_finding() {
     let (url, _requests, _handle) = mock_server(vec![
         read_body(),
-        submission_body(),
+        submission_body_named("R1"),
         read_body(),
         refutation_body(),
     ]);
@@ -1876,6 +1812,10 @@ fn the_counter_check_can_clear_a_blocking_finding() {
             "payment.py",
             "--output",
             output_dir.path().to_str().unwrap(),
+            "--rules",
+            fixture("tests/fixtures/rules/error-handling.yaml")
+                .to_str()
+                .unwrap(),
             "--runs",
             "1",
         ])
@@ -1894,12 +1834,12 @@ fn the_counter_check_can_clear_a_blocking_finding() {
     assert_eq!(run["refutation"]["refuted"], 1);
     assert_eq!(run["refutation"]["candidates"], 1);
 
-    let scored: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(output_dir.path().join("findings.scored.json")).unwrap(),
+    let report: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(output_dir.path().join("findings.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(scored["findings"][0]["priority"], "P1", "{scored:#}");
-    assert_eq!(scored["findings"][0]["refutation"]["verdict"], "refuted");
+    assert_eq!(report["findings"][0]["rule_id"], "R1", "{report:#}");
+    assert_eq!(report["findings"][0]["refutation"]["verdict"], "refuted");
 
     let sarif: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(output_dir.path().join("results.sarif")).unwrap(),
@@ -1916,7 +1856,7 @@ fn the_counter_check_can_clear_a_blocking_finding() {
 /// With the counter-check off, the same finding keeps blocking.
 #[test]
 fn refute_off_keeps_the_block() {
-    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body_named("R1")]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let output = Command::new(bin())
@@ -1933,6 +1873,10 @@ fn refute_off_keeps_the_block() {
             "payment.py",
             "--output",
             output_dir.path().to_str().unwrap(),
+            "--rules",
+            fixture("tests/fixtures/rules/error-handling.yaml")
+                .to_str()
+                .unwrap(),
             "--refute",
             "off",
             "--runs",

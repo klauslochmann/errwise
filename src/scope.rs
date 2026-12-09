@@ -40,10 +40,6 @@ pub const ERROR_HANDLING_SCHEMA: &str = include_str!("../schemas/findings.schema
 pub const RELIABILITY_SCHEMA: &str = include_str!("../schemas/findings-reliability.schema.json");
 pub const ALL_SCHEMA: &str = include_str!("../schemas/findings-all.schema.json");
 
-pub const ERROR_HANDLING_POLICY: &str = include_str!("../policies/default.yaml");
-pub const RELIABILITY_POLICY: &str = include_str!("../policies/reliability.yaml");
-pub const ALL_POLICY: &str = include_str!("../policies/all.yaml");
-
 const EH_PATTERNS: &[PatternId] = &[
     PatternId::EH01,
     PatternId::EH02,
@@ -129,7 +125,6 @@ impl ReviewScope {
                 exploration_prompt_id: "exploration-error-handling-v1",
                 exploration_prompt: EXPLORATION_ERROR_HANDLING_PROMPT,
                 schema: ERROR_HANDLING_SCHEMA,
-                policy: ERROR_HANDLING_POLICY,
                 patterns: EH_PATTERNS,
             },
             Self::Reliability => ReviewProfile {
@@ -139,7 +134,6 @@ impl ReviewScope {
                 exploration_prompt_id: "exploration-reliability-v1",
                 exploration_prompt: EXPLORATION_RELIABILITY_PROMPT,
                 schema: RELIABILITY_SCHEMA,
-                policy: RELIABILITY_POLICY,
                 patterns: RE_PATTERNS,
             },
             Self::All => ReviewProfile {
@@ -149,7 +143,6 @@ impl ReviewScope {
                 exploration_prompt_id: "exploration-all-v1",
                 exploration_prompt: EXPLORATION_ALL_PROMPT,
                 schema: ALL_SCHEMA,
-                policy: ALL_POLICY,
                 patterns: ALL_PATTERNS,
             },
         }
@@ -164,7 +157,7 @@ impl ReviewScope {
 ///
 /// The phase selects the system prompt, and nothing else: an exploration
 /// records what was seen and never gates, a review applies the rule file and
-/// gates. Both phases share the scope's schema, policy and pattern set, so the
+/// gates. Both phases share the scope's schema and pattern set, so the
 /// two prompts of a scope are the only thing that differs between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PromptPhase {
@@ -184,7 +177,6 @@ pub struct ReviewProfile {
     pub exploration_prompt_id: &'static str,
     pub exploration_prompt: &'static str,
     pub schema: &'static str,
-    pub policy: &'static str,
     pub patterns: &'static [PatternId],
 }
 
@@ -327,8 +319,6 @@ mod tests {
         assert!(profile.prompt.contains("a swallowed error"));
         assert!(!profile.prompt.contains("read-only retry"));
         assert!(!profile.schema.contains("pattern_id"));
-        assert!(profile.policy.contains("version: 0.2.0"));
-        assert!(!profile.policy.contains("RE13"));
         assert_eq!(profile.patterns.len(), 12);
     }
 
@@ -366,8 +356,6 @@ mod tests {
         assert!(profile.prompt.contains("read-only retry"));
         assert!(!profile.prompt.contains("a swallowed error"));
         assert!(!profile.schema.contains("pattern_id"));
-        assert!(profile.policy.contains("policy: reliability"));
-        assert!(!profile.policy.contains("pattern_id: [EH"));
         assert_eq!(profile.patterns.len(), 4);
     }
 
@@ -379,9 +367,6 @@ mod tests {
             assert!(profile.prompt.contains(needle), "prompt lacks {needle}");
         }
         assert!(!profile.schema.contains("pattern_id"));
-        assert!(profile
-            .policy
-            .contains("policy: error-handling-and-reliability"));
         assert_eq!(profile.patterns.len(), 16);
     }
 
