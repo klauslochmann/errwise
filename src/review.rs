@@ -2519,9 +2519,12 @@ mod tests {
         /// The review runs on Thegan's loop, which owns its own provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(
-                std::sync::Arc::new(self.clone()),
-            ))
+            Some(
+                thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                    // The script answers a fixed number of rounds; a retry it
+                    // did not expect would run it dry.
+                    .with_retries(0, 0),
+            )
         }
 
         fn name(&self) -> &'static str {

@@ -1911,9 +1911,12 @@ mod tests {
         /// The review runs on Thegan's loop, which owns its provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(
-                std::sync::Arc::new(self.clone()),
-            ))
+            Some(
+                thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                    // The script answers a fixed number of rounds; a retry it
+                    // did not expect would run it dry.
+                    .with_retries(0, 0),
+            )
         }
 
         async fn submit_contract(
@@ -2273,9 +2276,10 @@ mod tests {
             /// The review runs on Thegan's loop, so the failure is injected
             /// there: the wrapper is the transport, and it counts the calls.
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                Some(thegan::agent::Provider::with_transport(
-                    std::sync::Arc::new(self.clone()),
-                ))
+                Some(
+                    thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                        .with_retries(0, 0),
+                )
             }
         }
 
@@ -2326,9 +2330,10 @@ mod tests {
                     *calls
                 };
                 // The third call is the second run's first: one read and one
-                // submission per run, so this kills run 2. Thegan retries a
-                // transport failure once, so the fourth call fails too.
-                if (3..=4).contains(&call) {
+                // submission per run, so this kills run 2. The harness pins the
+                // retry policy to zero, so one failed call is enough — which is
+                // what lets run 3 (the fourth call) survive.
+                if call == 3 {
                     // The shape a provider reports an HTTP failure in.
                     return Err("openrouter 500: upstream exploded".into());
                 }
@@ -2410,9 +2415,10 @@ mod tests {
             /// The adjudication runs on Thegan's loop now, so the refusal has to
             /// happen in the transport: this wrapper is the transport.
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                Some(thegan::agent::Provider::with_transport(
-                    std::sync::Arc::new(self.clone()),
-                ))
+                Some(
+                    thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                        .with_retries(0, 0),
+                )
             }
         }
 
@@ -2632,9 +2638,10 @@ mod tests {
             }
 
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                Some(thegan::agent::Provider::with_transport(
-                    std::sync::Arc::new(self.clone()),
-                ))
+                Some(
+                    thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                        .with_retries(0, 0),
+                )
             }
         }
 

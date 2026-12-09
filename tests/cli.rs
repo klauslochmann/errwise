@@ -7,13 +7,28 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_errwise"))
 }
 
+/// The binary under test, with the retry policy pinned.
+///
+/// A run retries a transient provider failure up to five times with an
+/// exponential backoff. A test that ends a stream abruptly is exactly that kind
+/// of failure, so the retries are real here — and with the real one-second base
+/// they would cost half a minute each. Pin the count so the path is exercised
+/// and the base so it is not waited out.
+fn errwise() -> Command {
+    let mut command = Command::new(bin());
+    command
+        .env("THEGAN_RETRIES", "5")
+        .env("THEGAN_RETRY_BASE_MS", "1");
+    command
+}
+
 fn fixture(path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path)
 }
 
 #[test]
 fn validate_returns_two_for_bad_quote() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "validate",
             "--input",
@@ -31,7 +46,7 @@ fn validate_returns_two_for_bad_quote() {
 
 #[test]
 fn validate_accepts_good_evidence() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "validate",
             "--input",
@@ -52,7 +67,7 @@ fn validate_accepts_good_evidence() {
 
 #[test]
 fn the_round_budget_is_documented_and_has_a_default() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args(["review", "repo", "--help"])
         .output()
         .unwrap();
@@ -68,7 +83,7 @@ fn the_round_budget_is_documented_and_has_a_default() {
 fn gym_prepare_creates_a_repo_and_counts_the_corpus() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("gym");
-    let output = Command::new(bin())
+    let output = errwise()
         .args(["gym", "prepare", "--repo-dir", repo.to_str().unwrap()])
         .output()
         .unwrap();
@@ -118,7 +133,7 @@ fn gym_score_works_offline_on_raw_findings() {
         }"#,
     )
     .unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "gym",
             "score",
@@ -152,7 +167,7 @@ fn gym_score_grades_a_raw_findings_file() {
     let dir = tempfile::tempdir().unwrap();
     let raw = dir.path().join("raw.json");
     std::fs::write(&raw, r#"{"findings": []}"#).unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "gym",
             "score",
@@ -173,10 +188,7 @@ fn gym_score_grades_a_raw_findings_file() {
 
 #[test]
 fn gym_help_lists_the_three_subcommands() {
-    let output = Command::new(bin())
-        .args(["gym", "--help"])
-        .output()
-        .unwrap();
+    let output = errwise().args(["gym", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("prepare"));
     assert!(help.contains("run"));
@@ -471,7 +483,7 @@ fn endpoint_override_and_extra_headers_reach_the_provider() {
     let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -535,7 +547,7 @@ fn the_prompt_extension_reaches_the_provider_in_the_system_message() {
     )
     .unwrap();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -598,7 +610,7 @@ fn the_caller_rule_reaches_the_provider_in_the_system_message() {
     let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let _ = Command::new(bin())
+    let _ = errwise()
         .args([
             "review",
             "repo",
@@ -662,7 +674,7 @@ fn an_authorization_header_from_the_environment_replaces_the_bearer_token() {
     let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let _ = Command::new(bin())
+    let _ = errwise()
         .args([
             "review",
             "repo",
@@ -700,7 +712,7 @@ fn an_authorization_header_from_the_environment_replaces_the_bearer_token() {
 fn a_malformed_header_value_fails_before_any_request() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -730,7 +742,7 @@ fn a_malformed_header_value_fails_before_any_request() {
 fn a_broken_endpoint_override_fails_before_any_request() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -762,7 +774,7 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
     let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let _ = Command::new(bin())
+    let _ = errwise()
         .args([
             "review",
             "repo",
@@ -799,7 +811,7 @@ fn the_run_record_names_the_reasoning_effort_it_used() {
     let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let _ = Command::new(bin())
+    let _ = errwise()
         .args([
             "review",
             "repo",
@@ -828,7 +840,7 @@ fn an_invented_reasoning_effort_fails_before_any_request() {
     // Not a provider rejection in the middle of a run, but a configuration
     // error at exit code 2, with the ladder in the message.
     let output_dir = tempfile::tempdir().unwrap();
-    let matrix = Command::new(bin())
+    let matrix = errwise()
         .args([
             "review",
             "repo",
@@ -857,7 +869,7 @@ fn the_openai_effort_variable_on_an_openrouter_run_stops_before_the_request() {
     // otherwise be dropped in silence and the run would look pinned while it
     // ran at the provider default.
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -898,7 +910,7 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     ]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -955,7 +967,7 @@ fn a_404_that_is_not_a_parameter_filter_refusal_is_not_retried() {
             .to_string(),
     )]);
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1001,7 +1013,7 @@ fn the_openrouter_effort_reaches_the_request_as_a_reasoning_object() {
     let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let _ = Command::new(bin())
+    let _ = errwise()
         .args([
             "review",
             "repo",
@@ -1165,7 +1177,7 @@ fn health_reports_a_successful_probe() {
 
 #[test]
 fn health_reports_a_missing_key_before_any_request() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "health",
             "--provider",
@@ -1203,7 +1215,7 @@ fn health_never_prints_the_api_key() {
         "tool_calls",
         serde_json::json!({"ok": true, "answer": "errwise"}),
     )]);
-    let output = Command::new(bin())
+    let output = errwise()
         .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
         .env("ERRWISE_ENDPOINT_OPENAI", &url)
         .env("OPENAI_API_KEY", "sk-probe-secret-value")
@@ -1236,7 +1248,7 @@ fn health_classifies_an_unauthorized_endpoint() {
         }
     })
     .to_string();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "health",
             "--provider",
@@ -1330,7 +1342,7 @@ fn health_reports_a_body_that_is_not_a_chat_response() {
 
 #[test]
 fn health_fails_before_the_request_when_the_endpoint_is_not_a_url() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args(["health", "--provider", "openai", "--model", "gpt-5.1"])
         .env("ERRWISE_ENDPOINT_OPENAI", "not-a-url")
         .env("OPENAI_API_KEY", "test-key")
@@ -1344,7 +1356,7 @@ fn health_fails_before_the_request_when_the_endpoint_is_not_a_url() {
 
 #[test]
 fn health_refuses_an_empty_endpoint_variable() {
-    let output = Command::new(bin())
+    let output = errwise()
         .args(["health", "--provider", "openrouter", "--model", "m"])
         .env("ERRWISE_ENDPOINT", "")
         .env("OPENROUTER_API_KEY", "test-key")
@@ -1412,7 +1424,7 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
     let output_path = output_dir.path().to_string_lossy().to_string();
     let url = server.url.clone();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(bin())
+        errwise()
             .args([
                 "review",
                 "repo",
@@ -1482,7 +1494,7 @@ fn the_debug_dump_records_the_request_and_never_the_key() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1549,7 +1561,7 @@ fn the_debug_dump_is_silent_when_the_variable_is_unset() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1591,7 +1603,7 @@ fn a_rejected_request_is_dumped_with_its_error_body() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1653,7 +1665,7 @@ fn a_missing_prompt_extension_fails_before_any_request() {
     run_git(&["commit", "-q", "-m", "fixture"]);
 
     let missing = repo.path().join("no-such-rules.md");
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1709,7 +1721,7 @@ fn an_empty_prompt_extension_is_refused() {
     // Whitespace only: a no-op extension is a mistake, not a silent success.
     let empty = repo.path().join("rules.md");
     std::fs::write(&empty, "  \n\n\t").unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1802,7 +1814,7 @@ fn the_counter_check_can_clear_a_blocking_finding() {
     ]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1863,7 +1875,7 @@ fn refute_off_keeps_the_block() {
     let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body_named("R1")]);
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -1943,7 +1955,7 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
     let (url, _requests, _handle) = mock_server(bodies);
     let repo = three_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",
@@ -2067,7 +2079,7 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
 
     let (url, _requests, _handle) = mock_server(bodies);
     let output_dir = tempfile::tempdir().unwrap();
-    let output = Command::new(bin())
+    let output = errwise()
         .args([
             "review",
             "repo",

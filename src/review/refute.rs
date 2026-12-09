@@ -731,9 +731,10 @@ mod tests {
     #[async_trait::async_trait]
     impl ReviewProvider for MockProvider {
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(
-                std::sync::Arc::new(self.clone()),
-            ))
+            Some(
+                thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                    .with_retries(0, 0),
+            )
         }
 
         fn name(&self) -> &'static str {
@@ -1005,7 +1006,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_error_keeps_the_finding_blocking() {
-        // Thegan retries a transport failure once before giving up.
+        // The harness pins the retry policy to zero, so the first failure is
+        // the last one: the verdict is `unsure`, not a cache hit.
         let provider = MockProvider::new(vec![
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
@@ -1258,7 +1260,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_error_is_not_recorded_as_a_cache_hit() {
-        // Thegan retries a transport failure once before giving up.
+        // The harness pins the retry policy to zero, so the first failure is
+        // the last one: the verdict is `unsure`, not a cache hit.
         let provider = MockProvider::new(vec![
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
