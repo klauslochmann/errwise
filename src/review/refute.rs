@@ -353,14 +353,17 @@ async fn refute_one(
     let submit: super::agent::Submit = {
         let check_source = WorktreeSource::new(repo_root.to_path_buf());
         let tool_name = contract.tool_name;
-        Arc::new(move |arguments: &Value| match parse_refutation(arguments, &check_source) {
-            Ok(_) => Ok(
-                "accepted: the verdict is recorded. Reply with one short line and stop.".to_string(),
-            ),
-            Err(message) => Err(format!(
-                "rejected: {message}. Fix it and call {tool_name} again."
-            )),
-        })
+        Arc::new(
+            move |arguments: &Value| match parse_refutation(arguments, &check_source) {
+                Ok(_) => Ok(
+                    "accepted: the verdict is recorded. Reply with one short line and stop."
+                        .to_string(),
+                ),
+                Err(message) => Err(format!(
+                    "rejected: {message}. Fix it and call {tool_name} again."
+                )),
+            },
+        )
     };
 
     let turn = match super::agent::run_turn(
@@ -628,7 +631,8 @@ mod tests {
     /// the transport Thegan's loop drives.
     #[derive(Clone)]
     struct MockProvider {
-        rounds: std::sync::Arc<Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>>,
+        rounds:
+            std::sync::Arc<Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>>,
         calls: std::sync::Arc<Mutex<usize>>,
     }
 
@@ -659,12 +663,18 @@ mod tests {
             Ok((
                 message,
                 thegan::agent::Usage {
-                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    prompt_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     completion_tokens: usage
                         .get("completion_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    total_tokens: usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     cost: usage.get("cost").and_then(Value::as_f64),
                 },
             ))
@@ -712,9 +722,9 @@ mod tests {
         }
 
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
-                self.clone(),
-            )))
+            Some(thegan::agent::Provider::with_transport(
+                std::sync::Arc::new(self.clone()),
+            ))
         }
 
         fn name(&self) -> &'static str {
@@ -737,8 +747,6 @@ mod tests {
                 .expect("scripted refutation provider ran out of rounds")
         }
     }
-
-
 
     fn repo_with_payment() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
