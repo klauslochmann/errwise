@@ -718,14 +718,14 @@ mod tests {
 
     fn read_round() -> Completion {
         refute_completion(
-            READ_FILE_TOOL_NAME,
-            json!({"path": "payment.py", "line_start": 1, "line_end": 100000}),
+            "read",
+            json!({"path": "payment.py", "offset": 1, "limit": 100000}),
         )
     }
 
     fn verdict_round(verdict: &str, evidence: Value) -> Completion {
         refute_completion(
-            REFUTE_TOOL_NAME,
+            "submit_refutation",
             json!({"verdict": verdict, "reason": "the caller handles it", "evidence": evidence}),
         )
     }
@@ -747,6 +747,7 @@ mod tests {
                 ..RefuteOptions::default()
             },
             &profile,
+            repo.path(),
             &source,
             &["payment.py".to_string()],
             revision,
@@ -920,6 +921,7 @@ mod tests {
             &mut first,
             &options,
             &profile,
+            repo.path(),
             &source,
             &["payment.py".to_string()],
             "rev-1",
@@ -941,6 +943,7 @@ mod tests {
             &mut second,
             &options,
             &profile,
+            repo.path(),
             &source,
             &["payment.py".to_string()],
             "rev-1",
@@ -965,6 +968,7 @@ mod tests {
             &mut third,
             &options,
             &profile,
+            repo.path(),
             &source,
             &["payment.py".to_string()],
             "rev-2",
@@ -1212,7 +1216,7 @@ mod tests {
             .map(|index| {
                 let start = index * 400 + 1;
                 Ok(refute_completion(
-                    READ_FILE_TOOL_NAME,
+                    "read",
                     json!({"path": "big.py", "line_start": start, "line_end": start + 399}),
                 ))
             })
@@ -1228,6 +1232,7 @@ mod tests {
                 ..RefuteOptions::default()
             },
             &profile,
+            repo.path(),
             &source,
             &["big.py".to_string()],
             "rev-1",

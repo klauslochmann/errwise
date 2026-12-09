@@ -3629,7 +3629,7 @@ mod tests {
             path: "huge.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, &[], None, 0, 1_000).unwrap();
+        let units = build_units(&selected, None, 0, 1_000).unwrap();
         assert_eq!(units.len(), 1);
         assert!(units[0]
             .inventory
@@ -3650,7 +3650,7 @@ mod tests {
             path: "payment.py".into(),
             bytes: text.as_bytes().to_vec(),
         }];
-        let units = build_units(&selected, &[], Some(&scope), 0, 100_000).unwrap();
+        let units = build_units(&selected, Some(&scope), 0, 100_000).unwrap();
         let inventory = &units[0].inventory;
         assert!(inventory.contains("payment.py — 28 line(s); lines under review: 19-19"));
         assert!(inventory.contains("No source is included in this message"));

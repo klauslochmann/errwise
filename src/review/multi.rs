@@ -2074,20 +2074,23 @@ mod tests {
     // One `review` entry is one submission, not one request: a submission that
     // cites a file the model has not read is refused, so the provider reads the
     // file first and answers the submission on the next round.
+    /// A model with a script, behind `Arc<Mutex<_>>` so it can be cloned into
+    /// the transport Thegan's loop drives.
+    #[derive(Clone)]
     struct ScriptedProvider {
-        review: std::sync::Mutex<std::collections::VecDeque<Value>>,
-        verdicts: std::sync::Mutex<std::collections::VecDeque<Value>>,
-        prompts: std::sync::Mutex<Vec<String>>,
-        dedup_prompts: std::sync::Mutex<Vec<String>>,
+        review: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        verdicts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        dedup_prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl ScriptedProvider {
         fn new(review: Vec<Value>, verdicts: Vec<Value>) -> Self {
             Self {
-                review: std::sync::Mutex::new(review.into()),
-                verdicts: std::sync::Mutex::new(verdicts.into()),
-                prompts: std::sync::Mutex::new(Vec::new()),
-                dedup_prompts: std::sync::Mutex::new(Vec::new()),
+                review: std::sync::Arc::new(std::sync::Mutex::new(review.into())),
+                verdicts: std::sync::Arc::new(std::sync::Mutex::new(verdicts.into())),
+                prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                dedup_prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -2100,9 +2103,11 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [{
+                "id": "call_read",
+                "type": "function",
                 "function": {
-                    "name": crate::providers::READ_FILE_TOOL_NAME,
-                    "arguments": json!({"path": path, "line_start": start, "line_end": end})
+                    "name": "read",
+                    "arguments": json!({"path": path, "offset": start, "limit": end})
                         .to_string()
                 }
             }]}}]}),
@@ -2131,7 +2136,8 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [
-                {"function": {"name": "submit_findings", "arguments": payload.to_string()}}
+                {"id": "call_submit", "type": "function",
+                 "function": {"name": "submit_findings", "arguments": payload.to_string()}}
             ]}}]}),
         }
     }
@@ -2148,9 +2154,111 @@ mod tests {
         }
     }
 
+    /// The scripted provider as Thegan's transport.
+    impl thegan::agent::Transport for ScriptedProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round(messages) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round(messages)?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One round, in Thegan's shapes.
+        fn round(
+            &self,
+            incoming: &[thegan::agent::Message],
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let as_values: Vec<Value> = incoming
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                .collect();
+            let completion = self
+                .scripted_round(&as_values)
+                .map_err(|error| error.to_string())?;
+            let mut message = completion
+                .raw_response
+                .pointer("/choices/0/message")
+                .cloned()
+                .unwrap_or_else(|| json!({ "content": "" }));
+            if message.get("role").is_none() {
+                message["role"] = json!("assistant");
+            }
+            let message: thegan::agent::Message =
+                serde_json::from_value(message).map_err(|error| error.to_string())?;
+            let usage = completion.usage.clone().unwrap_or_else(|| json!({}));
+            Ok((
+                message,
+                thegan::agent::Usage {
+                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    completion_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cost: usage.get("cost").and_then(Value::as_f64),
+                },
+            ))
+        }
+    }
+
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
         async fn review_round(
+            &self,
+            messages: &[Value],
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.scripted_round(messages)
+        }
+
+        /// The review runs on Thegan's loop, which owns its provider; this
+        /// hands it the scripted one.
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
+                self.clone(),
+            )))
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One scripted round: record what the model was shown, then read every
+        /// cited file once before submitting, so the refusal for an unread file
+        /// does not turn every scripted run into a repair.
+        fn scripted_round(
             &self,
             messages: &[Value],
         ) -> std::result::Result<Completion, ProviderError> {
@@ -2173,9 +2281,7 @@ mod tests {
                 .filter(|message| message["role"] == "assistant")
                 .filter_map(|message| message["tool_calls"].as_array().cloned())
                 .flatten()
-                .filter(|call| {
-                    call["function"]["name"].as_str() == Some(crate::providers::READ_FILE_TOOL_NAME)
-                })
+                .filter(|call| call["function"]["name"].as_str() == Some("read"))
                 .filter_map(|call| {
                     let arguments: Value =
                         serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
