@@ -353,9 +353,10 @@ mod tests {
             assert_eq!(exploration_id, profile.exploration_prompt_id);
             assert_eq!(exploration_text, profile.exploration_prompt);
             assert_eq!(exploration_id, format!("exploration-{}-v1", scope.as_str()));
-            // Both keep the pattern vocabulary: the phase changes the framing,
-            // not the classification the submission is validated against.
-            assert!(exploration_text.contains("pattern list"), "{scope:?}");
+            // Both keep the vocabulary, but only the review prompt names the
+            // pattern ids: the exploration describes what to look for in prose.
+            assert!(!exploration_text.contains("EH01"), "{scope:?}");
+            assert!(!exploration_text.contains("RE13"), "{scope:?}");
         }
     }
 
