@@ -454,6 +454,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "futures-util",
  "globset",
  "jsonschema",
  "rcgen",

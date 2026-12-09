@@ -2079,6 +2079,10 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
             "gpt-5.1",
             "--units",
             "pack",
+            // Each piece needs the answer written for it, so the mock's script
+            // is order-dependent: run the pieces one after the other.
+            "--unit-parallel",
+            "1",
             "--unit-bytes",
             &budget.to_string(),
             "--runs",

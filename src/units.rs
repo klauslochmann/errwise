@@ -65,12 +65,19 @@ pub enum UnitReach {
 }
 
 /// The unit settings of a run, with the packer's own options.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitPlan {
     pub mode: UnitMode,
     pub reach: UnitReach,
     pub pack: UnitOptions,
+    /// How many units may be in flight at once. The units do not depend on each
+    /// other, and a repository of many small ones would otherwise spend the whole
+    /// run on round-trips it could overlap.
+    pub parallel: usize,
 }
+
+/// How many units run at once unless the caller says otherwise.
+pub const DEFAULT_PARALLEL: usize = 5;
 
 impl UnitPlan {
     /// The pre-units behaviour: one turn over every file. Named so a caller that
@@ -79,6 +86,17 @@ impl UnitPlan {
         Self {
             mode: UnitMode::Off,
             ..Self::default()
+        }
+    }
+}
+
+impl Default for UnitPlan {
+    fn default() -> Self {
+        Self {
+            mode: UnitMode::default(),
+            reach: UnitReach::default(),
+            pack: UnitOptions::default(),
+            parallel: DEFAULT_PARALLEL,
         }
     }
 }

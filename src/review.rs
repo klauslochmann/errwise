@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1359,36 +1360,62 @@ impl<'a> Reviewer<'a> {
                 }
             );
         }
+        // Up to `parallel` units are in flight at once. They do not depend on
+        // each other, and a repository of many small units would otherwise spend
+        // the whole run on round-trips it could overlap.
+        let parallel = options.units.parallel.max(1);
+        let mut outcomes: Vec<(usize, Result<UnitTurn>)> =
+            futures_util::stream::iter(plans.iter().enumerate())
+                .map(|(index, (dir, inventory, scope))| {
+                    // Bind what the future needs as borrows or copies before the
+                    // `async move`, so the closure does not move the run's own
+                    // state into a single unit.
+                    let root = workspace.root().to_path_buf();
+                    let all_reachable = readable_paths.clone();
+                    let skipped = skipped.as_slice();
+                    let prompt = &prompt;
+                    async move {
+                        let mut unit_options = options.clone();
+                        if let Some(dir) = dir {
+                            unit_options.output_dir = dir.clone();
+                        }
+                        let reach: Vec<String> = if confined {
+                            inventory.paths.clone()
+                        } else {
+                            all_reachable
+                        };
+                        let turn = self
+                            .run_unit_turn(
+                                &unit_options,
+                                mode_name,
+                                inventory,
+                                &root,
+                                scope.as_ref(),
+                                skipped,
+                                confined.then_some(reach.as_slice()),
+                                prompt,
+                                started,
+                            )
+                            .await;
+                        (index, turn)
+                    }
+                })
+                .buffer_unordered(parallel)
+                .collect()
+                .await;
+        // Reassemble in plan order, so the merged report does not depend on
+        // which unit happened to finish first.
+        outcomes.sort_by_key(|(index, _)| *index);
+
         let mut merged = UnitTurn::empty();
-        for (index, (dir, inventory, scope)) in plans.iter().enumerate() {
-            let mut unit_options = options.clone();
-            if let Some(dir) = dir {
-                unit_options.output_dir = dir.clone();
-            }
-            let reach: Vec<String> = if confined {
-                inventory.paths.clone()
-            } else {
-                readable_paths.clone()
-            };
-            let turn = self
-                .run_unit_turn(
-                    &unit_options,
-                    mode_name,
-                    inventory,
-                    workspace.root(),
-                    scope.as_ref(),
-                    &skipped,
-                    confined.then_some(reach.as_slice()),
-                    &prompt,
-                    started,
-                )
-                .await?;
+        for (index, turn) in outcomes {
+            let turn = turn?;
             if multiple {
                 merged.warnings.push(format!(
                     "unit {}/{} read {} file(s)",
                     index + 1,
                     plans.len(),
-                    inventory.paths.len()
+                    plans[index].1.paths.len()
                 ));
             }
             merged.absorb(turn);
@@ -2359,11 +2386,11 @@ mod tests {
         let mut options = test_options(Path::new("/tmp"), Path::new("/tmp"));
         options.units = UnitPlan {
             mode: UnitMode::Pack,
-            reach: crate::units::UnitReach::default(),
             pack: crate::units::UnitOptions {
                 max_unit_bytes: 100,
                 max_files_per_unit: 0,
             },
+            ..UnitPlan::off()
         };
         let files = vec![entry("a.rs", 60), entry("b.rs", 60), entry("c.rs", 10)];
         let (plan, dropped) = reviewer.plan_units(&files, &options).await;

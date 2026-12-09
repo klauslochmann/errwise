@@ -260,6 +260,10 @@ struct ReviewCommon {
     /// callers — at the cost of the width the units exist to remove).
     #[arg(long, value_enum, default_value_t = errwise::units::UnitReach::Unit)]
     unit_reach: errwise::units::UnitReach,
+    /// How many units may be in flight at once. `1` runs them one after the
+    /// other, which keeps the log and any scripted provider in step.
+    #[arg(long, default_value_t = errwise::units::DEFAULT_PARALLEL)]
+    unit_parallel: usize,
     /// Number of independent reviews to run and merge. 1 disables the union.
     #[arg(long, env = "ERRWISE_RUNS", default_value_t = errwise::review::multi::DEFAULT_RUNS)]
     runs: usize,
@@ -533,6 +537,7 @@ fn unit_plan(common: &ReviewCommon) -> errwise::units::UnitPlan {
             max_unit_bytes: common.unit_bytes,
             max_files_per_unit: common.unit_files,
         },
+        parallel: common.unit_parallel,
     }
 }
 

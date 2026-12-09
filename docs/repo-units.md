@@ -217,6 +217,12 @@ where the diff is the partition and the planner never runs.
   compaction/thrash comes straight back. `--unit-reach repo` gives the reach back
   — useful when a unit has to cite a caller — at exactly the cost the units exist
   to remove. The confinement is the default and it is reported in the log.
+
+  **Units run in parallel, up to five at a time** (`--unit-parallel`, default 5).
+  They do not depend on each other, and a repository of many small units would
+  otherwise spend the whole run on round-trips it could overlap. The merged report
+  is reassembled in plan order, so it does not depend on which unit finished
+  first; `--unit-parallel 1` is sequential.
 - **Step 2 — block scanner.** *Built.* `src/blocks.rs` cuts a file that exceeds
   the budget at its block boundaries — bracket nesting and indentation, with
   strings and triple-quoted docstrings skipped — and the pieces become turns of
