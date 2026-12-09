@@ -546,6 +546,7 @@ fn pipeline_options(
         repo: common.repo.clone(),
         mode,
         scope: Some(common.scope),
+        phase: errwise::scope::PromptPhase::Review,
         extend_prompt: common.extend_prompt.clone(),
         policy_path: common.policy.clone(),
         output_dir: output,

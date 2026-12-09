@@ -2478,6 +2478,7 @@ mod tests {
                 repo: repo.to_path_buf(),
                 mode: ReviewMode::Repo,
                 scope: None,
+                phase: crate::scope::PromptPhase::Review,
                 extend_prompt: None,
                 policy_path: None,
                 output_dir: output.to_path_buf(),

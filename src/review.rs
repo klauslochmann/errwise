@@ -14,7 +14,7 @@ use crate::policy::Policy;
 use crate::providers::{
     ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
 };
-use crate::scope::{ReviewProfile, ReviewPrompt, ReviewScope};
+use crate::scope::{PromptPhase, ReviewProfile, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 use crate::workspace::Workspace;
@@ -157,6 +157,7 @@ impl KernelOptions {
             sampling: self.sampling.clone(),
             max_steps: self.max_steps,
             refute: self.refute.clone(),
+            phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
             rules: None,
             baseline_path: None,
@@ -173,6 +174,9 @@ pub struct ReviewOptions {
     /// Which prompt/schema/policy profile this run uses. `None` means the
     /// stable default (`error-handling`); `Some` is an explicit user choice.
     pub scope: Option<ReviewScope>,
+    /// Which phase's prompt this run sends. `Review` unless the caller is an
+    /// exploration, which sends the scope's exploration prompt instead.
+    pub phase: PromptPhase,
     /// Optional prompt extension appended after the built-in prompt of the
     /// scope. Used for language-specific or project-specific review rules.
     pub extend_prompt: Option<PathBuf>,
@@ -1089,10 +1093,11 @@ impl<'a> Reviewer<'a> {
         started_wall: std::time::SystemTime,
     ) -> Result<ReviewOutcome> {
         let profile = options.scope.unwrap_or_default().profile();
-        // The prompt is resolved once, here: the built-in one plus the user's
-        // extension, if any. Everything that sends or hashes a prompt uses this
-        // value, so what a run records is what it sent.
-        let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
+        // The prompt is resolved once, here: the built-in one of the phase plus
+        // the user's extension, if any. Everything that sends or hashes a prompt
+        // uses this value, so what a run records is what it sent.
+        let prompt =
+            ReviewPrompt::load_for(profile, options.phase, options.extend_prompt.as_deref())?;
         // The rules are appended after the built-in prompt and after the user's
         // extension: they add to the contract, they never replace it.
         let prompt = match &options.rules {
@@ -2032,11 +2037,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_gateless_kernel_runs_in_the_exploration_phase() {
+        let kernel = KernelOptions {
+            repo: PathBuf::from("/tmp"),
+            mode: ReviewMode::Repo,
+            scope: None,
+            extend_prompt: None,
+            policy_path: None,
+            output_dir: PathBuf::from("/tmp"),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            max_file_bytes: 200_000,
+            context_lines: 30,
+            strict: false,
+            sampling: SamplingOptions::default(),
+            max_steps: DEFAULT_MAX_STEPS,
+            refute: RefuteOptions::default(),
+        };
+        assert_eq!(kernel.without_gate().phase, PromptPhase::Exploration);
+        assert_eq!(kernel.without_gate().artefacts, ArtefactMode::Diagnosis);
+    }
+
     fn test_options(repo: &Path, output: &Path) -> ReviewOptions {
         ReviewOptions {
             repo: repo.to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
+            phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
             policy_path: None,
             output_dir: output.to_path_buf(),
@@ -2534,6 +2562,7 @@ mod tests {
             repo: repo.path().to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
+            phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
             policy_path: None,
             output_dir: output.path().to_path_buf(),

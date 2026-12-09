@@ -220,7 +220,8 @@ review fails, which is the right outcome for a budget that cannot pay for the re
 ## Measuring it
 
 Two things are worth measuring, and they are different questions. The prompt is
-one: the loop's behaviour depends on `prompts/review.md`, so a candidate prompt
+one: the loop's behaviour depends on the scope's prompt (`prompts/review-<scope>.md`
+for a review, `prompts/exploration-<scope>.md` for an exploration), so a candidate prompt
 is compared against the shipped one over the same files, model and number of
 runs — that is what `experiments/prompt-ablation` does, and the result so far is
 that the prompt, not the loop, moves recall. The other is agreement with an

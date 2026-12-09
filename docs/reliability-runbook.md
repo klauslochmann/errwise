@@ -179,9 +179,9 @@ them are wanted:
 And once per campaign, not per run, a small `provenance.json` at the campaign
 root recording what the five runs were supposed to be identical in: the
 revision, model, provider, scope, include, run count, step budget and `fail_on`
-set, the start time, and the SHA-256 of `prompts/review.md`,
-`schemas/findings.schema.json` and `policies/default.yaml` from the checkout
-that produced the binary.
+set, the start time, and the SHA-256 of the scope's prompt file
+(`prompts/review-<scope>.md`), `schemas/findings.schema.json` and
+`policies/default.yaml` from the checkout that produced the binary.
 
 The three hashes are the ones that decide whether two campaigns are comparable.
 Compare them against the `policy_version` and prompt hash inside each `run.json`.

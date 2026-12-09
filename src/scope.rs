@@ -25,9 +25,16 @@ use crate::model::PatternId;
 /// refused rather than sent and paid for.
 pub const MAX_PROMPT_EXTENSION_BYTES: usize = 256 * 1024;
 
-pub const ERROR_HANDLING_PROMPT: &str = include_str!("../prompts/review.md");
-pub const RELIABILITY_PROMPT: &str = include_str!("../prompts/review-reliability.md");
-pub const ALL_PROMPT: &str = include_str!("../prompts/review-all.md");
+// The prompt of each scope and phase. `<phase>-<scope>.md`: an exploration
+// records what was seen and never gates, a review applies the rules and gates.
+pub const REVIEW_ERROR_HANDLING_PROMPT: &str = include_str!("../prompts/review-error-handling.md");
+pub const REVIEW_RELIABILITY_PROMPT: &str = include_str!("../prompts/review-reliability.md");
+pub const REVIEW_ALL_PROMPT: &str = include_str!("../prompts/review-all.md");
+pub const EXPLORATION_ERROR_HANDLING_PROMPT: &str =
+    include_str!("../prompts/exploration-error-handling.md");
+pub const EXPLORATION_RELIABILITY_PROMPT: &str =
+    include_str!("../prompts/exploration-reliability.md");
+pub const EXPLORATION_ALL_PROMPT: &str = include_str!("../prompts/exploration-all.md");
 
 pub const ERROR_HANDLING_SCHEMA: &str = include_str!("../schemas/findings.schema.json");
 pub const RELIABILITY_SCHEMA: &str = include_str!("../schemas/findings-reliability.schema.json");
@@ -118,7 +125,9 @@ impl ReviewScope {
             Self::ErrorHandling => ReviewProfile {
                 scope: self,
                 prompt_id: "error-handling-v3",
-                prompt: ERROR_HANDLING_PROMPT,
+                prompt: REVIEW_ERROR_HANDLING_PROMPT,
+                exploration_prompt_id: "exploration-error-handling-v1",
+                exploration_prompt: EXPLORATION_ERROR_HANDLING_PROMPT,
                 schema: ERROR_HANDLING_SCHEMA,
                 policy: ERROR_HANDLING_POLICY,
                 patterns: EH_PATTERNS,
@@ -126,7 +135,9 @@ impl ReviewScope {
             Self::Reliability => ReviewProfile {
                 scope: self,
                 prompt_id: "reliability-v3",
-                prompt: RELIABILITY_PROMPT,
+                prompt: REVIEW_RELIABILITY_PROMPT,
+                exploration_prompt_id: "exploration-reliability-v1",
+                exploration_prompt: EXPLORATION_RELIABILITY_PROMPT,
                 schema: RELIABILITY_SCHEMA,
                 policy: RELIABILITY_POLICY,
                 patterns: RE_PATTERNS,
@@ -134,7 +145,9 @@ impl ReviewScope {
             Self::All => ReviewProfile {
                 scope: self,
                 prompt_id: "all-v3",
-                prompt: ALL_PROMPT,
+                prompt: REVIEW_ALL_PROMPT,
+                exploration_prompt_id: "exploration-all-v1",
+                exploration_prompt: EXPLORATION_ALL_PROMPT,
                 schema: ALL_SCHEMA,
                 policy: ALL_POLICY,
                 patterns: ALL_PATTERNS,
@@ -147,13 +160,29 @@ impl ReviewScope {
     }
 }
 
+/// Which phase a run is in.
+///
+/// The phase selects the system prompt, and nothing else: an exploration
+/// records what was seen and never gates, a review applies the rule file and
+/// gates. Both phases share the scope's schema, policy and pattern set, so the
+/// two prompts of a scope are the only thing that differs between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptPhase {
+    #[default]
+    Review,
+    Exploration,
+}
+
 /// The three artifacts that must move together for one scope.
 #[derive(Debug, Clone, Copy)]
 pub struct ReviewProfile {
     pub scope: ReviewScope,
-    /// Stable identifier of the prompt generation, recorded in run.json.
+    /// Stable identifier of the review prompt generation, recorded in run.json.
     pub prompt_id: &'static str,
     pub prompt: &'static str,
+    /// Stable identifier of the exploration prompt generation.
+    pub exploration_prompt_id: &'static str,
+    pub exploration_prompt: &'static str,
     pub schema: &'static str,
     pub policy: &'static str,
     pub patterns: &'static [PatternId],
@@ -162,6 +191,14 @@ pub struct ReviewProfile {
 impl ReviewProfile {
     pub fn allows(self, pattern: PatternId) -> bool {
         self.patterns.contains(&pattern)
+    }
+
+    /// The `(prompt_id, prompt)` a run in `phase` sends.
+    pub fn prompt_for(self, phase: PromptPhase) -> (&'static str, &'static str) {
+        match phase {
+            PromptPhase::Review => (self.prompt_id, self.prompt),
+            PromptPhase::Exploration => (self.exploration_prompt_id, self.exploration_prompt),
+        }
     }
 }
 
@@ -196,10 +233,17 @@ impl ReviewPrompt {
     /// The unextended prompt of a scope: what a run without `--extend-prompt`
     /// sends.
     pub fn builtin(profile: ReviewProfile) -> Self {
+        Self::builtin_for(profile, PromptPhase::Review)
+    }
+
+    /// The unextended prompt of one phase: what a run of that phase without
+    /// `--extend-prompt` sends.
+    pub fn builtin_for(profile: ReviewProfile, phase: PromptPhase) -> Self {
+        let (id, text) = profile.prompt_for(phase);
         Self {
             profile,
-            text: profile.prompt.to_string(),
-            id: profile.prompt_id.to_string(),
+            text: text.to_string(),
+            id: id.to_string(),
             extension_path: None,
             extension_sha256: None,
         }
@@ -211,8 +255,18 @@ impl ReviewPrompt {
     /// empty or oversized file is an error, because a run that silently
     /// reviewed without the rules the user asked for is worse than no run.
     pub fn load(profile: ReviewProfile, extension: Option<&Path>) -> Result<Self> {
+        Self::load_for(profile, PromptPhase::Review, extension)
+    }
+
+    /// The prompt of `phase`, with a user extension appended, read from `path`.
+    pub fn load_for(
+        profile: ReviewProfile,
+        phase: PromptPhase,
+        extension: Option<&Path>,
+    ) -> Result<Self> {
+        let (prompt_id, builtin_text) = profile.prompt_for(phase);
         let Some(path) = extension else {
-            return Ok(Self::builtin(profile));
+            return Ok(Self::builtin_for(profile, phase));
         };
         let bytes = std::fs::read(path)
             .with_context(|| format!("read prompt extension {}", path.display()))?;
@@ -237,13 +291,13 @@ impl ReviewPrompt {
         // bytes a run sends for the same pair of files. The digest covers the
         // normalised text for the same reason: two files that say the same
         // thing must hash the same.
-        let builtin = profile.prompt.trim_end();
+        let builtin = builtin_text.trim_end();
         let extension = extension.trim_end();
         let text = format!("{builtin}\n\n{extension}\n");
         Ok(Self {
             profile,
             text,
-            id: format!("{}+ext", profile.prompt_id),
+            id: format!("{prompt_id}+ext"),
             extension_path: Some(path.to_path_buf()),
             extension_sha256: Some(format!(
                 "sha256:{}",
@@ -277,6 +331,32 @@ mod tests {
         assert!(profile.policy.contains("version: 0.2.0"));
         assert!(!profile.policy.contains("RE13"));
         assert_eq!(profile.patterns.len(), 12);
+    }
+
+    #[test]
+    fn each_scope_has_its_own_exploration_prompt() {
+        for scope in [
+            ReviewScope::ErrorHandling,
+            ReviewScope::Reliability,
+            ReviewScope::All,
+        ] {
+            let profile = scope.profile();
+            // The two prompts of a scope are different documents with different
+            // ids: an exploration records what was seen, a review gates.
+            assert_ne!(profile.exploration_prompt, profile.prompt, "{scope:?}");
+            assert!(profile.prompt.contains("reviewer"), "{scope:?}");
+            assert!(profile.exploration_prompt.contains("explorer"), "{scope:?}");
+            let (review_id, review_text) = profile.prompt_for(PromptPhase::Review);
+            let (exploration_id, exploration_text) = profile.prompt_for(PromptPhase::Exploration);
+            assert_eq!(review_id, profile.prompt_id);
+            assert_eq!(review_text, profile.prompt);
+            assert_eq!(exploration_id, profile.exploration_prompt_id);
+            assert_eq!(exploration_text, profile.exploration_prompt);
+            assert_eq!(exploration_id, format!("exploration-{}-v1", scope.as_str()));
+            // Both keep the pattern vocabulary: the phase changes the framing,
+            // not the classification the submission is validated against.
+            assert!(exploration_text.contains("pattern list"), "{scope:?}");
+        }
     }
 
     #[test]

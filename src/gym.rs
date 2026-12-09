@@ -581,6 +581,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         repo: options.repo_dir,
         mode: ReviewMode::Repo,
         scope: options.scope,
+        phase: crate::scope::PromptPhase::Review,
         extend_prompt: options.extend_prompt,
         policy_path: None,
         output_dir: options.output_dir,

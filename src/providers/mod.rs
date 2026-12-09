@@ -37,7 +37,7 @@ pub const LIST_FILES_TOOL_NAME: &str = "list_files";
 pub const SEARCH_TOOL_NAME: &str = "search";
 /// The default error-handling prompt. Kept under this name because older
 /// callers and tests use it; scope-specific code goes through `ReviewProfile`.
-pub const REVIEW_SYSTEM_PROMPT: &str = include_str!("../../prompts/review.md");
+pub const REVIEW_SYSTEM_PROMPT: &str = include_str!("../../prompts/review-error-handling.md");
 pub const READ_FILE_SCHEMA: &str = include_str!("../../schemas/read-file.schema.json");
 pub const LIST_FILES_SCHEMA: &str = include_str!("../../schemas/list-files.schema.json");
 pub const SEARCH_SCHEMA: &str = include_str!("../../schemas/search.schema.json");
