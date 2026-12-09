@@ -152,12 +152,14 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     let handler_inspected = inspected.clone();
     let handler_rejections = rejections.clone();
     let handler_errors = last_errors.clone();
-    let mut registry = ToolRegistry::new(std::env::temp_dir());
-    if let Some(root) = root {
-        registry = registry.with_root(root.to_path_buf());
-    }
-    // Without a root there is nothing to inspect, so the model is offered the
-    // submission tool and nothing else.
+    // With a root the model gets Thegan's read-only registry: `read` and `grep`,
+    // both confined to that root — an absolute path, a `..` climb or a symlink
+    // that leaves it is refused. Without a root there is nothing to inspect, so
+    // the model is offered the submission tool and nothing else.
+    let registry = match root {
+        Some(root) => ToolRegistry::read_only(root.to_path_buf()),
+        None => ToolRegistry::new(std::env::temp_dir()),
+    };
     let allowed: Vec<String> = match root {
         Some(_) => ALLOWED_TOOLS
             .iter()
