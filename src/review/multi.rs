@@ -2107,7 +2107,7 @@ mod tests {
             .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"))
     }
 
-    /// One round that reads a range of a file of the unit.
+    /// One round that reads a range of a reviewed file.
     fn read_round(path: &str, start: usize, end: usize) -> Completion {
         Completion {
             payload: Value::Null,

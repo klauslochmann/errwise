@@ -1,4 +1,4 @@
-//! One review unit, run on Thegan's agent loop.
+//! One review, run on Thegan's agent loop.
 //!
 //! Errwise used to carry this loop itself: a multi-turn conversation whose
 //! tools were `read_file`, `list_files`, `search` and `submit_findings`, with a
@@ -416,7 +416,7 @@ pub(super) async fn submit_inventory(
         Some(payload) => Ok(ReviewSuccess {
             payload,
             // A refusal that was later fixed is a repair, and the run record
-            // says how many units needed one.
+            // says how many reviews needed one.
             repaired: turn.rejections > 0,
             // Thegan retries the transport itself, so there is no separate
             // protocol-retry count to report.
@@ -448,7 +448,7 @@ pub(super) async fn submit_inventory(
     }
 }
 
-/// One JSON line per tool call, so a unit's artifacts still show what the model
+/// One JSON line per tool call, so the review's artifacts still show what the model
 /// looked at. The loop's own transcript lives in Thegan; this is the part a
 /// reader of the run needs.
 fn write_trace(path: &Path, steps: &[AgenticStep]) -> Result<()> {

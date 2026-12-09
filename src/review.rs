@@ -24,9 +24,9 @@ pub mod refute;
 
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 
-/// The review unit, run on Thegan's agent loop. Kept in its own module so the
+/// One review, run on Thegan's agent loop. Kept in its own module so the
 /// deterministic harness in this file stays readable: only `submit_inventory` lives
-/// there, everything around it (units, validation, scoring, artifacts) is
+/// there, everything around it (validation, scoring, artifacts) is
 /// shared.
 pub(crate) mod agent;
 
@@ -81,7 +81,7 @@ pub async fn one_shot(
     Ok((payload, turn.usage))
 }
 
-/// Model rounds per unit when the caller does not ask for another cap.
+/// Model rounds per review when the caller does not ask for another cap.
 pub const DEFAULT_MAX_STEPS: usize = 50;
 
 pub use multi::{
@@ -136,7 +136,7 @@ pub struct ReviewOptions {
     pub baseline_aware: bool,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
-    /// Hard cap on model rounds per unit. A round is one request, whether it
+    /// Hard cap on model rounds per review. A round is one request, whether it
     /// reads or submits, and it is the primary cost control.
     pub max_steps: usize,
     /// The adversarial counter-check for blocking findings.
@@ -217,14 +217,14 @@ pub struct RunEnvironment {
     /// Always `true`. Kept as a field so a recorded run still says so, and so a
     /// reader of an old record can tell the two generations apart.
     pub agentic: bool,
-    /// Model rounds allowed per unit. Recorded so a rerun cannot silently pick a
+    /// Model rounds allowed per review. Recorded so a rerun cannot silently pick a
     /// different cap.
     pub max_steps: usize,
-    /// Bytes actually read outside the reviewed unit, summed over the units that
-    /// completed. A run that never looked at a caller reports 0.
+    /// Bytes actually read outside the reviewed files, summed over the completed
+    /// review. A run that never looked at a caller reports 0.
     #[serde(default)]
     pub context_read_bytes: usize,
-    /// Rounds of the run that read outside the reviewed unit: a caller read or a
+    /// Rounds of the run that read outside the reviewed files: a caller read or a
     /// repository-scoped search. The count says whether the caller protocol was
     /// used at all; the bytes say how heavily.
     #[serde(default)]
@@ -312,16 +312,16 @@ pub struct ReviewInfo {
     pub repaired: bool,
     pub attempts: usize,
     pub protocol_retries: usize,
-    /// Rounds of this unit that read outside the reviewed unit: a caller read or
+    /// Rounds that read outside the reviewed files: a caller read or
     /// a repository-scoped search. Always present, because a comparison between
     /// two prompt generations has to know how much of a run used the caller
     /// protocol at all.
     #[serde(default)]
     pub context_rounds: usize,
-    /// Bytes this unit read outside itself as caller context.
+    /// Bytes read outside itself as caller context.
     #[serde(default)]
     pub context_bytes: usize,
-    /// Files of the run this unit actually opened as caller context.
+    /// Files of the run the review actually opened as caller context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context_paths: Vec<String>,
 }
@@ -392,9 +392,9 @@ struct AgenticStep {
     /// against the budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     rejected: Option<String>,
-    /// Set when this round read outside the reviewed unit: a caller read or a
+    /// Set when this round read outside the reviewed files: a caller read or a
     /// repository-scoped search. Context work is charged to its own budget and
-    /// does not count as progress inside the unit, so a run record has to show
+    /// does not count as progress inside the review, so a run record has to show
     /// which rounds were which.
     #[serde(skip_serializing_if = "is_false")]
     context: bool,
@@ -404,7 +404,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Where a finding came from: which review unit submitted it and through which
+/// Where a finding came from: which review round submitted it and through which
 /// attempt (initial call, protocol retry or semantic repair).
 #[derive(Debug, Clone, Serialize)]
 struct FindingOrigin {
@@ -421,7 +421,7 @@ struct ReviewSuccess {
     attempts: Vec<ModelAttempt>,
     usage: Vec<Value>,
     models: Vec<String>,
-    /// Rounds that read outside the reviewed unit, and the bytes they read.
+    /// Rounds that read outside the reviewed files, and the bytes they read.
     /// Carried out of the round loop because only the loop knows them, and the
     /// run record has to be able to say whether the caller protocol was used.
     context_rounds: usize,
@@ -1204,7 +1204,7 @@ fn write_artifacts(
     write_json(&dir.join("status.json"), &status_value)
 }
 
-/// A short tail for the unit's stderr line: rounds, tokens and cost. A unit that
+/// A short tail for the review's stderr line: rounds, tokens and cost. A review that
 /// never got past its first round prints a row of zeroes, which is exactly what
 /// happened.
 fn summary_line(summary: &Value) -> String {
@@ -1239,9 +1239,9 @@ fn error_kind_name(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
-/// Which files of the run a unit opened as caller context, folded over the
-/// unit's attempts by step number, the same way `round_summary` folds them. The
-/// round count and the byte count come from the unit's own state, which knows
+/// Which files of the run the review opened as caller context, folded over the
+/// review's attempts by step number, the same way `round_summary` folds them. The
+/// round count and the byte count come from the review's own state, which knows
 /// them exactly; this is only the path list.
 fn context_paths(attempts: &[ModelAttempt]) -> Vec<String> {
     let mut by_step: BTreeMap<usize, &AgenticStep> = BTreeMap::new();
@@ -1264,7 +1264,7 @@ fn context_paths(attempts: &[ModelAttempt]) -> Vec<String> {
     paths
 }
 
-/// A compact, computed view of what a unit did, written next to the raw steps so
+/// A compact, computed view of what the review did, written next to the raw steps so
 /// a run can be judged without post-processing the JSON.
 ///
 /// Counts are taken from the recorded steps (including the `text`, `truncated`,
@@ -1274,7 +1274,7 @@ fn context_paths(attempts: &[ModelAttempt]) -> Vec<String> {
 /// Every attempt holds the steps recorded around it — a submission carries the
 /// whole prefix, an abort attempt only the tail — so the same round may appear
 /// in more than one attempt. The steps are folded by step number first;
-/// otherwise a unit with five attempts would report its early rounds five
+/// otherwise a review with five attempts would report its early rounds five
 /// times. The same fold is what makes `tokens` truthful: the usage lives on the
 /// rounds, not on the attempt, so summing the attempts would report a paid-for
 /// run as zero tokens.
@@ -1549,7 +1549,7 @@ fn build_inventory(
     Ok(make_inventory_of(&paths, &lines))
 }
 
-/// The first user message of a review: the files of the unit and the lines under
+/// The first user message of a review: the files of the review and the lines under
 /// review, without a single line of source. A review that was handed the source
 /// would not have to read anything.
 fn make_inventory(lines: &[InventoryLine]) -> String {
@@ -1668,7 +1668,7 @@ fn write_run_report(
 /// were actually consulted, and where the finding was produced.
 ///
 /// The scored JSON already contains most of this, but it is nested, lacks the
-/// unit/attempt origin, and is rewritten wholesale on every run. A line-oriented
+/// round/attempt origin, and is rewritten wholesale on every run. A line-oriented
 /// file is what an analysis script wants to diff across runs.
 fn write_findings_jsonl(
     path: &Path,
@@ -1850,7 +1850,7 @@ mod tests {
         )
         .unwrap();
         // A second file, so a test can check that a finding for a file the model
-        // never read is refused even though the file belongs to the unit.
+        // never read is refused even though the file belongs to the review.
         std::fs::write(
             repo.path().join("ledger.py"),
             "def write():\n    pass\nthird line of the ledger\n",
@@ -2139,7 +2139,7 @@ mod tests {
         .unwrap();
         assert_eq!(error_report["status"], "error");
         assert_eq!(error_report["stage"], "review");
-        // The transport is Thegan's now, so a unit that never submits is a model
+        // The transport is Thegan's now, so a review that never submits is a model
         // failure, not a provider error: the message says what happened, and
         // there is no provider error to record.
         assert!(error_report["provider_error"].is_null());
@@ -2266,7 +2266,7 @@ mod tests {
         assert_eq!(record["pattern_id"], "EH02");
         assert_eq!(record["line_start"], 17);
         assert_eq!(record["priority"], "P1");
-        // The origin ties the finding back to the unit and the accepted attempt.
+        // The origin ties the finding back to the round and the accepted attempt.
         assert_eq!(record["attempt"], 1);
         assert_eq!(record["attempt_purpose"], "review");
         assert!(record["message_sha256"].as_str().unwrap().len() == 64);
@@ -2476,7 +2476,7 @@ mod tests {
         }
     }
 
-    /// One round that reads a range of a file of the unit.
+    /// One round that reads a range of a reviewed file.
     fn read_round(path: &str, start: usize, end: usize) -> crate::providers::Completion {
         // Thegan's `read`, not errwise's old `read_file`: a scripted call to a
         // tool the loop does not offer is answered "unknown tool" and the round
@@ -2676,7 +2676,7 @@ mod tests {
         // The regression that a single-shot prompt could not survive: a section
         // bigger than `--max-unit-chars` used to abort the whole run, because
         // that text went into the request. Nothing is sent now, so the cap only
-        // decides where one unit ends.
+        // decides where one review ends.
         let text = (1..=400)
             .map(|line| format!("line {line} of a long file"))
             .collect::<Vec<_>>()
