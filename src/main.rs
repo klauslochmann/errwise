@@ -262,10 +262,6 @@ struct ReviewCommon {
     /// Include glob, repeatable.
     #[arg(long = "include", default_values_t = default_include())]
     include: Vec<String>,
-    /// How many times an invalid submission is sent back with the validation
-    /// errors before the unit fails. 0 fails on the first invalid submission.
-    #[arg(long, default_value_t = 2)]
-    max_repairs: usize,
     /// Exclude glob, repeatable. Replaces the default exclude list when set.
     #[arg(long = "exclude")]
     exclude: Vec<String>,
@@ -569,7 +565,6 @@ fn pipeline_options(
         max_units: common.max_units,
         fail_on,
         baseline_aware,
-        max_repairs: common.max_repairs,
         sampling,
         max_steps: common.max_steps,
         refute: errwise::review::RefuteOptions {

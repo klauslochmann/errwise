@@ -136,9 +136,6 @@ pub struct ReviewOptions {
     pub max_units: usize,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
-    /// How many times an invalid submission is sent back to the model with the
-    /// validation errors and the real source lines before the unit fails.
-    pub max_repairs: usize,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
     pub sampling: SamplingOptions,
     /// Hard cap on model rounds per unit. A round is one request, whether it
@@ -222,8 +219,6 @@ pub struct RunEnvironment {
     pub repo_head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_tree: Option<String>,
-    /// Repair rounds offered per unit. Recorded so a run can be repeated.
-    pub max_repairs: usize,
     /// Always `true`. Kept as a field so a recorded run still says so, and so a
     /// reader of an old record can tell the two generations apart.
     pub agentic: bool,
@@ -1093,7 +1088,6 @@ impl<'a> Reviewer<'a> {
             max_units: options.max_units,
             repo_head,
             repo_tree,
-            max_repairs: options.max_repairs,
             agentic: true,
             max_steps: options.max_steps,
             context_read_bytes,
@@ -1385,33 +1379,23 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
     let mut rounds = 0usize;
     let mut reads = 0usize;
     let mut searches = 0usize;
-    let mut lists = 0usize;
-    let mut prose = 0usize;
-    let mut truncations = 0usize;
-    let mut compactions = 0usize;
-    let mut transport_retries = 0usize;
-    let mut stalls = 0usize;
+    let mut submissions = 0usize;
     let mut rejected = 0usize;
-    let mut context_rounds = 0usize;
     let mut models: Vec<String> = Vec::new();
     let mut tokens = 0u64;
     let mut cost = 0f64;
     let mut has_cost = false;
     for step in by_step.values() {
         rounds += 1;
+        // Three tools can appear: Thegan's `read` and `grep`, and the
+        // submission. The rest of the old vocabulary — prose rounds, truncation
+        // nudges, compactions, transport retries, stalls — described a loop
+        // errwise no longer owns, so it is gone with it.
         match step.tool.as_str() {
             "read" => reads += 1,
-            "search" => searches += 1,
-            "list_files" => lists += 1,
-            "text" => prose += 1,
-            "truncated" => truncations += 1,
-            "compact" => compactions += 1,
-            "transport" => transport_retries += 1,
-            "stall" => stalls += 1,
+            "grep" => searches += 1,
+            "submit_findings" | "submit_refutation" | "submit_verdicts" => submissions += 1,
             _ => {}
-        }
-        if step.context {
-            context_rounds += 1;
         }
         if step.rejected.is_some() {
             rejected += 1;
@@ -1435,13 +1419,7 @@ fn round_summary(attempts: &[UnitAttempt]) -> Value {
         "rounds": rounds,
         "reads": reads,
         "searches": searches,
-        "lists": lists,
-        "prose_rounds": prose,
-        "truncated_rounds": truncations,
-        "compactions": compactions,
-        "transport_retries": transport_retries,
-        "stalls": stalls,
-        "context_rounds": context_rounds,
+        "submissions": submissions,
         "rejected_rounds": rejected,
         "tokens": tokens,
     });
@@ -1964,7 +1942,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
@@ -2473,7 +2450,6 @@ mod tests {
             max_units: 10,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
-            max_repairs: 2,
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
@@ -2681,27 +2657,17 @@ mod tests {
             payload: None,
             agentic_steps: vec![
                 step("read", false),
-                step("search", false),
-                step("list_files", false),
-                step("text", true),
-                step("truncated", true),
-                step("compact", false),
-                step("transport", true),
-                step("stall", true),
+                step("grep", false),
+                step("read", true),
                 step("submit_findings", false),
             ],
         }];
         let summary = round_summary(&attempts);
-        assert_eq!(summary["rounds"], 9);
-        assert_eq!(summary["reads"], 1);
+        assert_eq!(summary["rounds"], 4);
+        assert_eq!(summary["reads"], 2);
         assert_eq!(summary["searches"], 1);
-        assert_eq!(summary["lists"], 1);
-        assert_eq!(summary["prose_rounds"], 1);
-        assert_eq!(summary["truncated_rounds"], 1);
-        assert_eq!(summary["compactions"], 1);
-        assert_eq!(summary["transport_retries"], 1);
-        assert_eq!(summary["stalls"], 1);
-        assert_eq!(summary["rejected_rounds"], 4);
+        assert_eq!(summary["submissions"], 1);
+        assert_eq!(summary["rejected_rounds"], 1);
         assert_eq!(summary["tokens"], 100);
         assert_eq!(summary["cost"], 0.5);
         assert_eq!(summary["models"], json!(["m"]));
@@ -2750,8 +2716,7 @@ mod tests {
         assert_eq!(status["summary"]["rounds"], 2);
         assert_eq!(status["summary"]["reads"], 1);
         assert_eq!(status["summary"]["searches"], 0);
-        assert_eq!(status["summary"]["truncated_rounds"], 0);
-        assert_eq!(status["summary"]["compactions"], 0);
+        assert_eq!(status["summary"]["submissions"], 1);
         let steps = status["attempts"][0]["agentic_steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["tool"], "read");

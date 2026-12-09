@@ -1,5 +1,9 @@
 # Extending the review vocabulary to reliability
 
+> **Historical.** Measured on the loop errwise used to own. The loop is Thegan's
+> now (see [review-engine.md](review-engine.md)); the numbers stand as
+> measurements, the mechanics have moved.
+
 ## Question
 
 Errwise's EH01–EH12 vocabulary came from exception-handling research. The

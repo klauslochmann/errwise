@@ -595,7 +595,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         max_units: options.max_units,
         fail_on: parse_fail_on("P0,P1")?,
         baseline_aware: false,
-        max_repairs: 2,
         sampling,
         max_steps: options.max_steps,
         refute: crate::review::RefuteOptions::default(),

@@ -503,7 +503,8 @@ Every submission is validated before scoring:
 - paths, line ranges and verbatim source quotes must match the repository,
 - findings outside the diff's changed lines are rejected in diff mode,
 - an invalid submission is sent back with the validation errors and exact source
-  lines, up to `--max-repairs` times (default 2),
+  lines, as the submission tool's own result, so the model repairs it in the next
+  round of the same turn,
 - a submission that remains invalid fails the review instead of producing an
   empty successful result.
 
@@ -760,34 +761,30 @@ baseline in [`docs/cross-tool-baseline.md`](cross-tool-baseline.md) and the
 
 ## How the review works
 
-Each review unit is a short conversation, not a single prompt. The model starts
-from an inventory of the unit's files and reviewed lines — and no source text —
-and calls `read_file`, `list_files` and `search` to fetch what it needs before it
+Each review unit is one turn of Thegan's agent loop, not a single prompt. The
+model starts from an inventory of the unit's files and reviewed lines — and no
+source text — and calls `read` and `grep` to fetch what it needs before it
 submits:
 
 ```sh
 errwise review repo --max-steps 50
 ```
 
-A round must call a tool (`tool_choice: required`); `submit_findings` is one of
-them, so the model is never forced to submit, but it cannot finish by talking
-either. Should a provider answer in prose anyway, it is never parsed: it is
-nudged toward `submit_findings` rather than failing outright, and repeated
-prose fails the unit. A submission that cites a file the model never read is
-refused, so the review cannot degrade into answering from memory. The scope
-selected for the run supplies the system prompt, the submission schema and the
-built-in policy; validation, repair, priorities and exit codes work the same
-way in every scope. Reach and cost are bounded, but a unit is not sealed: an
-error-handling verdict often depends on the caller, so `read_file` and
-`search` with `scope: "repo"` also reach the other files of the run. The reviewed unit
-stays the *reportable* scope — a finding has to sit on a line under review, a
-caller line can only be cited as further evidence — and caller context has its
-own 1 MiB budget that the unit's own 2 MiB is never charged for. Beyond that,
-the round budget defaults to 50 and is the primary cost control, and every round
-is recorded per unit. A model that varies its searches without reading anything
-new is nudged after three dry rounds and stopped after six. Errwise sends no
-completion cap; a round cut off by the provider's default is still a typed error
-that triggers a compaction, not a doomed replay.
+The tools are Thegan's read-only `read` and `grep` plus errwise's
+`submit_findings`; everything else, `bash` included, is switched off by the tool
+filter. A submission that arrives before anything was read is refused, so the
+review cannot degrade into answering from memory — and the refusal is the
+submission tool's own result, so the model repairs it in the next round of the
+same turn rather than in a second conversation. The scope selected for the run
+supplies the system prompt, the submission schema and the built-in policy;
+validation, priorities and exit codes work the same way in every scope. Reach
+and cost are bounded, but a unit is not sealed: an error-handling verdict often
+depends on the caller, so `read` and `grep` are pointed at the repository root
+and reach the other files of the run. The reviewed unit stays the *reportable*
+scope — a finding has to sit on a line under review, a caller line can only be
+cited as further evidence. The round budget defaults to 50 (`--max-steps`) and is
+the primary cost control, and every tool call is recorded per unit. When a
+submission validates, the turn ends.
 
 Why this is the only way Errwise asks a model to review, what the cross-tool
 baseline showed about it and how to measure it are in

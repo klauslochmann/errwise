@@ -2459,7 +2459,6 @@ mod tests {
                 max_units: 10,
                 fail_on: vec![crate::model::Priority::P0, crate::model::Priority::P1],
                 baseline_aware: false,
-                max_repairs: 2,
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
                 refute: crate::review::RefuteOptions::default(),

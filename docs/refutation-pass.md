@@ -182,34 +182,15 @@ Endergebnis: `blocking = gate_blocking − refuted`.
 ## 5. Provider- und Tool-Vertrag
 
 Der Review-Loop bietet heute fest die vier Review-Tools
-(`review_tools_for`, `src/providers/mod.rs:584`). Für den Gegencheck braucht es
-dieselben Lese-Tools plus ein **anderes** Submission-Tool. Der Provider bekommt
-eine generische Runde:
-
-```rust
-/// Eine agentische Runde mit explizitem Systemprompt und Tool-Set. Der
-/// Default scheitert laut; der HTTP-Provider baut die Anfrage daraus, und
-/// Test-Doubles implementieren sie.
-async fn agentic_round(
-    &self,
-    system_prompt: &str,
-    tools: &Value,
-    messages: &[Value],
-) -> Result<Completion, ProviderError> {
-    let _ = (system_prompt, tools, messages);
-    Err(ProviderError::request(
-        "provider does not support the agentic_round contract",
-    ))
-}
-```
-
-Neu daneben:
+Für den Gegencheck braucht es dieselben Lese-Tools plus ein **anderes**
+Submission-Tool. Beides kommt aus derselben Quelle wie beim Review:
+`review::agent::run_turn` fährt Thegans Loop, die Registry bietet Thegans
+`read` und `grep` (read-only) plus das Submission-Tool, und alles andere ist per
+Filter aus. Der Unterschied ist ein Parameter:
 
 * `refutation_contract() -> Result<ToolContract>` – Tool
   `submit_refutation`, Schema `schemas/refutation.schema.json`, Systemprompt
-  `prompts/refute.md`.
-* `refutation_tools_for(profile) -> Result<Value>` – `read_file`,
-  `list_files`, `search` plus `submit_refutation`.
+  `prompts/refute.md`. Die Spec des Werkzeugs wird daraus gebaut.
 
 Das Modell ist per Default das Review-Modell; ein eigenes `--refute-model` ist
 möglich.
@@ -243,33 +224,32 @@ Schema (`schemas/refutation.schema.json`):
 
 ## 6. Der Gegencheck-Loop
 
-Ein kleiner, harter agentischer Loop – dieselbe Form wie `run_round`
-(`src/review/round.rs:463`), aber viel enger, und **ein Loop pro Finding**:
+Ein Turn von Thegans Loop – dieselbe Form wie ein Review-Unit, aber viel enger,
+und **ein Turn pro Finding**:
 
 ```
-messages = [system(refute.md), user(Finding + Evidenz + Auftrag)]
-for runde in 1..=refute_steps:
-    completion = provider.agentic_round(system_prompt, refutation_tools, messages)
-    dispatch:
-      read_file | list_files | search  -> Tool-Ergebnis anhängen, weiter
-      submit_refutation                -> Schema + Evidenz prüfen, fertig
-      Prosa                            -> genau eine Nudge, dann aufgeben
-Budget verletzt / Provider-Fehler / keine Submission
-    -> Verdikt "unsure" (Finding blockt weiter)
+user = Finding + Evidenz + Auftrag   (Systemprompt: prompts/refute.md)
+Werkzeuge: Thegans `read` und `grep` (read-only) + `submit_refutation`
+ein Turn, `refute_steps` Runden Budget
+
+read | grep              -> Tool-Ergebnis, weiter
+submit_refutation        -> Schema + Evidenz prüfen; gültig ⇒ angenommen,
+                            sonst die Fehler als Tool-Ergebnis zurück
+keine gültige Submission -> Verdikt "unsure" (Finding blockt weiter)
 ```
 
-Guardrails analog zum Review-Loop:
+Guardrails:
 
 * **Mindestens ein Read vor der Submission.** Sonst ist es keine Prüfung,
-  sondern eine Behauptung (vgl. die `reads == 0`-Sperre in `round.rs`).
-* Eigener Lese-/Kontext-Byte-Budgettopf, deutlich kleiner als der Review-Loop
-  (`MAX_CONTEXT_READ_BYTES` = 1 MiB): `REFUTE_READ_BYTES` = 256 KiB pro Finding.
-* Identische Read-/List-/Search-Calls werden erkannt (Stall-Schutz): ab dem
-  dritten identischen Call bricht der Loop mit `unsure` ab
-  (`REFUTE_MAX_IDENTICAL_CALLS` = 2). Budgets sind harte Stopps, kein Hinweis.
-* `refute_steps` (Default 8) begrenzt die Runden, `refute_max` (Default 10) die
-  Anzahl Kandidaten pro Lauf.
-* Findings werden vor dem Loop dedupliziert (gleicher Fingerprint ⇒ ein Loop).
+  sondern eine Behauptung. Das prüft errwise selbst, im Submission-Handler.
+* `refute_steps` (Default 8) ist `max_turns` des Turns, `refute_max`
+  (Default 10) die Anzahl Kandidaten pro Lauf.
+* Findings werden vor dem Turn dedupliziert (gleicher Fingerprint ⇒ ein Turn).
+
+**Weggefallen mit der eigenen Schleife:** der eigene Lese-Byte-Topf
+(`REFUTE_READ_BYTES`), der Stall-Schutz über identische Calls, die Prosa-Nudge
+und die Transport-Retry-Zählung. Rundenbudget, Wiederholungen und Kompaktierung
+sind Thegans; ein Transportfehler wird dort wiederholt, nicht hier.
 
 Der Widerleger darf **nicht** auf die Reasoning-Kette des ursprünglichen
 Reviews zugreifen – nur auf das Finding. Das verhindert Verankerung.
