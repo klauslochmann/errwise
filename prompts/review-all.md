@@ -94,27 +94,5 @@ RE16 uncoordinated concurrent access: shared mutable state or a resource is
   across an operation that can block or re-enter it. Do not report a race that
   the visible code already prevents.
 
-Facts:
-Every finding carries the same eight facts. Record one only when the code you
-read supports it, otherwise it is "unknown" — a fact you cannot read is not a
-guess to fill in. The facts are observations, not a score:
-- failure_point: where the failure can originate — untrusted_input, parse,
-  network, io, persistence, auth, concurrency, none_observable, unknown.
-- failure_effect: what goes wrong if the failure is not handled — crash, hang,
-  silent_wrong_value, silent_wrong_persisted, data_loss, partial_write, leak,
-  auth_bypass, degraded_only, unknown.
-- data_class: what the affected data is — secret, pii, money, business_critical,
-  none, unknown.
-- blast_radius: how far the failure reaches — single_call, request, process,
-  service, system, unknown.
-- exposure: who can reach the failure — external_untrusted,
-  internal_authenticated, operator_only, unknown.
-- test_covers_path: whether a test you can see covers the path — true, false,
-  unknown.
-- observability: how the failure surfaces — logged, propagated, neither,
-  unknown.
-- recoverability: how it can be recovered from — recoverable_by_retry,
-  recoverable_by_fallback, fatal, unknown.
-
 Be conservative. A false finding is worse than a missed finding. Never report
 style issues.
