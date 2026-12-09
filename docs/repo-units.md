@@ -129,20 +129,28 @@ change to the turn, the submission, or the union.
 
 The coherence question — which files belong together, which are generated or
 vendored and can be dropped — is the one part of chunking that heuristics are bad
-at and a model is good at. So the plan is made by a model, under a strict
-contract:
+at and a model is good at. So a model is asked that question, and only that
+question:
 
 - **Input is small and deterministic**: the directory tree, the file names and a
   line count per file. No source text, so the call is cheap.
-- **Output is a schema, not prose**: a list of units, each a list of paths, plus a
-  `needs_split` list for files too large to be one unit.
-- **The output is validated like a submission**: every path exactly once (the
-  partition), no invented paths, no unit over the budget. A refusal is returned
-  as the tool's own result and the model repairs it in the same loop. Whatever a
-  repair still leaves marked for splitting, the block scanner (Tier 1) splits.
-- **There is a deterministic floor**: if the call fails or the plan stays
-  invalid, a naive packing — whole files, packed by budget — runs instead. The
-  planner is an optimisation over the floor, never a dependency.
+- **Output is a schema, not prose**: a list of *groups*, each a list of paths that
+  belong together, plus a list of paths to drop (generated, vendored, out of
+  scope). The model does not budget: it never counts bytes and never has to
+  respect a ceiling.
+- **The packer turns groups into units.** [`units::plan`](repo-units.md) packs each
+  group to the budget — splitting a group too large for one unit, merging groups
+  small enough to share — so the budget, the partition and the oversized flag are
+  enforced by code, not by the model.
+- **What is validated is the grouping**: every path either grouped or explicitly
+  dropped, no invented path, and the dropped set is what the caller asked for
+  (an `--include`d file is not silently skipped). A refusal is returned as the
+  tool's own result and the model repairs it in the same loop.
+- **There is a deterministic floor**: if the call fails or the grouping stays
+  invalid, the packer plans alone — whole files, packed by budget. The model is
+  an optimisation over the packer, never a dependency, and the packer is in the
+  path either way. It is what makes the planner measurable: the floor is the
+  baseline a planner has to beat.
 
 The floor exists: `src/units.rs` is `plan(files, options) -> Vec<Unit>`, a pure
 partition of a file list (`path` + `bytes`) into budget-sized subsets, with no
