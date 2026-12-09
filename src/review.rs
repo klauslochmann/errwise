@@ -2064,9 +2064,9 @@ mod tests {
         /// The review runs on Thegan's loop, which owns its own provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
-                self.clone(),
-            )))
+            Some(thegan::agent::Provider::with_transport(
+                std::sync::Arc::new(self.clone()),
+            ))
         }
 
         fn name(&self) -> &'static str {
@@ -2195,18 +2195,23 @@ mod tests {
             Ok((
                 message,
                 thegan::agent::Usage {
-                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    prompt_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     completion_tokens: usage
                         .get("completion_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    total_tokens: usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     cost: usage.get("cost").and_then(Value::as_f64),
                 },
             ))
         }
     }
-
 
     fn missing_tool_error(content: &str) -> ProviderError {
         ProviderError::missing_tool_call(&json!({
@@ -2594,10 +2599,7 @@ mod tests {
         // Thegan's `read`, not errwise's old `read_file`: a scripted call to a
         // tool the loop does not offer is answered "unknown tool" and the round
         // is wasted.
-        tool_round(
-            "read",
-            json!({"path": path, "offset": start, "limit": end}),
-        )
+        tool_round("read", json!({"path": path, "offset": start, "limit": end}))
     }
 
     #[test]
@@ -2908,8 +2910,7 @@ mod tests {
         // recovers from that.
         assert!(
             results[0].contains("run_shell")
-                && (results[0].contains("unknown tool")
-                    || results[0].contains("switched off")),
+                && (results[0].contains("unknown tool") || results[0].contains("switched off")),
             "{results:?}"
         );
     }
