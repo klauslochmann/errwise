@@ -967,6 +967,10 @@ fn a_404_that_is_not_a_parameter_filter_refusal_is_not_retried() {
             "openai/nope",
             "--runs",
             "1",
+            // The provider error is the subject here, not the unit plan: the
+            // planner would put its own request on the wire first.
+            "--units",
+            "off",
             "--output",
             output_dir.path().to_str().unwrap(),
         ])

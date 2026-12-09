@@ -575,7 +575,9 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         sampling,
         max_steps: options.max_steps,
         refute: crate::review::RefuteOptions::default(),
-        units: crate::units::UnitPlan::default(),
+        // The benchmark pins the unit mode: its numbers are only comparable
+        // against runs that selected the same way.
+        units: crate::units::UnitPlan::off(),
     };
     let scored = if options.runs <= 1 {
         Reviewer::new(&provider).run(&review_options).await?.report

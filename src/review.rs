@@ -1178,6 +1178,18 @@ impl<'a> Reviewer<'a> {
             ),
             UnitMode::Pack => (packed(), Vec::new()),
             UnitMode::Plan => {
+                // A selection that already fits one unit gains nothing from a
+                // planning call — the model could only make it worse — and a
+                // small repository should not pay for one. The file and byte
+                // caps mean this only happens for a genuinely small selection.
+                let naive = pack_units(entries, &options.units.pack);
+                if naive.len() <= 1 {
+                    report_units(&naive, options);
+                    return (
+                        naive.into_iter().map(|unit| unit.paths).collect(),
+                        Vec::new(),
+                    );
+                }
                 match crate::planner::plan_with_model(self.provider, entries, &options.units.pack)
                     .await
                 {
@@ -2218,7 +2230,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
-            units: UnitPlan::default(),
+            units: UnitPlan::off(),
         };
         assert_eq!(kernel.without_gate().phase, PromptPhase::Exploration);
         assert_eq!(kernel.without_gate().artefacts, ArtefactMode::Diagnosis);
@@ -2244,7 +2256,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
-            units: UnitPlan::default(),
+            units: UnitPlan::off(),
         }
     }
 
@@ -2272,6 +2284,23 @@ mod tests {
         let (plan, dropped) = reviewer.plan_units(&files, &options).await;
         assert_eq!(plan, vec![vec!["a.rs".to_string(), "b.rs".to_string()]]);
         assert!(dropped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan_skips_the_model_when_the_selection_is_one_unit() {
+        // A provider with no scripted response fails loudly if it is asked
+        // anything, so reaching zero rounds is the proof: the selection already
+        // fits one unit and a planning call would only add cost.
+        let provider = ScriptedProvider::new(vec![]);
+        let reviewer = Reviewer::new(&provider);
+        let mut options = test_options(Path::new("/tmp"), Path::new("/tmp"));
+        options.units = UnitPlan::default();
+        assert_eq!(options.units.mode, UnitMode::Plan);
+        let files = vec![entry("a.rs", 10), entry("b.rs", 10)];
+        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        assert_eq!(plan, vec![vec!["a.rs".to_string(), "b.rs".to_string()]]);
+        assert!(dropped.is_empty());
+        assert_eq!(provider.round_count(), 0, "the planner was called");
     }
 
     #[tokio::test]
@@ -2763,7 +2792,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
-            units: UnitPlan::default(),
+            units: UnitPlan::off(),
         };
         let provider = ScriptedProvider::new(vec![Ok(tool_round(
             crate::providers::TOOL_NAME,

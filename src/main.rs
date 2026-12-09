@@ -242,11 +242,12 @@ struct ReviewCommon {
     /// Context lines around changed lines in diff mode.
     #[arg(long, default_value_t = 30)]
     context_lines: usize,
-    /// How a repo-wide run forms its units: `off` (one turn over every file,
-    /// the default), `pack` (split the files by budget) or `plan` (a model
-    /// groups them first, the packer packs the groups). Only repo mode has more
-    /// than one unit; a diff run is small by nature.
-    #[arg(long, value_enum, default_value_t = errwise::units::UnitMode::Off)]
+    /// How a repo-wide run forms its units: `plan` (the default: a model groups
+    /// the files, the packer packs the groups), `pack` (split by budget, no model
+    /// call) or `off` (one turn over every file). Only repo mode has more than
+    /// one unit; a diff run is small by nature, and a selection that fits one
+    /// unit skips the planning call.
+    #[arg(long, value_enum, default_value_t = errwise::units::UnitMode::Plan)]
     units: errwise::units::UnitMode,
     /// Largest unit, in bytes, when units are on. Roughly four bytes a token.
     #[arg(long, default_value_t = 65536)]

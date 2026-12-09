@@ -191,10 +191,13 @@ consequences, both accepted:
 - **the runs become independent samples** of what a repo review can find, which
   is what the multi-run union wants: different groupings see different things.
 
-The determinism Errwise keeps is in the *review*, not in the planning. For a
-repo-wide **review** (as opposed to the exploration) this would have to be
-revisited: a gate should not depend on a model call for its partition. A diff
-review is untouched either way, because there the diff is the partition.
+For a repo-wide run the partition therefore depends on a model call, and that is
+now the **default** rather than an option — the deliberate trade: an out-of-the-box
+run has to cope with a repository it was never sized for, and the alternative
+(turning a large tree into one turn, or refusing it) is worse. Two ways out stay
+open, and both are deterministic: `--units pack` packs by budget with no model
+call, and `--units off` is the old single turn. The CI gate is the diff review,
+where the diff is the partition and the planner never runs.
 
 ## Rollout
 
@@ -202,9 +205,12 @@ review is untouched either way, because there the diff is the partition.
   repo-wide run one turn per unit: the selection is planned into units, each unit
   gets its own inventory and its own turn, and the turns' findings are merged
   into the run's one report before the union, dedup and refutation pass over it.
-  A diff run is untouched — the diff is already the partition — and `--units off`
-  is the default, so nothing changes until a caller asks for it. `--unit-bytes`
-  and `--unit-files` size the units. Only the within-file split is missing.
+  `--units plan` is the **default**, because a repository should not have to be
+  sized by hand before it can be reviewed; `pack` and `off` are the deterministic
+  choices. A diff run is untouched — the diff is already the partition — and a
+  selection that already fits one unit skips the planning call, so a small
+  repository costs no more than before. `--unit-bytes` and `--unit-files` size the
+  units. Only the within-file split is missing.
 
   **A unit confines its read tools to its own files.** That is the point: a unit
   that may read anything is as wide as the single turn it replaced, and the

@@ -37,13 +37,16 @@ pub struct FileEntry {
 /// How a repo-wide run forms its units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum UnitMode {
-    /// One turn over every file, as before.
-    #[default]
+    /// One turn over every file.
     Off,
     /// Pack whole files into budget-sized units; no model call.
     Pack,
     /// A model groups the files and drops what is not worth reading; the packer
     /// then packs each group. Falls back to `pack` on any failure.
+    ///
+    /// The default: a repository should not have to be sized by hand before it
+    /// can be reviewed. A selection that already fits one unit skips the call.
+    #[default]
     Plan,
 }
 
@@ -67,6 +70,17 @@ pub struct UnitPlan {
     pub mode: UnitMode,
     pub reach: UnitReach,
     pub pack: UnitOptions,
+}
+
+impl UnitPlan {
+    /// The pre-units behaviour: one turn over every file. Named so a caller that
+    /// wants the old shape does not have to spell out why.
+    pub fn off() -> Self {
+        Self {
+            mode: UnitMode::Off,
+            ..Self::default()
+        }
+    }
 }
 
 /// How the planner packs. A byte budget stands in for a token budget — roughly
