@@ -2149,7 +2149,7 @@ mod tests {
             model: "deepseek/deepseek-v4.1-flash".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [
-                {"function": {"name": "submit_verdicts", "arguments": payload.to_string()}}
+                {"id": "call_test", "type": "function", "function": {"name": "submit_verdicts", "arguments": payload.to_string()}}
             ]}}]}),
         }
     }

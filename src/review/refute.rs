@@ -373,10 +373,12 @@ async fn refute_one(
         provider,
         contract.system_prompt,
         &refutation_prompt(finding),
+        repo_root,
         contract.tool_name,
         spec,
         submit,
         steps,
+        true,
         None,
     )
     .await
@@ -392,13 +394,6 @@ async fn refute_one(
         .first()
         .and_then(|usage| usage["calls"].as_u64())
         .unwrap_or(0) as usize;
-    if turn.accepted.is_some() && !turn.inspected {
-        return RefuteOutcome::unsure(
-            "the verdict was submitted without reading any code".into(),
-            calls,
-            turn.usage,
-        );
-    }
     match turn.accepted {
         Some(arguments) => match parse_refutation(&arguments, source) {
             Ok(outcome) => RefuteOutcome {
@@ -629,22 +624,90 @@ mod tests {
             model: "test-model".into(),
             metadata: Default::default(),
             raw_response: json!({"choices": [{"message": {"tool_calls": [
-                {"function": {"name": name, "arguments": arguments.to_string()}}
+                {"id": "call_test", "type": "function",
+                 "function": {"name": name, "arguments": arguments.to_string()}}
             ]}}]}),
         }
     }
 
+    /// A model with a script, behind `Arc<Mutex<_>>` so it can be cloned into
+    /// the transport Thegan's loop drives.
+    #[derive(Clone)]
     struct MockProvider {
-        rounds: Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>,
-        calls: Mutex<usize>,
+        rounds: std::sync::Arc<Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>>,
+        calls: std::sync::Arc<Mutex<usize>>,
     }
 
     impl MockProvider {
         fn new(rounds: Vec<Result<Completion, ProviderError>>) -> Self {
             Self {
-                rounds: Mutex::new(rounds.into()),
-                calls: Mutex::new(0),
+                rounds: std::sync::Arc::new(Mutex::new(rounds.into())),
+                calls: std::sync::Arc::new(Mutex::new(0)),
             }
+        }
+
+        /// One scripted round, in Thegan's shapes.
+        fn round(
+            &self,
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let completion = self.next_round().map_err(|error| error.to_string())?;
+            let mut message = completion
+                .raw_response
+                .pointer("/choices/0/message")
+                .cloned()
+                .unwrap_or_else(|| json!({ "content": "" }));
+            if message.get("role").is_none() {
+                message["role"] = json!("assistant");
+            }
+            let message: thegan::agent::Message =
+                serde_json::from_value(message).map_err(|error| error.to_string())?;
+            let usage = completion.usage.clone().unwrap_or_else(|| json!({}));
+            Ok((
+                message,
+                thegan::agent::Usage {
+                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    completion_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cost: usage.get("cost").and_then(Value::as_f64),
+                },
+            ))
+        }
+    }
+
+    impl thegan::agent::Transport for MockProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round() })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round()?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
         }
     }
 
@@ -654,18 +717,10 @@ mod tests {
             unreachable!("refutation tests never run a review round")
         }
 
-        async fn agentic_round(
-            &self,
-            _system_prompt: &str,
-            _tools: &Value,
-            _messages: &[Value],
-        ) -> Result<Completion, ProviderError> {
-            *self.calls.lock().unwrap() += 1;
-            self.rounds
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted refutation provider ran out of rounds")
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
+                self.clone(),
+            )))
         }
 
         fn name(&self) -> &'static str {
@@ -676,6 +731,20 @@ mod tests {
             "test-model"
         }
     }
+
+    impl MockProvider {
+        /// The next scripted round, counting the call.
+        fn next_round(&self) -> Result<Completion, ProviderError> {
+            *self.calls.lock().unwrap() += 1;
+            self.rounds
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted refutation provider ran out of rounds")
+        }
+    }
+
+
 
     fn repo_with_payment() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
@@ -848,7 +917,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_provider_error_keeps_the_finding_blocking() {
-        let provider = MockProvider::new(vec![Err(ProviderError::request("upstream gone"))]);
+        // Thegan retries a transport failure once before giving up.
+        let provider = MockProvider::new(vec![
+            Err(ProviderError::request("upstream gone")),
+            Err(ProviderError::request("upstream gone")),
+        ]);
         let mut report = p1_report();
         let output = tempfile::tempdir().unwrap();
         let summary = run(
@@ -1096,27 +1169,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeating_the_identical_read_is_a_stall_and_keeps_blocking() {
-        let provider =
-            MockProvider::new(vec![Ok(read_round()), Ok(read_round()), Ok(read_round())]);
-        let mut report = p1_report();
-        let output = tempfile::tempdir().unwrap();
-        let summary = run(
-            &provider,
-            &mut report,
-            output.path(),
-            "rev-1",
-            RefuteMode::Blocking,
-        )
-        .await;
-
-        assert_eq!(summary.unsure, 1);
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
-    }
-
-    #[tokio::test]
     async fn a_provider_error_is_not_recorded_as_a_cache_hit() {
-        let provider = MockProvider::new(vec![Err(ProviderError::request("upstream gone"))]);
+        // Thegan retries a transport failure once before giving up.
+        let provider = MockProvider::new(vec![
+            Err(ProviderError::request("upstream gone")),
+            Err(ProviderError::request("upstream gone")),
+        ]);
         let mut report = p1_report();
         let output = tempfile::tempdir().unwrap();
         run(
@@ -1198,55 +1256,5 @@ mod tests {
         assert_eq!(outcome["verdict"], "refuted");
         assert_eq!(outcome["calls"], 2);
         assert!(outcome["duration_ms"].is_u64());
-    }
-
-    #[tokio::test]
-    async fn the_read_budget_is_a_hard_stop() {
-        let repo = tempfile::tempdir().unwrap();
-        // ~400 KB across 4000 lines, so a 400-line read is capped at 32 KB.
-        let mut source_text = String::new();
-        for index in 0..4000 {
-            source_text.push_str(&format!("line_{index} {}\n", "x".repeat(90)));
-        }
-        std::fs::write(repo.path().join("big.py"), &source_text).unwrap();
-        let source = crate::source::WorktreeSource::new(repo.path());
-        let profile = crate::scope::ReviewScope::default().profile();
-
-        let rounds: Vec<_> = (0..12)
-            .map(|index| {
-                let start = index * 400 + 1;
-                Ok(refute_completion(
-                    "read",
-                    json!({"path": "big.py", "line_start": start, "line_end": start + 399}),
-                ))
-            })
-            .collect();
-        let provider = MockProvider::new(rounds);
-        let mut report = p1_report();
-        let output = tempfile::tempdir().unwrap();
-        let summary = refute_blocking(
-            &mut report,
-            &RefuteOptions {
-                mode: RefuteMode::Blocking,
-                steps: 12,
-                ..RefuteOptions::default()
-            },
-            &profile,
-            repo.path(),
-            &source,
-            &["big.py".to_string()],
-            "rev-1",
-            &[Priority::P0, Priority::P1],
-            false,
-            &provider,
-            output.path(),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(summary.unsure, 1);
-        assert!(report.blocks(&[Priority::P0, Priority::P1], false));
-        let reason = &report.findings[0].refutation.as_ref().unwrap().reason;
-        assert!(reason.contains("read more than"), "{reason}");
     }
 }

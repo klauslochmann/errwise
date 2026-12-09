@@ -48,6 +48,9 @@ use super::{validate_payload_for, AgenticStep, Unit, UnitAttempt, UnitFailure, U
 /// the loop ends when a call to it validates.
 const TOOL_NAME: &str = "submit_findings";
 
+/// How much of a tool result one trace line keeps.
+const TRACE_RESULT_BYTES: usize = 2000;
+
 /// The tools the review agent may call: Thegan's two read-only inspectors, and
 /// the submission. Everything else in Thegan's registry — `bash`, `write`,
 /// `edit`, `web_*`, `spawn`, `memory` — is left out by the filter.
@@ -70,8 +73,6 @@ pub(super) struct Turn {
     pub last_errors: Vec<String>,
     /// The tool calls the model made, in order.
     pub steps: Vec<AgenticStep>,
-    /// Whether the model read or searched anything at all.
-    pub inspected: bool,
     /// One entry per turn, in Thegan's shape.
     pub usage: Vec<Value>,
     /// The model the provider reported, when it reported one.
@@ -91,10 +92,17 @@ pub(super) async fn run_turn(
     provider: &dyn ReviewProvider,
     system_prompt: &str,
     user_prompt: &str,
-    tool_name: &str,
+    // The tree the read-only tools work on: Thegan's `read` and `grep` resolve
+    // a relative path against the process's working directory, which is not
+    // necessarily the tree under review.
+    root: &Path,
+    tool_name: &'static str,
     spec: Value,
     submit: Submit,
     max_steps: usize,
+    // Refuse a submission that arrives before anything was read. A verdict — or
+    // a finding — with nothing read behind it is an opinion, not a check.
+    require_inspection: bool,
     trace: Option<&Path>,
 ) -> std::result::Result<Turn, String> {
     let Some(thegan_provider) = provider.thegan_provider() else {
@@ -109,6 +117,9 @@ pub(super) async fn run_turn(
     let last_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let inspected = Arc::new(AtomicBool::new(false));
     let steps: Mutex<Vec<AgenticStep>> = Mutex::new(Vec::new());
+    // What each tool answered, in call order. A trace that records the calls but
+    // not the answers cannot say what the model was shown.
+    let results: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // Set when the submission was accepted. The turn ends on the next round:
     // once the answer is in, another round can only repeat it, and a model that
     // keeps calling the tool would otherwise spend the whole round budget
@@ -119,10 +130,20 @@ pub(super) async fn run_turn(
     let handler_accepted = accepted.clone();
     let handler_done = done.clone();
     let handler_cancel = cancel.clone();
+    let handler_inspected = inspected.clone();
     let handler_rejections = rejections.clone();
     let handler_errors = last_errors.clone();
     let registry = ToolRegistry::new(std::env::temp_dir())
+        .with_root(root.to_path_buf())
         .with_tool(tool_name, spec, move |args: &Value| {
+            if require_inspection
+                && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return format!(
+                    "rejected: nothing has been read yet. Read the code you are judging with \
+                     `read` or `grep`, then call {tool_name} again."
+                );
+            }
             match submit(args) {
                 Ok(message) => {
                     *handler_accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(args.clone());
@@ -155,8 +176,8 @@ pub(super) async fn run_turn(
     let mut agent = Agent::with_provider(cfg, registry, thegan_provider, system_prompt.to_string());
     let inspected_by_tool = inspected.clone();
     let error = agent
-        .run_turn_stream(
-            user_prompt,
+        .run_turn_stream_observed(
+            thegan::agent::Message::user(user_prompt),
             |_| {},
             |label| {
                 let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,6 +197,10 @@ pub(super) async fn run_turn(
                     rejected: None,
                     context: false,
                 });
+            },
+            |result| {
+                let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                results.push(result.to_string());
             },
             &cancel,
         )
@@ -207,7 +232,21 @@ pub(super) async fn run_turn(
         .map(|stats| vec![stats.model.clone()])
         .filter(|models| !models[0].is_empty())
         .unwrap_or_default();
-    let steps = std::mem::take(&mut *steps.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut steps = std::mem::take(&mut *steps.lock().unwrap_or_else(|e| e.into_inner()));
+    let results = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
+    for (step, result) in steps.iter_mut().zip(results) {
+        // Capped: a trace is for diagnosis, not a copy of the transcript.
+        let mut text = result;
+        if text.len() > TRACE_RESULT_BYTES {
+            let mut cut = TRACE_RESULT_BYTES;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push('…');
+        }
+        step.result = text;
+    }
     if let Some(path) = trace {
         if let Err(error) = write_trace(path, &steps) {
             eprintln!(
@@ -220,14 +259,12 @@ pub(super) async fn run_turn(
     let accepted = accepted.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let rejection_count = rejections.load(std::sync::atomic::Ordering::Relaxed);
     let last_errors = last_errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let inspected = inspected.load(std::sync::atomic::Ordering::Relaxed);
     drop(agent);
     Ok(Turn {
         accepted,
         rejections: rejection_count,
         last_errors,
         steps,
-        inspected,
         usage,
         models,
         error,
@@ -302,10 +339,12 @@ pub(super) async fn submit_unit(
         provider,
         &prompt.text,
         &unit.inventory,
+        repo_root,
         TOOL_NAME,
         spec,
         submit,
         max_steps,
+        true,
         trace,
     )
     .await
