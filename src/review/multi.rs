@@ -330,9 +330,15 @@ impl<'a> MultiReviewer<'a> {
         let profile = options.review.scope.unwrap_or_default().profile();
         let policy = Policy::load_profile(options.review.policy_path.as_deref(), &profile)?;
         let runs_total = outcomes.len();
-        let (union_input, dedup_report, run_runs, agreement_runs) = self
-            .build_union(options, &outcomes, runs_total, &output)
-            .await?;
+        let (union_input, dedup_report, run_runs, agreement_runs) = build_union(
+            self.dedup_provider,
+            self.provider,
+            options,
+            &outcomes,
+            runs_total,
+            &output,
+        )
+        .await?;
 
         let mut report = if options.review.score {
             policy.score(&union_input)
@@ -511,307 +517,309 @@ impl<'a> MultiReviewer<'a> {
             run,
         })
     }
+}
 
-    /// Merge the findings of every completed run into one union, deduplicated
-    /// according to `options.dedup`. Returns the union, the dedup report, the
-    /// run index set of every merged finding (cluster membership), and the run
-    /// index set the agreement gate sees (which also links pairs the
-    /// adjudicator called `unsure`).
-    async fn build_union(
-        &self,
-        options: &MultiReviewOptions,
-        outcomes: &[ReviewOutcome],
-        runs_total: usize,
-        output: &Path,
-    ) -> Result<(
-        ReviewInput,
-        DedupReport,
-        BTreeMap<String, BTreeSet<usize>>,
-        BTreeMap<String, BTreeSet<usize>>,
-    )> {
-        let mut entries: Vec<UnionEntry> = Vec::new();
-        for (offset, outcome) in outcomes.iter().enumerate() {
-            for finding in &outcome.raw.findings {
-                entries.push(UnionEntry {
-                    finding: finding.clone(),
-                    runs: BTreeSet::from([offset + 1]),
-                });
-            }
+/// Merge the findings of every completed run into one union, deduplicated
+/// according to `options.dedup`. Returns the union, the dedup report, the
+/// run index set of every merged finding (cluster membership), and the run
+/// index set the agreement gate sees (which also links pairs the
+/// adjudicator called `unsure`).
+pub(crate) async fn build_union(
+    dedup_provider: Option<&dyn ReviewProvider>,
+    provider: &dyn ReviewProvider,
+    options: &MultiReviewOptions,
+    outcomes: &[ReviewOutcome],
+    runs_total: usize,
+    output: &Path,
+) -> Result<(
+    ReviewInput,
+    DedupReport,
+    BTreeMap<String, BTreeSet<usize>>,
+    BTreeMap<String, BTreeSet<usize>>,
+)> {
+    let mut entries: Vec<UnionEntry> = Vec::new();
+    for (offset, outcome) in outcomes.iter().enumerate() {
+        for finding in &outcome.raw.findings {
+            entries.push(UnionEntry {
+                finding: finding.clone(),
+                runs: BTreeSet::from([offset + 1]),
+            });
         }
-        sort_entries(&mut entries);
-
-        let exact = exact_clusters(&entries);
-        let (clusters, agreement_clusters, report) = match options.dedup.mode {
-            DedupMode::Off => (
-                entries.iter().map(|_| None).collect::<Vec<_>>(),
-                entries.iter().map(|_| None).collect::<Vec<_>>(),
-                DedupReport::disabled(DedupMode::Off),
-            ),
-            DedupMode::Exact => (
-                exact.clone(),
-                exact,
-                DedupReport::disabled(DedupMode::Exact),
-            ),
-            DedupMode::Llm => self.adjudicate(options, &entries, &exact, output).await,
-        };
-
-        let runs_seen = merged_runs(&entries, &clusters);
-        // The agreement gate also counts a pair the adjudicator called `unsure`
-        // as "both runs saw this defect", without merging the findings: an
-        // unsure merge would hide one, a missed agreement would hide a block.
-        // `--dedup off` has no adjudication, so the gate is disabled there and
-        // this map stays empty.
-        let agreement_seen = if options.dedup.mode == DedupMode::Off {
-            BTreeMap::new()
-        } else {
-            agreement_runs(&entries, &clusters, &agreement_clusters)
-        };
-        let mut merged = merge_clusters(&entries, &clusters);
-        merged.sort_by(|a, b| {
-            (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
-                &b.path,
-                b.line_start,
-                b.line_end,
-                b.pattern_id,
-            ))
-        });
-
-        let mut report = report;
-        report.merged_away = entries.len().saturating_sub(merged.len());
-        report.clusters = merged.len();
-        let _ = runs_total;
-        write_json(&output.join("dedup-report.json"), &report)?;
-        Ok((
-            ReviewInput { findings: merged },
-            report,
-            runs_seen,
-            agreement_seen,
-        ))
     }
+    sort_entries(&mut entries);
 
-    /// Adjudicate candidate pairs with the model, with an exact-key fallback.
-    async fn adjudicate(
-        &self,
-        options: &MultiReviewOptions,
-        entries: &[UnionEntry],
-        exact: &[Option<usize>],
-        output: &Path,
-    ) -> (Vec<Option<usize>>, Vec<Option<usize>>, DedupReport) {
-        let candidates = candidate_pairs(entries, options.dedup.window);
-        let provider = self.dedup_provider.unwrap_or(self.provider);
-        let mut report = DedupReport::disabled(DedupMode::Llm);
-        report.model = provider.model().to_string();
-        report.candidates = candidates.len();
-        if candidates.is_empty() {
+    let exact = exact_clusters(&entries);
+    let (clusters, agreement_clusters, report) = match options.dedup.mode {
+        DedupMode::Off => (
+            entries.iter().map(|_| None).collect::<Vec<_>>(),
+            entries.iter().map(|_| None).collect::<Vec<_>>(),
+            DedupReport::disabled(DedupMode::Off),
+        ),
+        DedupMode::Exact => (
+            exact.clone(),
+            exact,
+            DedupReport::disabled(DedupMode::Exact),
+        ),
+        DedupMode::Llm => {
+            adjudicate(dedup_provider, provider, options, &entries, &exact, output).await
+        }
+    };
+
+    let runs_seen = merged_runs(&entries, &clusters);
+    // The agreement gate also counts a pair the adjudicator called `unsure`
+    // as "both runs saw this defect", without merging the findings: an
+    // unsure merge would hide one, a missed agreement would hide a block.
+    // `--dedup off` has no adjudication, so the gate is disabled there and
+    // this map stays empty.
+    let agreement_seen = if options.dedup.mode == DedupMode::Off {
+        BTreeMap::new()
+    } else {
+        agreement_runs(&entries, &clusters, &agreement_clusters)
+    };
+    let mut merged = merge_clusters(&entries, &clusters);
+    merged.sort_by(|a, b| {
+        (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
+            &b.path,
+            b.line_start,
+            b.line_end,
+            b.pattern_id,
+        ))
+    });
+
+    let mut report = report;
+    report.merged_away = entries.len().saturating_sub(merged.len());
+    report.clusters = merged.len();
+    let _ = runs_total;
+    write_json(&output.join("dedup-report.json"), &report)?;
+    Ok((
+        ReviewInput { findings: merged },
+        report,
+        runs_seen,
+        agreement_seen,
+    ))
+}
+
+/// Adjudicate candidate pairs with the model, with an exact-key fallback.
+async fn adjudicate(
+    dedup_provider: Option<&dyn ReviewProvider>,
+    provider: &dyn ReviewProvider,
+    options: &MultiReviewOptions,
+    entries: &[UnionEntry],
+    exact: &[Option<usize>],
+    output: &Path,
+) -> (Vec<Option<usize>>, Vec<Option<usize>>, DedupReport) {
+    let candidates = candidate_pairs(entries, options.dedup.window);
+    let provider = dedup_provider.unwrap_or(provider);
+    let mut report = DedupReport::disabled(DedupMode::Llm);
+    report.model = provider.model().to_string();
+    report.candidates = candidates.len();
+    if candidates.is_empty() {
+        return (exact.to_vec(), exact.to_vec(), report);
+    }
+    let contract = match dedup_contract() {
+        Ok(contract) => contract,
+        Err(error) => {
+            report.status = "fallback".into();
+            report.reason = Some(format!("dedup contract is unavailable: {error:#}"));
             return (exact.to_vec(), exact.to_vec(), report);
         }
-        let contract = match dedup_contract() {
-            Ok(contract) => contract,
+    };
+
+    let cache_path = options
+        .dedup
+        .cache_path
+        .clone()
+        .unwrap_or_else(|| output.join("dedup-cache.jsonl"));
+    let mut cache = load_cache(&cache_path);
+
+    let mut audit: Vec<Value> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    // `same` or `unsure`: the gate's view of which runs saw the same defect.
+    let mut agreement_edges: Vec<(usize, usize)> = Vec::new();
+    let batch_size = options.dedup.batch.max(1);
+    for (batch_index, chunk) in candidates.chunks(batch_size).enumerate() {
+        let mut pending: Vec<(usize, usize)> = Vec::new();
+        for (i, j) in chunk {
+            let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
+            match cache.get(&key) {
+                Some(hit) => {
+                    report.cache_hits += 1;
+                    match hit.verdict.as_str() {
+                        "same" => {
+                            edges.push((*i, *j));
+                            agreement_edges.push((*i, *j));
+                        }
+                        "unsure" => agreement_edges.push((*i, *j)),
+                        _ => {}
+                    }
+                    audit.push(audit_line(
+                        entries,
+                        *i,
+                        *j,
+                        &hit.verdict,
+                        hit.reason.clone(),
+                        &report.model,
+                        &report.prompt_sha256,
+                        &report.schema_sha256,
+                        batch_index,
+                        "cache",
+                    ));
+                }
+                None => pending.push((*i, *j)),
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        report.batches += 1;
+        let mut calls = 0usize;
+        let mut batch_usage: Vec<Value> = Vec::new();
+        match call_adjudication(
+            provider,
+            &contract,
+            entries,
+            &pending,
+            &mut calls,
+            &mut batch_usage,
+        )
+        .await
+        {
+            Ok(verdicts) => {
+                report.calls += calls;
+                report.usage.extend(batch_usage);
+                for ((i, j), (verdict, reason)) in pending.iter().zip(verdicts) {
+                    let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
+                    cache.insert(
+                        key,
+                        CacheEntry {
+                            verdict: verdict.clone(),
+                            reason: reason.clone(),
+                        },
+                    );
+                    match verdict.as_str() {
+                        "same" => {
+                            edges.push((*i, *j));
+                            agreement_edges.push((*i, *j));
+                        }
+                        "unsure" => agreement_edges.push((*i, *j)),
+                        _ => {}
+                    }
+                    audit.push(audit_line(
+                        entries,
+                        *i,
+                        *j,
+                        &verdict,
+                        reason,
+                        &report.model,
+                        &report.prompt_sha256,
+                        &report.schema_sha256,
+                        batch_index,
+                        "llm",
+                    ));
+                }
+            }
             Err(error) => {
                 report.status = "fallback".into();
-                report.reason = Some(format!("dedup contract is unavailable: {error:#}"));
+                // The rejected attempts were billed too: a repair that never
+                // arrived still consumed tokens, so both the count and the
+                // usage of this batch stay in the report.
+                report.calls += calls;
+                report.usage.extend(batch_usage);
+                report.reason = Some(format!(
+                    "adjudication failed, fell back to exact keys: {error:#}"
+                ));
+                eprintln!("errwise: dedup fell back to exact keys: {error:#}");
                 return (exact.to_vec(), exact.to_vec(), report);
             }
-        };
-
-        let cache_path = options
-            .dedup
-            .cache_path
-            .clone()
-            .unwrap_or_else(|| output.join("dedup-cache.jsonl"));
-        let mut cache = load_cache(&cache_path);
-
-        let mut audit: Vec<Value> = Vec::new();
-        let mut edges: Vec<(usize, usize)> = Vec::new();
-        // `same` or `unsure`: the gate's view of which runs saw the same defect.
-        let mut agreement_edges: Vec<(usize, usize)> = Vec::new();
-        let batch_size = options.dedup.batch.max(1);
-        for (batch_index, chunk) in candidates.chunks(batch_size).enumerate() {
-            let mut pending: Vec<(usize, usize)> = Vec::new();
-            for (i, j) in chunk {
-                let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
-                match cache.get(&key) {
-                    Some(hit) => {
-                        report.cache_hits += 1;
-                        match hit.verdict.as_str() {
-                            "same" => {
-                                edges.push((*i, *j));
-                                agreement_edges.push((*i, *j));
-                            }
-                            "unsure" => agreement_edges.push((*i, *j)),
-                            _ => {}
-                        }
-                        audit.push(audit_line(
-                            entries,
-                            *i,
-                            *j,
-                            &hit.verdict,
-                            hit.reason.clone(),
-                            &report.model,
-                            &report.prompt_sha256,
-                            &report.schema_sha256,
-                            batch_index,
-                            "cache",
-                        ));
-                    }
-                    None => pending.push((*i, *j)),
-                }
-            }
-            if pending.is_empty() {
-                continue;
-            }
-            report.batches += 1;
-            let mut calls = 0usize;
-            let mut batch_usage: Vec<Value> = Vec::new();
-            match self
-                .call_adjudication(
-                    provider,
-                    &contract,
-                    entries,
-                    &pending,
-                    &mut calls,
-                    &mut batch_usage,
-                )
-                .await
-            {
-                Ok(verdicts) => {
-                    report.calls += calls;
-                    report.usage.extend(batch_usage);
-                    for ((i, j), (verdict, reason)) in pending.iter().zip(verdicts) {
-                        let key = pair_cache_key(&entries[*i].finding, &entries[*j].finding);
-                        cache.insert(
-                            key,
-                            CacheEntry {
-                                verdict: verdict.clone(),
-                                reason: reason.clone(),
-                            },
-                        );
-                        match verdict.as_str() {
-                            "same" => {
-                                edges.push((*i, *j));
-                                agreement_edges.push((*i, *j));
-                            }
-                            "unsure" => agreement_edges.push((*i, *j)),
-                            _ => {}
-                        }
-                        audit.push(audit_line(
-                            entries,
-                            *i,
-                            *j,
-                            &verdict,
-                            reason,
-                            &report.model,
-                            &report.prompt_sha256,
-                            &report.schema_sha256,
-                            batch_index,
-                            "llm",
-                        ));
-                    }
-                }
-                Err(error) => {
-                    report.status = "fallback".into();
-                    // The rejected attempts were billed too: a repair that never
-                    // arrived still consumed tokens, so both the count and the
-                    // usage of this batch stay in the report.
-                    report.calls += calls;
-                    report.usage.extend(batch_usage);
-                    report.reason = Some(format!(
-                        "adjudication failed, fell back to exact keys: {error:#}"
-                    ));
-                    eprintln!("errwise: dedup fell back to exact keys: {error:#}");
-                    return (exact.to_vec(), exact.to_vec(), report);
-                }
-            }
         }
-
-        for line in &audit {
-            match line["verdict"].as_str().unwrap_or_default() {
-                "same" => report.same += 1,
-                "different" => report.different += 1,
-                _ => report.unsure += 1,
-            }
-        }
-        save_cache(&cache_path, &cache).ok();
-
-        // Union-find over the `same` edges. `unsure` is deliberately not a
-        // merge edge: a wrong merge hides a finding, a missed merge only adds
-        // one. The gate, however, does count an `unsure` pair: two runs that
-        // probably saw the same defect is exactly the agreement it measures.
-        let clusters = components(entries.len(), &edges);
-        let agreement_clusters = components(entries.len(), &agreement_edges);
-        write_audit(output, &audit, entries, &clusters).ok();
-        (clusters, agreement_clusters, report)
     }
 
-    /// One adjudication: Thegan's loop, one round, and one more for a refused
-    /// submission. There is no inspection tool — the prompt carries the
-    /// findings — so the model's only move is the verdict tool.
-    async fn call_adjudication(
-        &self,
-        provider: &dyn ReviewProvider,
-        contract: &ToolContract,
-        entries: &[UnionEntry],
-        pairs: &[(usize, usize)],
-        calls: &mut usize,
-        usage: &mut Vec<Value>,
-    ) -> Result<Vec<(String, String)>> {
-        let prompt = adjudication_prompt(entries, pairs);
-        let spec = json!({
-            "type": "function",
-            "function": {
-                "name": contract.tool_name,
-                "description": contract.description,
-                "parameters": contract.parameters.clone(),
-            }
-        });
-        let submit: super::agent::Submit = {
-            let expected = pairs.to_vec();
-            std::sync::Arc::new(move |args: &Value| match parse_verdicts(args, &expected) {
-                Ok(_) => Ok(
-                    "accepted: the verdicts are recorded. Reply with one short line and stop."
-                        .to_string(),
-                ),
-                Err(error) => Err(format!(
-                    "rejected: {error}. Return one verdict for every pair id, using the exact \
-                     ids above."
-                )),
-            })
-        };
-        let turn = super::agent::run_turn(super::agent::TurnRequest {
-            provider,
-            system_prompt: contract.system_prompt,
-            user_prompt: &prompt,
-            root: None,
-            files: None,
-            tool_name: contract.tool_name,
-            spec,
-            submit,
-            max_steps: 2,
-            require_inspection: false,
-            trace: None,
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-        // Record the usage before inspecting the payload: a billed call whose
-        // answer is rejected still costs money.
-        *calls += turn
-            .usage
-            .first()
-            .and_then(|usage| usage["calls"].as_u64())
-            .unwrap_or(1) as usize;
-        usage.extend(turn.usage.iter().cloned());
-
-        match turn.accepted {
-            Some(payload) => {
-                parse_verdicts(&payload, pairs).map_err(|error| anyhow::anyhow!("{error}"))
-            }
-            None => Err(anyhow::anyhow!(
-                "{}",
-                turn.error
-                    .unwrap_or_else(|| "the model never submitted verdicts".to_string())
-            )),
+    for line in &audit {
+        match line["verdict"].as_str().unwrap_or_default() {
+            "same" => report.same += 1,
+            "different" => report.different += 1,
+            _ => report.unsure += 1,
         }
+    }
+    save_cache(&cache_path, &cache).ok();
+
+    // Union-find over the `same` edges. `unsure` is deliberately not a
+    // merge edge: a wrong merge hides a finding, a missed merge only adds
+    // one. The gate, however, does count an `unsure` pair: two runs that
+    // probably saw the same defect is exactly the agreement it measures.
+    let clusters = components(entries.len(), &edges);
+    let agreement_clusters = components(entries.len(), &agreement_edges);
+    write_audit(output, &audit, entries, &clusters).ok();
+    (clusters, agreement_clusters, report)
+}
+
+/// One adjudication: Thegan's loop, one round, and one more for a refused
+/// submission. There is no inspection tool — the prompt carries the
+/// findings — so the model's only move is the verdict tool.
+async fn call_adjudication(
+    provider: &dyn ReviewProvider,
+    contract: &ToolContract,
+    entries: &[UnionEntry],
+    pairs: &[(usize, usize)],
+    calls: &mut usize,
+    usage: &mut Vec<Value>,
+) -> Result<Vec<(String, String)>> {
+    let prompt = adjudication_prompt(entries, pairs);
+    let spec = json!({
+        "type": "function",
+        "function": {
+            "name": contract.tool_name,
+            "description": contract.description,
+            "parameters": contract.parameters.clone(),
+        }
+    });
+    let submit: super::agent::Submit = {
+        let expected = pairs.to_vec();
+        std::sync::Arc::new(move |args: &Value| match parse_verdicts(args, &expected) {
+            Ok(_) => Ok(
+                "accepted: the verdicts are recorded. Reply with one short line and stop."
+                    .to_string(),
+            ),
+            Err(error) => Err(format!(
+                "rejected: {error}. Return one verdict for every pair id, using the exact \
+                 ids above."
+            )),
+        })
+    };
+    let turn = super::agent::run_turn(super::agent::TurnRequest {
+        provider,
+        system_prompt: contract.system_prompt,
+        user_prompt: &prompt,
+        root: None,
+        files: None,
+        tool_name: contract.tool_name,
+        spec,
+        submit,
+        max_steps: 2,
+        require_inspection: false,
+        trace: None,
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    // Record the usage before inspecting the payload: a billed call whose
+    // answer is rejected still costs money.
+    *calls += turn
+        .usage
+        .first()
+        .and_then(|usage| usage["calls"].as_u64())
+        .unwrap_or(1) as usize;
+    usage.extend(turn.usage.iter().cloned());
+
+    match turn.accepted {
+        Some(payload) => {
+            parse_verdicts(&payload, pairs).map_err(|error| anyhow::anyhow!("{error}"))
+        }
+        None => Err(anyhow::anyhow!(
+            "{}",
+            turn.error
+                .unwrap_or_else(|| "the model never submitted verdicts".to_string())
+        )),
     }
 }
 
