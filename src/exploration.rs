@@ -17,11 +17,125 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ScoredFinding, ScoredReport};
+use crate::providers::{ReviewProvider, SamplingOptions};
+use crate::review::multi::DedupOptions;
 use crate::review::multi::MultiRunReport;
 use crate::review::ReviewOutcome;
+use crate::review::{
+    default_excludes, ArtefactMode, MultiReviewOptions, MultiReviewer, RefuteOptions, ReviewMode,
+    ReviewOptions,
+};
+use crate::scope::ReviewScope;
 
 /// Version of the `exploration.json` schema.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// What an exploration run is given. Its own options, not the review's: an
+/// exploration has no rules, no gate and no baseline, and the type says so
+/// instead of carrying fields it would always leave empty.
+#[derive(Debug, Clone)]
+pub struct ExploreOptions {
+    pub repo: PathBuf,
+    pub mode: ReviewMode,
+    pub scope: Option<ReviewScope>,
+    pub extend_prompt: Option<PathBuf>,
+    pub policy_path: Option<PathBuf>,
+    /// Where `exploration.json` goes. The pipeline's own record goes under
+    /// `<output_dir>/diagnosis`.
+    pub output_dir: PathBuf,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub max_file_bytes: usize,
+    pub context_lines: usize,
+    pub max_steps: usize,
+    pub strict: bool,
+    pub sampling: SamplingOptions,
+    pub runs: usize,
+    pub dedup: DedupOptions,
+    pub refute: RefuteOptions,
+}
+
+/// What an exploration run produced: where the artefact is, and the counts a
+/// caller prints. No verdict, no exit code.
+#[derive(Debug, Clone)]
+pub struct ExploreOutcome {
+    pub path: PathBuf,
+    pub runs_requested: usize,
+    pub runs_completed: usize,
+    pub runs_failed: usize,
+    pub observations: usize,
+    pub findings_total_across_runs: usize,
+    pub merged_away: usize,
+}
+
+/// Run an exploration: the N runs, the union of what they saw, and the artefact.
+///
+/// The pipeline is the exploration's own. It shares the kernel with the review —
+/// the selection, the turn, the union — but it applies no policy and no gate:
+/// the findings are recorded as they were reported, with no priority.
+pub async fn run(
+    provider: &dyn ReviewProvider,
+    dedup_provider: Option<&dyn ReviewProvider>,
+    refute_provider: Option<&dyn ReviewProvider>,
+    options: &ExploreOptions,
+) -> Result<ExploreOutcome> {
+    let exclude = if options.exclude.is_empty() {
+        default_excludes()
+    } else {
+        options.exclude.clone()
+    };
+    // The review's options are the pipeline's own record here: no rules, no
+    // gate, no baseline, and no scoring. The diagnosis artefacts land under
+    // `<output_dir>/diagnosis` so `exploration.json` stands alone next to them.
+    let review = ReviewOptions {
+        repo: options.repo.clone(),
+        mode: options.mode.clone(),
+        scope: options.scope,
+        extend_prompt: options.extend_prompt.clone(),
+        policy_path: options.policy_path.clone(),
+        output_dir: options.output_dir.join("diagnosis"),
+        artefacts: ArtefactMode::Diagnosis,
+        score: false,
+        rules: None,
+        baseline_path: None,
+        include: options.include.clone(),
+        exclude,
+        max_file_bytes: options.max_file_bytes,
+        context_lines: options.context_lines,
+        fail_on: Vec::new(),
+        baseline_aware: false,
+        strict: options.strict,
+        sampling: options.sampling.clone(),
+        max_steps: options.max_steps,
+        refute: options.refute.clone(),
+    };
+    let multi_options = MultiReviewOptions {
+        review,
+        runs: options.runs.max(1),
+        dedup: options.dedup.clone(),
+    };
+    let mut reviewer = MultiReviewer::new(provider);
+    if let Some(dedup_provider) = dedup_provider {
+        reviewer = reviewer.with_dedup_provider(dedup_provider);
+    }
+    if let Some(refute_provider) = refute_provider {
+        reviewer = reviewer.with_refute_provider(refute_provider);
+    }
+    let outcome = reviewer.run(&multi_options).await?;
+
+    let document = ExplorationDocument::from_outcome(&outcome.report, &outcome.runs, &outcome.run);
+    let path = document.write(&options.output_dir)?;
+
+    Ok(ExploreOutcome {
+        path,
+        runs_requested: outcome.run.runs_requested,
+        runs_completed: outcome.run.runs_completed,
+        runs_failed: outcome.run.runs_failed,
+        observations: outcome.report.findings.len(),
+        findings_total_across_runs: outcome.run.findings_total_across_runs,
+        merged_away: outcome.run.dedup.merged_away,
+    })
+}
 
 /// Name of the artefact an exploration run writes.
 pub const ARTIFACT: &str = "exploration.json";

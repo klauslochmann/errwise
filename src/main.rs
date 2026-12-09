@@ -798,92 +798,83 @@ async fn run(cli: Cli) -> Result<i32> {
                 args.common.model.clone(),
                 sampling.clone(),
             )?;
-
-            // An exploration carries no priority: it never gates, so it passes
-            // an empty band and nothing blocks. The run record then reads
-            // `blocking false` / `exit_code 0`, and the counter-check (default
-            // `all`) does not consult a priority either. There is no `--fail-on`
-            // on this command, and no historical P0/P1 band behind it.
-            // The pipeline's own artefacts go to a subdirectory of the output:
-            // an exploration's primary artefact is `exploration.json`, and the
-            // rest is the record of the runs for diagnosis. `Diagnosis` also
-            // suppresses the SARIF, the one file a CI scanner would consume.
-            let mut options = pipeline_options(
-                &args.common,
-                args.output.join("diagnosis"),
-                review_mode,
-                Vec::new(),
-                None,
-                false,
-                sampling,
-            );
-            options.artefacts = errwise::review::ArtefactMode::Diagnosis;
-            // An exploration does not score: its findings are recorded as they
-            // were reported, with no priority and nothing the policy would add.
-            options.score = false;
-
             let refute_provider = match &args.common.refute_model {
                 Some(model) if args.common.refute != errwise::review::RefuteMode::Off => {
                     Some(errwise::providers::make_provider(
                         args.common.provider,
                         model.clone(),
-                        options.sampling.clone(),
+                        sampling.clone(),
                     )?)
                 }
                 _ => None,
-            };
-
-            let dedup_options = DedupOptions {
-                mode: args.common.dedup,
-                window: args.common.dedup_window,
-                batch: args.common.dedup_batch,
-                cache_path: args.common.dedup_cache.clone(),
-            };
-            let multi_options = MultiReviewOptions {
-                review: options,
-                runs: args.common.runs,
-                dedup: dedup_options,
             };
             let dedup_provider = match (&args.common.dedup_model, args.common.dedup) {
                 (Some(model), DedupMode::Llm) => Some(errwise::providers::make_provider(
                     args.common.provider,
                     model.clone(),
-                    multi_options.review.sampling.clone(),
+                    sampling.clone(),
                 )?),
                 _ => None,
             };
 
-            let mut reviewer = MultiReviewer::new(&provider);
-            if let Some(dedup_provider) = &dedup_provider {
-                reviewer = reviewer.with_dedup_provider(dedup_provider);
-            }
-            if let Some(refute_provider) = &refute_provider {
-                reviewer = reviewer.with_refute_provider(refute_provider);
-            }
-
-            let outcome = reviewer.run(&multi_options).await?;
-
-            let document = errwise::exploration::ExplorationDocument::from_outcome(
-                &outcome.report,
-                &outcome.runs,
-                &outcome.run,
-            );
-            let path = document.write(&args.output)?;
+            // The exploration has its own pipeline: N runs, the union of what
+            // they saw, and `exploration.json`. No rules, no gate, no priority —
+            // an exploration is raw material for curation, never a build
+            // decision, so nothing here builds a gate.
+            let options = errwise::exploration::ExploreOptions {
+                repo: args.common.repo.clone(),
+                mode: review_mode,
+                scope: Some(args.common.scope),
+                extend_prompt: args.common.extend_prompt.clone(),
+                policy_path: args.common.policy.clone(),
+                output_dir: args.output.clone(),
+                include: args.common.include.clone(),
+                exclude: args.common.exclude.clone(),
+                max_file_bytes: args.common.max_file_bytes,
+                context_lines: args.common.context_lines,
+                max_steps: args.common.max_steps,
+                strict: args.common.strict,
+                sampling,
+                runs: args.common.runs,
+                dedup: DedupOptions {
+                    mode: args.common.dedup,
+                    window: args.common.dedup_window,
+                    batch: args.common.dedup_batch,
+                    cache_path: args.common.dedup_cache.clone(),
+                },
+                refute: errwise::review::RefuteOptions {
+                    mode: args.common.refute,
+                    max: args.common.refute_max,
+                    steps: args.common.refute_steps,
+                    cache_path: args.common.refute_cache.clone(),
+                },
+            };
+            let outcome = errwise::exploration::run(
+                &provider,
+                dedup_provider
+                    .as_ref()
+                    .map(|p| p as &dyn errwise::providers::ReviewProvider),
+                refute_provider
+                    .as_ref()
+                    .map(|p| p as &dyn errwise::providers::ReviewProvider),
+                &options,
+            )
+            .await?;
 
             println!(
                 "errwise: explored {} run(s), {} observation(s) ({} before dedup, {} merged) — {}",
-                outcome.run.runs_completed,
-                outcome.report.findings.len(),
-                outcome.run.findings_total_across_runs,
-                outcome.run.dedup.merged_away,
-                path.display()
+                outcome.runs_completed,
+                outcome.observations,
+                outcome.findings_total_across_runs,
+                outcome.merged_away,
+                outcome.path.display()
             );
-            if outcome.run.runs_failed > 0 {
+            if outcome.runs_failed > 0 {
                 eprintln!(
                     "errwise: warning: {} of {} run(s) failed; the support count rests on the {} completed run(s)",
-                    outcome.run.runs_failed,
-                    outcome.run.runs_requested,
-                    outcome.run.runs_completed
+                    outcome.runs_failed,
+                    outcome.runs_requested,
+                    outcome.runs_completed
                 );
             }
             // Exploration never gates: a finding is not a result here, it is raw
@@ -891,6 +882,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // completed, and nothing else.
             Ok(EXIT_OK)
         }
+
         Command::Curate(args) => {
             let existing = errwise::curate::load_or_start(args.rules.as_deref(), args.scope)?;
             let material = errwise::curate::load_material(&args.sources, args.max_material_bytes)?;
