@@ -1219,6 +1219,7 @@ pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
 /// it costs, because there is no harmless reason to set it.
 pub const INSECURE_TLS_ENV: &str = "ERRWISE_INSECURE_TLS";
 
+
 /// Thegan's own provider, built from an errwise provider's vendor and key.
 ///
 /// The review runs on Thegan's agent loop now, and that loop owns its
@@ -1245,6 +1246,7 @@ fn bridge_provider_env(kind: ProviderKind) {
         (kind.endpoint_env(), thegan_api(kind).url_env()),
         (ENDPOINT_ENV, thegan::agent::ENDPOINT_ENV),
         (INSECURE_TLS_ENV, thegan::agent::INSECURE_TLS_ENV),
+        (DEBUG_DIR_ENV, thegan::agent::DEBUG_DIR_ENV),
     ];
     for (from, to) in pairs {
         if std::env::var_os(to).is_some() {

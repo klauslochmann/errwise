@@ -117,6 +117,11 @@ pub(super) async fn submit_unit(
         "type": "function",
         "function": {
             "name": TOOL_NAME,
+            // The submission schema is strict-friendly (`additionalProperties:
+            // false` everywhere), so a provider that enforces schemas is asked
+            // to: a malformed submission should be refused by the provider
+            // rather than discovered after it was paid for.
+            "strict": true,
             "description": "Submit evidence-backed findings for the review unit. Never assign \
                             severity. A submission that cites a line the source does not have, \
                             or that breaks the schema, is refused with the reason.",
