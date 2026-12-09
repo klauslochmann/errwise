@@ -666,6 +666,20 @@ fn select_unit<'a>(workspace: &'a Workspace, options: &ReviewOptions) -> Result<
     })
 }
 
+/// What one run's turn produced: the raw findings and the cost of the turn,
+/// with no policy applied. The review scores and gates it; the exploration
+/// records it as it stands.
+struct UnitTurn {
+    raw: ReviewInput,
+    infos: Vec<ReviewInfo>,
+    origins: Vec<FindingOrigin>,
+    usage: Vec<Value>,
+    observed_models: Vec<String>,
+    warnings: Vec<String>,
+    repair_attempts: usize,
+    protocol_retries: usize,
+}
+
 pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
     refute_provider: Option<&'a dyn ReviewProvider>,
@@ -765,42 +779,23 @@ impl<'a> Reviewer<'a> {
         result
     }
 
-    async fn run_inner(
+    /// One run's turn: the agent reads the unit and submits findings, and the
+    /// result is the raw finding set plus what the turn cost. This is the
+    /// shared kernel — no policy, no gate, no review artefact. What the
+    /// findings mean, and what is written beside them, is the caller's.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_unit_turn(
         &self,
         options: &ReviewOptions,
+        mode_name: &str,
+        inventory: &Inventory,
+        workspace_root: &Path,
+        diff_scope: Option<&DiffScope>,
+        skipped: &[SkippedFile],
+        files: Option<&[String]>,
+        prompt: &ReviewPrompt,
         started: Instant,
-        started_wall: std::time::SystemTime,
-    ) -> Result<ReviewOutcome> {
-        let profile = options.scope.unwrap_or_default().profile();
-        // The prompt is resolved once, here: the built-in one plus the user's
-        // extension, if any. Everything that sends or hashes a prompt uses this
-        // value, so what a run records is what it sent.
-        let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
-        // The rules are appended after the built-in prompt and after the user's
-        // extension: they add to the contract, they never replace it.
-        let prompt = match &options.rules {
-            Some(rules) => rules.apply_to(prompt),
-            None => prompt,
-        };
-        let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
-        let workspace = Workspace::discover(&options.repo)?;
-        let unit = select_unit(&workspace, options)?;
-        let UnitSelection {
-            selected,
-            skipped,
-            readable_paths,
-            mode,
-            base,
-            head,
-            diff_scope,
-            source,
-            repo_head,
-            repo_tree,
-            revision,
-            inventory,
-        } = unit;
-
-        let mode_name = mode;
+    ) -> Result<UnitTurn> {
         let run_dir = options.output_dir.join("run");
         std::fs::create_dir_all(&run_dir)
             .with_context(|| format!("create run artifact directory {}", run_dir.display()))?;
@@ -831,18 +826,18 @@ impl<'a> Reviewer<'a> {
             // what actually goes out, so the log does not suggest a payload the
             // model never received.
             eprintln!(
-                "errwise: review started ({} file(s), inventory {} chars; source is read via tools)",
-                inventory.paths.len(),
-                inventory.inventory.len()
-            );
+            "errwise: review started ({} file(s), inventory {} chars; source is read via tools)",
+            inventory.paths.len(),
+            inventory.inventory.len()
+        );
             let result = self
                 .submit_inventory(
-                    &inventory,
-                    workspace.root(),
-                    diff_scope.as_ref(),
-                    options.strict.then_some(readable_paths.as_slice()),
+                    inventory,
+                    workspace_root,
+                    diff_scope,
+                    files,
                     options,
-                    &prompt,
+                    prompt,
                 )
                 .await;
             let (mut attempts, turn_usage, turn_models) = match &result {
@@ -870,7 +865,7 @@ impl<'a> Reviewer<'a> {
                         repair_attempts += 1;
                     }
                     protocol_retries += success.protocol_retries;
-                    write_artifacts(&artifact_dir, &inventory, "ok", &mut attempts, None, &[])?;
+                    write_artifacts(&artifact_dir, inventory, "ok", &mut attempts, None, &[])?;
                     let mut input: ReviewInput = serde_json::from_value(success.payload)
                         .context("deserialize validated findings")?;
                     let before = input.findings.len();
@@ -910,7 +905,7 @@ impl<'a> Reviewer<'a> {
                     let partial_coverage = CoverageReport {
                         complete: false,
                         reviewed_files: infos.iter().flat_map(|info| info.files.clone()).collect(),
-                        skipped: skipped.clone(),
+                        skipped: skipped.to_vec(),
                         review: infos.clone(),
                     };
                     write_json(
@@ -959,7 +954,7 @@ impl<'a> Reviewer<'a> {
                     };
                     write_artifacts(
                         &artifact_dir,
-                        &inventory,
+                        inventory,
                         "error",
                         &mut attempts,
                         failure.provider_error.as_ref(),
@@ -1008,6 +1003,78 @@ impl<'a> Reviewer<'a> {
                 b.pattern_id,
             ))
         });
+
+        Ok(UnitTurn {
+            raw,
+            infos,
+            origins,
+            usage,
+            observed_models,
+            warnings,
+            repair_attempts,
+            protocol_retries,
+        })
+    }
+
+    async fn run_inner(
+        &self,
+        options: &ReviewOptions,
+        started: Instant,
+        started_wall: std::time::SystemTime,
+    ) -> Result<ReviewOutcome> {
+        let profile = options.scope.unwrap_or_default().profile();
+        // The prompt is resolved once, here: the built-in one plus the user's
+        // extension, if any. Everything that sends or hashes a prompt uses this
+        // value, so what a run records is what it sent.
+        let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
+        // The rules are appended after the built-in prompt and after the user's
+        // extension: they add to the contract, they never replace it.
+        let prompt = match &options.rules {
+            Some(rules) => rules.apply_to(prompt),
+            None => prompt,
+        };
+        let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
+        let workspace = Workspace::discover(&options.repo)?;
+        let unit = select_unit(&workspace, options)?;
+        let UnitSelection {
+            selected,
+            skipped,
+            readable_paths,
+            mode,
+            base,
+            head,
+            diff_scope,
+            source,
+            repo_head,
+            repo_tree,
+            revision,
+            inventory,
+        } = unit;
+
+        let mode_name = mode;
+        let turn = self
+            .run_unit_turn(
+                options,
+                mode_name,
+                &inventory,
+                workspace.root(),
+                diff_scope.as_ref(),
+                &skipped,
+                options.strict.then_some(readable_paths.as_slice()),
+                &prompt,
+                started,
+            )
+            .await?;
+        let UnitTurn {
+            raw,
+            infos,
+            origins,
+            usage,
+            observed_models,
+            mut warnings,
+            repair_attempts,
+            protocol_retries,
+        } = turn;
 
         let mut report = if options.score {
             policy.score(&raw)
