@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::model::ScoredReport;
+use crate::model::{Category, ScoredReport};
 
 /// The SARIF rule a finding points at: its rule id when the run applied a rule
 /// file, else the legacy pattern it still carries, else the tool itself.
@@ -42,16 +42,16 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
         .iter()
         .map(|finding| {
             let advisory = finding.agreement.is_some_and(|a| a.advisory);
-            let refuted = finding
-                .refutation
-                .as_ref()
-                .is_some_and(|refutation| refutation.refuted());
-            // Only an anchored rule of a blocking disposition fails a scan. An
-            // advisory finding, one below its quorum, or one the counter-check
-            // refuted is reported but must not look like a hard failure.
-            let blocking =
-                finding.gate.as_ref().is_some_and(|gate| gate.blocks()) && !advisory && !refuted;
-            let level = if blocking { "error" } else { "warning" };
+            // Three categories, three SARIF levels. Only a blocking finding fails
+            // a scan. An undecided counter-check is a `warning` like any other
+            // non-blocking finding; a refuted one is a `note`, because the run
+            // itself says the defect is probably not there.
+            let category = finding.category(false);
+            let level = match category {
+                Category::Blocking => "error",
+                Category::NonBlocking => "warning",
+                Category::LikelyFalsePositive => "note",
+            };
             json!({
                 "ruleId": rule_id_of(finding),
                 "level": level,
@@ -72,7 +72,8 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                     "rule": finding.gate.as_ref().and_then(|gate| gate.rule_id.clone()),
                     "baselineStatus": finding.baseline_status.as_str(),
                     "confidence": finding.confidence,
-                    "blocking": blocking,
+                    "blocking": category == Category::Blocking,
+                    "category": category.as_str(),
                     "advisory": advisory,
                     "agreement": finding.agreement.map(|a| json!({
                         "runsSeen": a.runs_seen,
@@ -80,7 +81,10 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "required": a.required,
                         "quorum": a.quorum
                     })),
-                    "refuted": refuted,
+                    "refuted": finding
+                        .refutation
+                        .as_ref()
+                        .is_some_and(|refutation| refutation.refuted()),
                     "refutation": finding.refutation.as_ref().map(|refutation| json!({
                         "verdict": refutation.verdict,
                         "reason": refutation.reason,
@@ -130,6 +134,33 @@ mod tests {
             },
         });
         report
+    }
+
+    #[test]
+    fn the_three_categories_are_three_sarif_levels() {
+        let refutation = |verdict: &str| crate::model::Refutation {
+            verdict: verdict.into(),
+            reason: "because".into(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: "p".into(),
+            schema_sha256: "s".into(),
+            usage: None,
+        };
+        let level = |verdict: Option<&str>| {
+            let mut report = report_with(Disposition::Blocking, true);
+            report.findings[0].refutation = verdict.map(refutation);
+            let sarif = render_sarif(&report);
+            sarif["runs"][0]["results"][0]["level"].clone()
+        };
+        // A blocking rule with a matching anchor is the only hard failure.
+        assert_eq!(level(None), "error");
+        assert_eq!(level(Some("stands")), "error");
+        // A finding nobody could settle is reported, not failed.
+        assert_eq!(level(Some("unsure")), "warning");
+        // And one the counter-check refuted is a note: the run says it is
+        // probably not a defect at all.
+        assert_eq!(level(Some("refuted")), "note");
     }
 
     #[test]

@@ -579,9 +579,23 @@ quote it managed to transcribe: the turn must have read something before it
 answers, but the lines it offers are recorded, not held to the source.
 
 A refuted finding keeps its rule but is
-reported as **not blocking**: `review.md` marks it, SARIF raises it as a
-`warning`, and it does not change the exit code. A provider error or an exhausted
-budget leaves the finding blocking.
+reported as **not blocking**: `review.md` groups it apart, SARIF raises it as a `note`, and it does not
+change the exit code.
+
+Every finding falls into one of **three categories**, and the report, the SARIF and the exit code all
+read the same one:
+
+- **likely false positive** — the counter-check refuted it: probably not a defect.
+  `review.md` groups it last, SARIF raises it as a `note`.
+- **non-blocking** — reported, but not worth a gate: the counter-check could not settle it
+  (`unsure`), a rule put it below blocking, its anchor did not match, or the run had no rules at all.
+  SARIF raises it as a `warning`.
+- **blocking** — it stops the gate. SARIF raises it as an `error`, and the exit code is `1`.
+
+`run.json` counts the three under `categories`. Only a `stands` verdict leaves the gate to the rules:
+the counter-check can only ever *remove* a block, and an `unsure` finding is one nobody could settle,
+so it is reported and it does not gate. A provider error or an exhausted budget therefore leaves the
+finding non-blocking, not blocking.
 
 The check runs on the union once. It is on by default, on **every** finding — a
 verdict on the low-priority findings is as useful as one on the blockers, and an

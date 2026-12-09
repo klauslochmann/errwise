@@ -65,13 +65,22 @@ It runs in both directions, and it matters in both:
 - in **review**, on every finding by default (`--refute all`), so a block is the opinion that survived
   an attempt to disprove it.
 
-It is fail-safe: a refuted finding keeps its rule but is reported
-as **not blocking** — `review.md` marks it, SARIF raises it as a `warning`, the exit code ignores it. A
-refutation whose evidence does not validate, a provider error, or an exhausted budget leaves the
-finding blocking. The counter-checks fan out five wide (`--refute-parallel`) and each gets a generous
+Every finding falls into one of **three categories**, and the report, the SARIF and the exit code all
+read the same one:
+
+- **likely false positive** — the counter-check refuted it. Grouped last in `review.md`, a `note` in
+  SARIF.
+- **non-blocking** — reported, but not worth a gate: the counter-check could not settle it (`unsure`),
+  a rule put it below blocking, its anchor did not match, or the run had no rules at all. A `warning`
+  in SARIF.
+- **blocking** — it stops the gate: an `error` in SARIF, and the exit code is `1`.
+
+`run.json` counts the three under `categories`. Only a `stands` verdict leaves the gate to the rules —
+the counter-check can only ever *remove* a block. The counter-checks fan out five wide
+(`--refute-parallel`) and each gets a generous
 round budget (`--refute-steps`, default 100): the budget is a runaway guard, not a cost control,
-because a counter-check that gives up returns `unsure` — which keeps the finding blocking, turning
-"I could not disprove it" into "I gave up" without changing the outcome.
+because a counter-check that gives up returns `unsure` — which keeps the finding reported rather than
+saying it is a defect.
 
 ## Where we are
 

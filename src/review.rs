@@ -127,8 +127,8 @@ pub async fn one_shot_checked(
 pub const DEFAULT_MAX_STEPS: usize = 1000;
 
 pub use multi::{
-    DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,
-    RunSummary,
+    CategoryCounts, DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer,
+    MultiRunReport, RunSummary,
 };
 
 /// What a run writes into its output directory.
@@ -270,6 +270,10 @@ pub struct RunReport {
     pub model: String,
     pub findings: usize,
     pub blocking: bool,
+    /// How the findings fall into the three categories. `blocking` above is the
+    /// same question as `categories.blocking > 0`, stated once for a reader who
+    /// only wants the gate.
+    pub categories: CategoryCounts,
     pub exit_code: i32,
     pub duration_ms: u128,
     pub base: Option<String>,
@@ -1547,6 +1551,7 @@ impl<'a> Reviewer<'a> {
             },
             findings: report.findings.len(),
             blocking,
+            categories: CategoryCounts::of(&report.findings, options.baseline_aware),
             exit_code,
             duration_ms: started.elapsed().as_millis(),
             base,

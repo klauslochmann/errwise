@@ -1865,7 +1865,17 @@ fn the_counter_check_can_clear_a_blocking_finding() {
         sarif["runs"][0]["results"][0]["properties"]["refuted"],
         true
     );
-    assert_eq!(sarif["runs"][0]["results"][0]["level"], "warning");
+    // A refuted finding is a `note`: the run itself says the defect is probably
+    // not there. It is not a hard failure, and not merely a warning either.
+    assert_eq!(sarif["runs"][0]["results"][0]["level"], "note");
+    assert_eq!(
+        sarif["runs"][0]["results"][0]["properties"]["category"],
+        "likely_false_positive"
+    );
+    // The three categories are counted in the run record.
+    assert_eq!(run["categories"]["likely_false_positive"], 1);
+    assert_eq!(run["categories"]["blocking"], 0);
+    assert_eq!(run["categories"]["non_blocking"], 0);
     assert!(output_dir.path().join("refutation.jsonl").is_file());
 }
 

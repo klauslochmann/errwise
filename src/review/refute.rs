@@ -639,7 +639,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::model::ReviewInput;
+    use crate::model::{Category, ReviewInput};
     use crate::providers::{Completion, ProviderError};
 
     fn refute_completion(name: &str, arguments: Value) -> Completion {
@@ -1093,9 +1093,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_provider_error_keeps_the_finding_blocking() {
+    async fn a_provider_error_is_recorded_as_unsure_and_does_not_block() {
         // The harness pins the retry policy to zero, so the first failure is
-        // the last one: the verdict is `unsure`, not a cache hit.
+        // the last one: the verdict is `unsure`, not a cache hit. An `unsure`
+        // finding is one nobody could settle, so it is reported and it does not
+        // gate — the counter-check can only ever remove a block.
         let provider = MockProvider::new(vec![
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
@@ -1115,7 +1117,8 @@ mod tests {
             report.findings[0].refutation.as_ref().unwrap().verdict,
             "unsure"
         );
-        assert!(report.blocks(false));
+        assert_eq!(report.findings[0].category(false), Category::NonBlocking);
+        assert!(!report.blocks(false));
         assert_eq!(summary.unsure, 1);
     }
 

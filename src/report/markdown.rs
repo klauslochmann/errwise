@@ -1,21 +1,26 @@
 use std::fmt::Write;
 
 use crate::baseline::{baseline_summary, BaselineDiff};
-use crate::model::{ScoredFinding, ScoredReport};
+use crate::model::{Category, ScoredFinding, ScoredReport};
 
 pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "## Errwise error-handling and reliability review");
     let _ = writeln!(out);
-    let blocking = report
-        .findings
-        .iter()
-        .filter(|finding| finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
-        .count();
+    let count = |category: Category| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| finding.category(false) == category)
+            .count()
+    };
     let _ = writeln!(
         out,
-        "{} finding(s); {blocking} blocking",
-        report.findings.len()
+        "{} finding(s): {} blocking, {} non-blocking, {} likely false positive",
+        report.findings.len(),
+        count(Category::Blocking),
+        count(Category::NonBlocking),
+        count(Category::LikelyFalsePositive),
     );
     if let Some(baseline) = baseline {
         let summary = baseline_summary(baseline);
@@ -45,35 +50,19 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let _ = writeln!(out, "No error-handling or reliability findings.");
         return out;
     }
-    let refuted = report
-        .findings
-        .iter()
-        .filter(|finding| finding.refutation.as_ref().is_some_and(|r| r.refuted()))
-        .count();
-    if refuted > 0 {
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "{refuted} finding(s) were refuted by the counter-check and do not block."
-        );
-    }
-
-    // A rule decides what is blocking, so a reader sees the blocking findings
-    // first and everything else as reported.
-    let blocking_findings: Vec<&ScoredFinding> = report
-        .findings
-        .iter()
-        .filter(|finding| finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
-        .collect();
-    let reported: Vec<&ScoredFinding> = report
-        .findings
-        .iter()
-        .filter(|finding| !finding.gate.as_ref().is_some_and(|gate| gate.blocks()))
-        .collect();
-    for (heading, group) in [
-        ("### Blocking", blocking_findings),
-        ("### Reported", reported),
+    // A rule decides what blocks, and the counter-check decides what is
+    // probably not a defect at all. A reader sees the findings that gate first,
+    // then the ones that do not, and last the ones the run itself doubts.
+    for (heading, category) in [
+        ("### Blocking", Category::Blocking),
+        ("### Non-blocking", Category::NonBlocking),
+        ("### Likely false positive", Category::LikelyFalsePositive),
     ] {
+        let group: Vec<&ScoredFinding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.category(false) == category)
+            .collect();
         if group.is_empty() {
             continue;
         }

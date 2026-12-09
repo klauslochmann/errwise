@@ -154,12 +154,12 @@ pub struct Agreement {
     pub advisory: bool,
 }
 
-/// The adversarial counter-check of one blocking finding.
+/// The adversarial counter-check of one finding.
 ///
 /// The priority gate and the agreement gate can block a finding; this is a
 /// third, evidence-bound gate that can only ever *remove* a block. A `refuted`
-/// verdict is a claim about the code, so it carries the evidence it rests on and
-/// is validated against the source before it is accepted.
+/// verdict is a claim about the code, made after the check read it; the quoted
+/// lines it offers ride along in the record but are not held to the source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Refutation {
     /// `refuted`, `stands` or `unsure`.
@@ -177,6 +177,12 @@ pub struct Refutation {
 impl Refutation {
     pub fn refuted(&self) -> bool {
         self.verdict == "refuted"
+    }
+
+    /// The counter-check ran and could not settle it. A finding nobody could
+    /// settle is reported, and it does not stop a build.
+    pub fn unsure(&self) -> bool {
+        self.verdict == "unsure"
     }
 }
 
@@ -219,6 +225,35 @@ pub struct Anchor {
     /// reader has to be able to check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// What a finding turned out to be once the gate and the counter-check have had
+/// their say.
+///
+/// Three outcomes, not two. "The defect is not there" and "the defect is there
+/// but not worth stopping a build over" are different claims, and a reader who
+/// sees them folded into one "not blocking" cannot tell which one they are
+/// looking at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    /// The counter-check refuted it: probably not a defect.
+    LikelyFalsePositive,
+    /// Reported, but not worth a gate: the counter-check could not settle it, a
+    /// rule put it below blocking, or the run had no rules at all.
+    NonBlocking,
+    /// It stops the gate.
+    Blocking,
+}
+
+impl Category {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LikelyFalsePositive => "likely_false_positive",
+            Self::NonBlocking => "non_blocking",
+            Self::Blocking => "blocking",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -273,9 +308,13 @@ impl ScoredFinding {
 
     /// Whether this single finding blocks. Only a rule decides: a finding the
     /// rules did not route — no rule file, or no rule claimed — does not block.
-    /// A refuted finding, or one below its agreement quorum, does not block
-    /// either. `baseline_aware` keeps a finding the baseline already knows from
+    /// A finding below its agreement quorum does not block either.
+    /// `baseline_aware` keeps a finding the baseline already knows from
     /// blocking.
+    ///
+    /// The counter-check can only ever *remove* a block, and it removes two:
+    /// `refuted` says the defect is not there, `unsure` says nobody could settle
+    /// it. Only a verdict of `stands` leaves the question to the rules.
     pub fn blocks(&self, baseline_aware: bool) -> bool {
         if baseline_aware
             && !matches!(
@@ -288,7 +327,7 @@ impl ScoredFinding {
         if self
             .refutation
             .as_ref()
-            .is_some_and(|refutation| refutation.refuted())
+            .is_some_and(|refutation| refutation.refuted() || refutation.unsure())
         {
             return false;
         }
@@ -301,6 +340,22 @@ impl ScoredFinding {
             Some(gate) => gate.blocks(),
             // No rule file: nothing routes the finding, so nothing blocks.
             None => false,
+        }
+    }
+
+    /// Which of the three categories this finding falls in.
+    ///
+    /// The counter-check comes first, because it is the only pass that makes a
+    /// claim about the code rather than about the rules: a refuted finding is
+    /// probably not a defect whatever the rules said, and an undecided one is a
+    /// finding nobody could settle. Only `stands` leaves the question to the
+    /// gate — which is [`Self::blocks`], so the two can never disagree.
+    pub fn category(&self, baseline_aware: bool) -> Category {
+        match self.refutation.as_ref().map(|r| r.verdict.as_str()) {
+            Some("refuted") => Category::LikelyFalsePositive,
+            Some("unsure") => Category::NonBlocking,
+            _ if self.blocks(baseline_aware) => Category::Blocking,
+            _ => Category::NonBlocking,
         }
     }
 }
@@ -430,6 +485,7 @@ mod tests {
         // No rule routes it, so it can never gate.
         assert!(scored.gate.is_none());
         assert!(!scored.blocks(false));
+        assert_eq!(scored.category(false), Category::NonBlocking);
         // And the record is free of the words a verdict would be read from.
         let json = serde_json::to_string(scored).unwrap();
         for banned in ["priority", "matched_rule", "reason", "facts"] {
@@ -438,5 +494,71 @@ mod tests {
         // What was reported rides along untouched.
         assert_eq!(scored.message, "commit failure is swallowed");
         assert_eq!(scored.evidence.len(), 1);
+    }
+
+    /// A finding routed to a blocking rule whose idiom is on the lines it points
+    /// at: the one case that gates, and the three things the counter-check can do
+    /// to it.
+    fn blocking_finding() -> ScoredFinding {
+        let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
+        scored.gate = Some(Gate {
+            rule_id: Some("er-r01".into()),
+            disposition: Disposition::Blocking,
+            anchor: Anchor {
+                hint: Some("pass".into()),
+                line: Some(19),
+                matched: true,
+                reason: None,
+            },
+        });
+        scored
+    }
+
+    fn refutation(verdict: &str) -> Refutation {
+        Refutation {
+            verdict: verdict.into(),
+            reason: "because".into(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: "p".into(),
+            schema_sha256: "s".into(),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn the_three_categories_follow_the_counter_check_and_the_gate() {
+        // No counter-check ran, the rule blocks: it gates.
+        let scored = blocking_finding();
+        assert_eq!(scored.category(false), Category::Blocking);
+        assert!(scored.blocks(false));
+
+        // `stands` leaves the question to the rules, so it still gates.
+        let mut stands = blocking_finding();
+        stands.refutation = Some(refutation("stands"));
+        assert_eq!(stands.category(false), Category::Blocking);
+
+        // `refuted` says the defect is not there: a likely false positive,
+        // whatever the rule said.
+        let mut refuted = blocking_finding();
+        refuted.refutation = Some(refutation("refuted"));
+        assert_eq!(refuted.category(false), Category::LikelyFalsePositive);
+        assert!(!refuted.blocks(false));
+
+        // `unsure` is a finding nobody could settle: reported, not gating.
+        let mut unsure = blocking_finding();
+        unsure.refutation = Some(refutation("unsure"));
+        assert_eq!(unsure.category(false), Category::NonBlocking);
+        assert!(!unsure.blocks(false));
+
+        // A rule that does not block, with no counter-check: non-blocking.
+        let mut advisory = blocking_finding();
+        advisory.gate.as_mut().unwrap().disposition = Disposition::Advisory;
+        assert_eq!(advisory.category(false), Category::NonBlocking);
+
+        // And a blocking rule whose anchor is not on the lines: non-blocking.
+        let mut unanchored = blocking_finding();
+        unanchored.gate.as_mut().unwrap().anchor.matched = false;
+        assert_eq!(unanchored.category(false), Category::NonBlocking);
     }
 }

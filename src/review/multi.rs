@@ -20,7 +20,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::{Agreement, BaselineStatus, Evidence, Finding, ReviewInput, ScoredReport};
+use crate::model::{
+    Agreement, BaselineStatus, Category, Evidence, Finding, ReviewInput, ScoredFinding,
+    ScoredReport,
+};
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
@@ -155,6 +158,28 @@ pub struct AgreementSummary {
     pub warning: Option<String>,
 }
 
+/// The three categories, counted. What a run reports at a glance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCounts {
+    pub blocking: usize,
+    pub non_blocking: usize,
+    pub likely_false_positive: usize,
+}
+
+impl CategoryCounts {
+    pub fn of(findings: &[ScoredFinding], baseline_aware: bool) -> Self {
+        let mut counts = Self::default();
+        for finding in findings {
+            match finding.category(baseline_aware) {
+                Category::Blocking => counts.blocking += 1,
+                Category::NonBlocking => counts.non_blocking += 1,
+                Category::LikelyFalsePositive => counts.likely_false_positive += 1,
+            }
+        }
+        counts
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MultiRunReport {
     pub tool: String,
@@ -169,6 +194,10 @@ pub struct MultiRunReport {
     pub findings_total_across_runs: usize,
     pub findings_per_run: Vec<usize>,
     pub blocking: bool,
+    /// How the union's findings fall into the three categories. `blocking`
+    /// above is the same question as `categories.blocking > 0`, stated once for
+    /// a reader who only wants the gate.
+    pub categories: CategoryCounts,
     pub exit_code: i32,
     pub duration_ms: u128,
     pub dedup: DedupReport,
@@ -497,6 +526,7 @@ impl<'a> MultiReviewer<'a> {
             findings_total_across_runs: summaries.iter().map(|summary| summary.findings).sum(),
             findings_per_run: summaries.iter().map(|summary| summary.findings).collect(),
             blocking,
+            categories: CategoryCounts::of(&report.findings, options.review.baseline_aware),
             exit_code,
             duration_ms: started.elapsed().as_millis(),
             dedup: dedup_report,
