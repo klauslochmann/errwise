@@ -58,6 +58,15 @@ const TRACE_RESULT_BYTES: usize = 2000;
 /// `edit`, `web_*`, `spawn`, `memory` — is left out by the filter.
 const ALLOWED_TOOLS: &[&str] = &["read", "grep", TOOL_NAME];
 
+/// Context budget for a review, in tokens. A review reads source files, which
+/// are far larger than a chat message, so it runs with a wider window than the
+/// chat default; the compaction trigger sits one reserve below it, leaving room
+/// for the summary request itself. `THEGAN_CONTEXT_WINDOW` overrides it.
+const REVIEW_CONTEXT_WINDOW: u64 = 250_000;
+
+/// Tokens kept free below the window for the compaction summary request.
+const REVIEW_CONTEXT_RESERVE: u64 = 16_384;
+
 /// The submission tool a caller adds to the agent's registry.
 ///
 /// `Ok` is the line the model is shown when the submission is accepted; `Err`
@@ -195,9 +204,19 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
         })
         .with_filter(allowed, Vec::new());
 
+    // A review reads whole files, so give it a context budget sized for that
+    // workload instead of the small chat default: at 100k the run compacted
+    // three times and re-read the same files after each checkpoint.
+    let window = std::env::var("THEGAN_CONTEXT_WINDOW")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(REVIEW_CONTEXT_WINDOW);
     let cfg = Config {
         system_prompt: system_prompt.to_string(),
         max_turns: max_steps.max(1) as u32,
+        context_window: Some(window),
+        compact_threshold: window.saturating_sub(REVIEW_CONTEXT_RESERVE).max(1),
         ..Config::default()
     };
     let mut agent = Agent::with_provider(cfg, registry, thegan_provider, system_prompt.to_string());
