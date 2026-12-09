@@ -53,10 +53,11 @@ const TOOL_NAME: &str = "submit_findings";
 /// How much of a tool result one trace line keeps.
 const TRACE_RESULT_BYTES: usize = 2000;
 
-/// The tools the review agent may call: Thegan's two read-only inspectors, and
-/// the submission. Everything else in Thegan's registry — `bash`, `write`,
-/// `edit`, `web_*`, `spawn`, `memory` — is left out by the filter.
-const ALLOWED_TOOLS: &[&str] = &["read", "grep", TOOL_NAME];
+/// The tools the review agent may call: Thegan's three read-only inspectors
+/// (`read`, `grep` and `list`), and the submission. Everything else in Thegan's
+/// registry — `bash`, `write`, `edit`, `web_*`, `spawn`, `memory` — is left out
+/// by the filter.
+const ALLOWED_TOOLS: &[&str] = &["read", "grep", "list", TOOL_NAME];
 
 /// Context budget for a review, in tokens. A review reads source files, which
 /// are far larger than a chat message, so it runs with a wider window than the

@@ -18,12 +18,16 @@ Tools:
   expression unless `literal` is true: `a|b` is an alternation, not the text
   "a|b", so pass `literal: true` when the name you are looking for contains
   regex characters. `context` adds the lines around each match.
+- list {path, limit}: list the entries of one directory, like `ls`. A directory
+  ends with `/`; entries are sorted. `path` defaults to the whole reviewed
+  tree. Use it to see what a directory holds before reading a file.
 - submit_findings: submit your findings, exactly once, when you are done.
 
 How to work:
 1. Work from the inventory, not through it. It is a map of what is under
-   review, not a reading list: do not read every file end to end. Use `grep`
-   to find the sites this review is about, then read the ranges a hit points at.
+   review, not a reading list: do not read every file end to end. Use `list`
+   to see what a directory holds, `grep` to find the sites this review is
+   about, then read the ranges a hit points at.
 2. Read before you judge, and read narrowly. A submission that cites a line the source does not have, or whose quote
    does not match the source, is refused and you have to fix it. Read the range the search points
    to; read a whole file in one call only when it is small.
