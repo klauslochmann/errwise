@@ -2216,12 +2216,18 @@ mod tests {
             Ok((
                 message,
                 thegan::agent::Usage {
-                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    prompt_tokens: usage
+                        .get("prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     completion_tokens: usage
                         .get("completion_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    total_tokens: usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     cost: usage.get("cost").and_then(Value::as_f64),
                 },
             ))
@@ -2240,9 +2246,9 @@ mod tests {
         /// The review runs on Thegan's loop, which owns its provider; this
         /// hands it the scripted one.
         fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
-                self.clone(),
-            )))
+            Some(thegan::agent::Provider::with_transport(
+                std::sync::Arc::new(self.clone()),
+            ))
         }
 
         async fn submit_contract(
@@ -2638,9 +2644,9 @@ mod tests {
             /// The review runs on Thegan's loop, so the failure is injected
             /// there: the wrapper is the transport, and it counts the calls.
             fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
-                    self.clone(),
-                )))
+                Some(thegan::agent::Provider::with_transport(
+                    std::sync::Arc::new(self.clone()),
+                ))
             }
         }
 
@@ -2682,10 +2688,8 @@ mod tests {
             fn round(
                 &self,
                 incoming: &[thegan::agent::Message],
-            ) -> std::result::Result<
-                (thegan::agent::Message, thegan::agent::Usage),
-                String,
-            > {
+            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
+            {
                 let call = {
                     let mut calls = self.calls.lock().unwrap();
                     *calls += 1;
