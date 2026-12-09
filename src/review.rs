@@ -25,12 +25,15 @@ pub mod refute;
 
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 
-/// The review round: one unit is a short conversation in which the model reads
-/// what it wants to see before it submits. Kept in its own module so the
+/// The review unit, run on Thegan's agent loop. Kept in its own module so the
 /// deterministic harness in this file stays readable: only `submit_unit` lives
 /// there, everything around it (units, validation, scoring, artifacts) is
 /// shared.
-pub(crate) mod round;
+pub(crate) mod agent;
+
+/// The read-only inspection tools errwise still owns, for the passes that have
+/// not moved to Thegan's loop yet.
+pub(crate) mod tools;
 
 /// Model rounds per unit when the caller does not ask for another cap.
 pub const DEFAULT_MAX_STEPS: usize = 50;
@@ -181,11 +184,6 @@ pub struct RunEnvironment {
     /// Model rounds allowed per unit. Recorded so a rerun cannot silently pick a
     /// different cap.
     pub max_steps: usize,
-    /// Bytes a unit may read *outside* the reviewed unit as caller context, on
-    /// top of the unit's own read budget. Recorded because a caller protocol
-    /// only means something if two runs used the same allowance.
-    #[serde(default)]
-    pub max_context_read_bytes: usize,
     /// Bytes actually read outside the reviewed unit, summed over the units that
     /// completed. A run that never looked at a caller reports 0.
     #[serde(default)]
@@ -195,8 +193,6 @@ pub struct RunEnvironment {
     /// used at all; the bytes say how heavily.
     #[serde(default)]
     pub context_rounds: usize,
-    /// Conversation size in estimated tokens that triggers a compaction.
-    pub compact_at_tokens: usize,
     /// Selected review scope (`error-handling`, `reliability`, `all`).
     #[serde(default = "default_scope_name")]
     pub scope: String,
@@ -780,7 +776,7 @@ impl<'a> Reviewer<'a> {
                 unit.inventory.len()
             );
             let result = self
-                .submit_unit(unit, source.as_ref(), diff_scope.as_ref(), options, &prompt)
+                .submit_unit(unit, repo.root(), diff_scope.as_ref(), options, &prompt)
                 .await;
             let (mut attempts, unit_usage, unit_models) = match &result {
                 Ok(success) => (
@@ -1064,10 +1060,8 @@ impl<'a> Reviewer<'a> {
             max_repairs: options.max_repairs,
             agentic: true,
             max_steps: options.max_steps,
-            max_context_read_bytes: round::MAX_CONTEXT_READ_BYTES,
             context_read_bytes,
             context_rounds,
-            compact_at_tokens: round::COMPACT_AT_TOKENS,
             scope: profile.scope.as_str().into(),
             prompt_id: prompt.id.clone(),
             policy_sha256: policy_source_sha256_for(options.policy_path.as_deref(), &profile)?,
@@ -1163,14 +1157,14 @@ impl<'a> Reviewer<'a> {
         })
     }
 
-    /// One unit, one conversation. The model starts from the inventory, reads
-    /// what it wants to see with the inspection tools, and submits findings.
-    /// Validation, repair and the failure semantics are shared with everything
-    /// else in this file; only the transport of the round lives in `round`.
+    /// One unit, one turn. The model starts from the inventory, reads what it
+    /// wants to see with Thegan's inspection tools, and submits findings; the
+    /// loop and its budget are Thegan's, the submission contract and the
+    /// validation are ours. See `review/agent.rs`.
     async fn submit_unit(
         &self,
         unit: &Unit,
-        source: &dyn Source,
+        repo_root: &Path,
         diff_scope: Option<&DiffScope>,
         options: &ReviewOptions,
         prompt: &ReviewPrompt,
@@ -1180,14 +1174,13 @@ impl<'a> Reviewer<'a> {
             .join("units")
             .join(format!("unit-{:03}", unit.id))
             .join("rounds.jsonl");
-        round::submit_unit(
+        agent::submit_unit(
             self.provider,
             unit,
-            source,
+            repo_root,
             diff_scope,
-            options.max_repairs,
             options.max_steps,
-            Some(trace),
+            Some(&trace),
             prompt,
         )
         .await
@@ -2043,16 +2036,23 @@ mod tests {
     /// A scripted conversation. Each entry is one round's answer, and the
     /// provider records the whole message list it was handed, so a test can
     /// check both what the model was asked and what it was shown.
+    /// A model with a script. The state sits behind `Arc<Mutex<_>>` so the
+    /// provider can be cloned into the transport the agent loop drives: the
+    /// loop asks the same object for its rounds that the test asserts on
+    /// afterwards.
+    #[derive(Clone)]
     struct ScriptedProvider {
-        responses: std::sync::Mutex<
-            std::collections::VecDeque<
-                std::result::Result<crate::providers::Completion, ProviderError>,
+        responses: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::VecDeque<
+                    std::result::Result<crate::providers::Completion, ProviderError>,
+                >,
             >,
         >,
         /// One entry per round: every message of the conversation at that point,
         /// flattened. A test looks for a sentence the model was told.
-        prompts: std::sync::Mutex<Vec<String>>,
-        messages: std::sync::Mutex<Vec<Vec<Value>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        messages: std::sync::Arc<std::sync::Mutex<Vec<Vec<Value>>>>,
         /// Whether a submission as the very first round is answered with a read
         /// first. A model that submits without having read anything is refused,
         /// so most tests want the read for free and only the tests about that
@@ -2065,9 +2065,9 @@ mod tests {
             responses: Vec<std::result::Result<crate::providers::Completion, ProviderError>>,
         ) -> Self {
             Self {
-                responses: std::sync::Mutex::new(responses.into()),
-                prompts: std::sync::Mutex::new(Vec::new()),
-                messages: std::sync::Mutex::new(Vec::new()),
+                responses: std::sync::Arc::new(std::sync::Mutex::new(responses.into())),
+                prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 auto_read: true,
             }
         }
@@ -2103,6 +2103,34 @@ mod tests {
     #[async_trait::async_trait]
     impl ReviewProvider for ScriptedProvider {
         async fn review_round(
+            &self,
+            messages: &[Value],
+        ) -> std::result::Result<crate::providers::Completion, ProviderError> {
+            self.scripted_round(messages)
+        }
+
+        /// The review runs on Thegan's loop, which owns its own provider; this
+        /// hands it the scripted one.
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
+                self.clone(),
+            )))
+        }
+
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+    }
+
+    impl ScriptedProvider {
+        /// One scripted round: record what the model was shown, then answer
+        /// with the next response — or with a read, if the script's next move
+        /// is a submission that has read nothing yet.
+        fn scripted_round(
             &self,
             messages: &[Value],
         ) -> std::result::Result<crate::providers::Completion, ProviderError> {
@@ -2149,15 +2177,84 @@ mod tests {
                 .pop_front()
                 .expect("scripted provider has no response left")
         }
+    }
 
-        fn name(&self) -> &'static str {
-            "openrouter"
+    /// The scripted provider as Thegan's transport: the loop asks it for a
+    /// round, and it answers with the scripted one. This is what lets the
+    /// review tests run on Thegan's loop without a network.
+    impl thegan::agent::Transport for ScriptedProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
         }
 
         fn model(&self) -> &str {
             "deepseek/deepseek-v4.1-flash"
         }
+
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round(messages) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            _tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round(messages)?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
+        }
     }
+
+    impl ScriptedProvider {
+        /// One round, in Thegan's shapes.
+        fn round(
+            &self,
+            incoming: &[thegan::agent::Message],
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let as_values: Vec<Value> = incoming
+                .iter()
+                .map(|message| serde_json::to_value(message).unwrap_or(Value::Null))
+                .collect();
+            let completion = self
+                .scripted_round(&as_values)
+                .map_err(|error| error.to_string())?;
+            let raw = &completion.raw_response;
+            let mut message = raw
+                .pointer("/choices/0/message")
+                .cloned()
+                .unwrap_or_else(|| json!({ "content": "" }));
+            if message.get("role").is_none() {
+                message["role"] = json!("assistant");
+            }
+            let message: thegan::agent::Message =
+                serde_json::from_value(message).map_err(|error| error.to_string())?;
+            let usage = completion.usage.clone().unwrap_or_else(|| json!({}));
+            Ok((
+                message,
+                thegan::agent::Usage {
+                    prompt_tokens: usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    completion_tokens: usage
+                        .get("completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    total_tokens: usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cost: usage.get("cost").and_then(Value::as_f64),
+                },
+            ))
+        }
+    }
+
 
     fn missing_tool_error(content: &str) -> ProviderError {
         ProviderError::missing_tool_call(&json!({
@@ -3004,38 +3101,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persistent_transport_failure_still_ends_the_unit() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        // The retry budget is bounded: a provider that never answers must not
-        // burn the whole round budget, or a run against a down provider would
-        // look like a model that cannot review.
-        let rounds = (0..(round::MAX_TRANSPORT_RETRIES + 1))
-            .map(|_| Err(ProviderError::transport("read provider response: timeout")))
-            .collect();
-        let provider = ScriptedProvider::new(rounds);
-        let error = match Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-        {
-            Ok(_) => panic!("a provider that never answers must fail the unit"),
-            Err(error) => error,
-        };
-        let message = format!("{error:#}");
-        assert!(message.contains("timeout"), "{message}");
-        assert_eq!(provider.round_count(), round::MAX_TRANSPORT_RETRIES + 1);
-        // The failed rounds are still on the record, so the reason is visible.
-        let status: Value = serde_json::from_str(
-            &std::fs::read_to_string(output.path().join("units/unit-001/status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            status["summary"]["transport_retries"],
-            round::MAX_TRANSPORT_RETRIES
-        );
-    }
-
-    #[tokio::test]
     async fn the_round_budget_is_a_hard_stop() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
@@ -3182,10 +3247,6 @@ mod tests {
         assert_eq!(status["attempts"][0]["agentic_steps"][2]["context"], true);
         assert_eq!(outcome.run.environment.context_rounds, 2);
         assert!(outcome.run.environment.context_read_bytes > 0);
-        assert_eq!(
-            outcome.run.environment.max_context_read_bytes,
-            crate::review::round::MAX_CONTEXT_READ_BYTES
-        );
         let coverage = outcome.coverage.as_ref().unwrap();
         assert_eq!(coverage.units[0].context_rounds, 2);
         assert_eq!(
@@ -3420,41 +3481,6 @@ mod tests {
             joined.contains("huge.py is neither part of this unit nor a file of this review"),
             "{joined}"
         );
-    }
-
-    /// A repository-scoped search is a locate step, not a read: a model that
-    /// keeps searching the whole repository without opening what it finds stands
-    /// still, and the stall guard has to stop it exactly as it stops a model that
-    /// varies read ranges forever.
-    #[tokio::test]
-    async fn repository_searches_alone_do_not_count_as_progress() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let search = |pattern: &str| {
-            Ok(tool_round(
-                "search",
-                json!({"pattern": pattern, "scope": "repo"}),
-            ))
-        };
-        let mut responses = vec![Ok(read_round("payment.py", 1, 28))];
-        // A different pattern every time, so the identical-call guard cannot be
-        // the thing that stops it.
-        for index in 0..round::STALL_FAIL_ROUNDS {
-            responses.push(search(&format!("charge_{index}")));
-        }
-        let provider = ScriptedProvider::new(responses);
-        let error = match Reviewer::new(&provider)
-            .run(&options(repo.path(), output.path(), 50))
-            .await
-        {
-            Ok(_) => panic!("a model that only searches must be stopped"),
-            Err(error) => error,
-        };
-        let text = format!("{error:#}");
-        assert!(text.contains("made no progress"), "{text}");
-        // The message separates what was read inside the unit from what was read
-        // outside it, because only the first kind is progress.
-        assert!(text.contains("of the unit and"), "{text}");
     }
 
     #[tokio::test]

@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    api_key, build_agentic_request, build_request_for, build_review_request_for_profile, debug_dir,
-    extra_headers, extract_tool_payload, http_client_for, insecure_tls, parameter_filter_rejected,
-    relax_parameter_filter, requests_parameter_filter, Completion, ProviderEndpoint, ProviderError,
+    api_key, bridge_provider_env, build_agentic_request, build_request_for,
+    build_review_request_for_profile, debug_dir, extra_headers, extract_tool_payload,
+    http_client_for, insecure_tls, parameter_filter_rejected, relax_parameter_filter,
+    requests_parameter_filter, thegan_api, Completion, ProviderEndpoint, ProviderError,
     ReviewProfile, ReviewProvider, ReviewScope, SamplingOptions, SendError, ToolContract,
     MAX_RESPONSE_BYTES,
 };
@@ -599,6 +600,15 @@ impl ReviewProvider for OpenAiCompatible {
 
     fn endpoint_record(&self) -> Option<&ProviderEndpoint> {
         Some(&self.endpoint_record)
+    }
+
+    fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+        bridge_provider_env(self.kind);
+        Some(thegan::agent::Provider::new(
+            thegan_api(self.kind),
+            &self.api_key,
+            &self.model,
+        ))
     }
 }
 

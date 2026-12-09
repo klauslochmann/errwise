@@ -462,6 +462,15 @@ pub trait ReviewProvider: Send + Sync {
         None
     }
 
+    /// A Thegan provider built from this one's vendor, key and endpoint.
+    ///
+    /// The review runs on Thegan's agent loop, and that loop owns its provider.
+    /// `None` for an in-process double: it has no transport to hand over, and a
+    /// review run therefore needs a real provider.
+    fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+        None
+    }
+
     /// Run one call under an explicit tool contract. Providers that only know
     /// the finding submission tool keep the default, which fails loudly rather
     /// than silently reusing the wrong tool.
@@ -1209,6 +1218,44 @@ pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
 /// Opt-in switch that stops verifying TLS certificates. A name that says what
 /// it costs, because there is no harmless reason to set it.
 pub const INSECURE_TLS_ENV: &str = "ERRWISE_INSECURE_TLS";
+
+/// Thegan's own provider, built from an errwise provider's vendor and key.
+///
+/// The review runs on Thegan's agent loop now, and that loop owns its
+/// provider. `None` for an in-process double: it has no transport to hand over.
+fn thegan_api(kind: ProviderKind) -> thegan::agent::Api {
+    match kind {
+        ProviderKind::Openai => thegan::agent::Api::OpenAi,
+        ProviderKind::Openrouter => thegan::agent::Api::OpenRouter,
+    }
+}
+
+/// Translate errwise's provider environment into Thegan's.
+///
+/// `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_<KIND>`, `ERRWISE_HEADERS` and
+/// `ERRWISE_INSECURE_TLS` predate the review running on Thegan's loop, and a
+/// pipeline that sets them has to keep working. Each is copied to its Thegan
+/// name — and only when that name is not already set, so a deployment can move
+/// over at its own pace.
+///
+/// Called once, while the provider is being built, before any turn runs;
+/// `set_var` is process-global, and this is the one place that writes it.
+fn bridge_provider_env(kind: ProviderKind) {
+    let pairs = [
+        (kind.endpoint_env(), thegan_api(kind).url_env()),
+        (ENDPOINT_ENV, thegan::agent::ENDPOINT_ENV),
+        (HEADERS_ENV, thegan::agent::HEADERS_ENV),
+        (INSECURE_TLS_ENV, thegan::agent::INSECURE_TLS_ENV),
+    ];
+    for (from, to) in pairs {
+        if std::env::var_os(to).is_some() {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(from) {
+            std::env::set_var(to, value);
+        }
+    }
+}
 
 /// Read an environment variable, treating "set but not valid UTF-8" as an
 /// error instead of a silent fallback: a mistyped endpoint or header would
