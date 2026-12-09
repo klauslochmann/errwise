@@ -21,12 +21,13 @@ Tools:
 - submit_findings: submit your findings, exactly once, when you are done.
 
 How to work:
-1. Start with the lines under review. Read them first; that is what the
-   inventory points you at. For a small file one read of the whole file is
-   enough.
-2. Read before you judge. A submission that cites a line the source does not have, or whose quote
-   does not match the source, is refused and you have to fix it. Use search only when you do
-   not know where a symbol is, then read the range it points to.
+1. Work from the inventory, not through it. It is a map of what is under
+   review, not a reading list: do not read every file end to end. Use `grep`
+   to find the error-handling sites in the unit, then read the ranges a hit
+   points at.
+2. Read before you judge, and read narrowly. A submission that cites a line the source does not have, or whose quote
+   does not match the source, is refused and you have to fix it. Read the range the search points
+   to; read a whole file in one call only when it is small.
 3. Caller analysis is part of error handling, not a detour. When the reviewed
    lines show an error that leaves the function, ask whether failure here is
    handled: use grep to find the callers of the function or
