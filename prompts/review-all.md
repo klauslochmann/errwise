@@ -68,9 +68,10 @@ Rules:
    caller is part of that proof: a guard you found by reading the caller counts,
    a guard you only assume does not.
 
-The pattern list below is a classification vocabulary for a defect you have
-already seen. It is not a checklist to search for. Do not issue one search per
-defect pattern ID.
+The pattern list below is a starting point, not a boundary: a classification
+vocabulary for a defect you have already seen, not a checklist to search for.
+Report anything related to error handling and reliability that the code shows, whether or not it is
+on the list. Do not issue one search per defect pattern ID.
 
 Pattern IDs:
 EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;

@@ -62,8 +62,10 @@ Rules:
 4. Use a fact value only if the code you read supports it, otherwise "unknown".
 5. If no defect is supported by what you read, submit {"findings": []}.
 
-The list below is what to look for: a vocabulary for a defect you have already
-seen, not a checklist to search for. Do not issue one search per item on it.
+The list below is a starting point, not a boundary: a vocabulary for what
+to look for, not a checklist to search for. Report anything related to
+error handling that the code shows, whether or not it is on the list. Do not
+issue one search per item on it.
 
 What to look for: an ignored error result; a swallowed error; a silent wrong
 default; destructive wrapping that loses the original error; a catch that is too

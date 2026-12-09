@@ -62,9 +62,10 @@ Rules:
 4. Use a fact value only if the code you read supports it, otherwise "unknown".
 5. If no defect is supported by what you read, submit {"findings": []}.
 
-The pattern list below is a classification vocabulary for a defect you have
-already seen. It is not a checklist to search for. Do not issue one search per
-defect pattern ID.
+The pattern list below is a starting point, not a boundary: a classification
+vocabulary for a defect you have already seen, not a checklist to search for.
+Report anything related to error handling that the code shows, whether or not it is
+on the list. Do not issue one search per defect pattern ID.
 
 Pattern IDs:
 EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;

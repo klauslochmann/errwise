@@ -71,8 +71,10 @@ Rules:
    caller is part of that proof: a guard you found by reading the caller counts,
    a guard you only assume does not.
 
-The list below is what to look for: a vocabulary for a defect you have already
-seen, not a checklist to search for. Do not issue one search per item on it.
+The list below is a starting point, not a boundary: a vocabulary for what
+to look for, not a checklist to search for. Report anything related to
+reliability that the code shows, whether or not it is on the list. Do not
+issue one search per item on it.
 
 Reliability, what to look for:
 - a non-idempotent retry: a retried or redelivered operation can repeat a
