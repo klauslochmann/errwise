@@ -68,7 +68,10 @@ It runs in both directions, and it matters in both:
 It is fail-safe: a refuted finding keeps its rule but is reported
 as **not blocking** — `review.md` marks it, SARIF raises it as a `warning`, the exit code ignores it. A
 refutation whose evidence does not validate, a provider error, or an exhausted budget leaves the
-finding blocking.
+finding blocking. The counter-checks fan out five wide (`--refute-parallel`) and each gets a generous
+round budget (`--refute-steps`, default 100): the budget is a runaway guard, not a cost control,
+because a counter-check that gives up returns `unsure` — which keeps the finding blocking, turning
+"I could not disprove it" into "I gave up" without changing the outcome.
 
 ## Where we are
 
@@ -80,9 +83,18 @@ union of the runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union
 above it: the exploration writes `exploration.json`, the review gates and
 writes the SARIF a scanner reads. `--strict` confines the read-only tools to the reviewed files.
 
-Still a design: the gym as the instrument that would authorise a rule, and the promotion threshold
-that decides how much evidence a rule needs. Curation measures nothing yet — a human reads the
-candidate.
+A **repo-wide run is not one turn**. One turn over a whole repository is exactly where recall
+collapses: the transcript is compacted mid-run and the model re-reads the same files. So the kernel
+forms **units** first — a model groups the files, a deterministic packer turns the groups into
+budget-sized units, and a file too large for one unit is cut at its block boundaries — and then
+reviews each unit on its own. Units and counter-checks both run **up to five at a time**
+(`--unit-parallel`, `--refute-parallel`), and the results are merged in plan order, so the report
+does not depend on which one finished first. The design and the measurement behind it are in
+[docs/repo-units.md](docs/repo-units.md).
+
+Still a design: the promotion threshold that would let the gym authorise a rule, and how much
+evidence a rule needs. The gym itself is built (`errwise gym prepare|run|score`) — it measures, it does
+not yet decide. Curation measures nothing yet — a human reads the candidate.
 
 The design, and that list kept up to date, is [docs/rule-lifecycle.md](docs/rule-lifecycle.md).
 
@@ -114,6 +126,7 @@ errwise review repo --rules errwise-rules.yaml \
 | `src/curate.rs` | the curation call and the checks the harness applies to what the model proposes |
 | `src/rules.rs` | the rule file: the contract `review` refuses to run without |
 | `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that gates and writes SARIF on top of it |
+| `src/units.rs`, `src/planner.rs`, `src/blocks.rs` | the units: the deterministic packer, the model that groups the files, and the block scanner that cuts an oversized file |
 | `prompts/`, `schemas/` | the prompts and tool schemas, one per phase and scope (`<phase>-<scope>`) |
 | `tests/fixtures/gym/` | a synthetic repository with a known answer key |
 | `docs/` | the design (`rule-lifecycle.md`) and everything measured so far |
@@ -121,8 +134,8 @@ errwise review repo --rules errwise-rules.yaml \
 ## Documentation
 
 - [docs/rule-lifecycle.md](docs/rule-lifecycle.md) — the design this branch implements.
-- [docs/repo-units.md](docs/repo-units.md) — the design for repo-wide runs: units, the
-  language-independent chunker, and the model planner (not yet built).
+- [docs/repo-units.md](docs/repo-units.md) — repo-wide runs: why one turn does not work, and the
+  units, the block scanner and the model planner that are built from it.
 - [docs/released-cli.md](docs/released-cli.md) — the manual for the released tool: every command,
   flag, artefact and measurement behind the released design.
 - [docs/gym.md](docs/gym.md), [docs/agreement-gate.md](docs/agreement-gate.md),
