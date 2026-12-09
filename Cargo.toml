@@ -24,7 +24,10 @@ sha2 = "0.10"
 # Thegan is the agent loop. `default-features = false` leaves out the chat
 # surface (Telegram, the slash commands, the REPL) and MCP: a review drives the
 # agent in-process and wants neither a long-poll service nor subprocesses.
-thegan = { path = "../thegan", default-features = false }
+#
+# Pinned to a revision rather than a branch: a run's evidence should not change
+# because someone pushed. Move the pin to a released tag once the library lands.
+thegan = { git = "https://github.com/klauslochmann/thegan", rev = "3a85b84738eaa41c7d2330005de36d3e9a3df61a", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
