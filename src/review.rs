@@ -488,6 +488,184 @@ struct SelectedFile {
     bytes: Vec<u8>,
 }
 
+/// The files of one run, and everything derived from the selection: the mode,
+/// the diff scope, the reach set, the source to read from, and the revision the
+/// counter-check keys its cache on. Shared by the review and the exploration,
+/// which differ only in what they do with the findings a run produces.
+struct UnitSelection<'a> {
+    selected: Vec<SelectedFile>,
+    skipped: Vec<SkippedFile>,
+    readable_paths: Vec<String>,
+    mode: &'static str,
+    base: Option<String>,
+    head: Option<String>,
+    diff_scope: Option<DiffScope>,
+    source: Box<dyn Source + 'a>,
+    repo_head: Option<String>,
+    repo_tree: Option<String>,
+    revision: String,
+    inventory: Inventory,
+}
+
+fn select_unit<'a>(workspace: &'a Workspace, options: &ReviewOptions) -> Result<UnitSelection<'a>> {
+    let include = build_globs(&options.include)?;
+    let exclude = build_globs(&options.exclude)?;
+
+    let (mode, base, head, diff_scope, files, source) = match &options.mode {
+        ReviewMode::Diff { base, head } => {
+            let repo = workspace.git().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "diff mode needs a git repository; {} is a plain directory",
+                    workspace.root().display()
+                )
+            })?;
+            let resolved_head = repo.resolve(head)?;
+            let merge_base = repo.merge_base(base, &resolved_head)?;
+            let diff = repo.diff_unified_zero(&merge_base, &resolved_head)?;
+            let scope = DiffScope::from_unified_diff(&diff);
+            let files = scope.paths();
+            (
+                "diff",
+                Some(merge_base),
+                Some(resolved_head.clone()),
+                Some(scope),
+                files,
+                Box::new(GitSource::new(repo, resolved_head)) as Box<dyn Source>,
+            )
+        }
+        ReviewMode::Repo => (
+            "repo",
+            None,
+            None,
+            None,
+            workspace.files()?,
+            Box::new(WorktreeSource::new(workspace.root())) as Box<dyn Source>,
+        ),
+    };
+
+    let mut skipped = Vec::new();
+    let mut selected = Vec::new();
+    for path in files {
+        if !include.is_match(&path) {
+            skipped.push(SkippedFile {
+                path,
+                reason: "not included".into(),
+            });
+            continue;
+        }
+        if exclude.is_match(&path) {
+            skipped.push(SkippedFile {
+                path,
+                reason: "excluded".into(),
+            });
+            continue;
+        }
+        let bytes = match source.read(&path)? {
+            Some(bytes) => bytes,
+            None => {
+                skipped.push(SkippedFile {
+                    path,
+                    reason: "not a regular source file".into(),
+                });
+                continue;
+            }
+        };
+        if bytes.len() > options.max_file_bytes {
+            skipped.push(SkippedFile {
+                path,
+                reason: format!("larger than {} bytes", options.max_file_bytes),
+            });
+            continue;
+        }
+        if bytes.contains(&0) {
+            skipped.push(SkippedFile {
+                path,
+                reason: "binary".into(),
+            });
+            continue;
+        }
+        if std::str::from_utf8(&bytes).is_err() {
+            skipped.push(SkippedFile {
+                path,
+                reason: "not UTF-8".into(),
+            });
+            continue;
+        }
+        selected.push(SelectedFile { path, bytes });
+    }
+
+    // The readable scope of the run. In repo mode the selected set already
+    // is the repository, minus what the filters and the guards dropped. In
+    // diff mode it is only the changed files — and the caller of a changed
+    // function is precisely the file that did not change, so the rest of the
+    // filtered repository has to be reachable. Reportable scope stays the
+    // diff; the wider set is context, and `read_file` marks it as such.
+    let mut readable_paths: Vec<String> = selected.iter().map(|file| file.path.clone()).collect();
+    if diff_scope.is_some() {
+        // A diff scope exists only for git mode, so the tree is a repository.
+        let repo = workspace
+            .git()
+            .ok_or_else(|| anyhow::anyhow!("a diff scope needs a git repository"))?;
+        // The reach set is the rest of the filtered repository, but it is
+        // still subject to the same file and size guards as the selected
+        // set. One `ls-tree` gives every blob at the reviewed revision and
+        // its size: the guard does not turn the whole repository into an
+        // inventory, and the reach set does not depend on what happens to be
+        // checked out, so a caller that exists at the reviewed revision but
+        // not in the current worktree is still reachable.
+        let blob_sizes = match head.as_deref() {
+            Some(revision) => repo.blob_sizes(revision)?,
+            None => HashMap::new(),
+        };
+        let known: HashSet<&str> = readable_paths.iter().map(String::as_str).collect();
+        let mut additions: Vec<String> = Vec::new();
+        for (path, size) in &blob_sizes {
+            if known.contains(path.as_str()) {
+                continue;
+            }
+            if !include.is_match(path) || exclude.is_match(path) {
+                continue;
+            }
+            if *size > options.max_file_bytes as u64 {
+                continue;
+            }
+            additions.push(path.clone());
+        }
+        // `ls-tree` walks the tree in order, but a HashMap does not: sort
+        // so the reach set, and anything that records it, is reproducible.
+        additions.sort();
+        readable_paths.extend(additions);
+    }
+    let inventory = build_inventory(&selected, diff_scope.as_ref(), options.context_lines)?;
+    let repo_head = workspace.head();
+    let repo_tree = Some(format!(
+        "sha256:{}",
+        sha256_hex(&workspace_fingerprint(&selected))
+    ));
+    let revision = revision_hash(
+        mode,
+        base.as_deref(),
+        head.as_deref(),
+        repo_head.as_deref(),
+        repo_tree.as_deref(),
+    );
+
+    Ok(UnitSelection {
+        selected,
+        skipped,
+        readable_paths,
+        mode,
+        base,
+        head,
+        diff_scope,
+        source,
+        repo_head,
+        repo_tree,
+        revision,
+        inventory,
+    })
+}
+
 pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
     refute_provider: Option<&'a dyn ReviewProvider>,
@@ -606,136 +784,21 @@ impl<'a> Reviewer<'a> {
         };
         let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
         let workspace = Workspace::discover(&options.repo)?;
-        let include = build_globs(&options.include)?;
-        let exclude = build_globs(&options.exclude)?;
-
-        let (mode, base, head, diff_scope, files, source) = match &options.mode {
-            ReviewMode::Diff { base, head } => {
-                let repo = workspace.git().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "diff mode needs a git repository; {} is a plain directory",
-                        workspace.root().display()
-                    )
-                })?;
-                let resolved_head = repo.resolve(head)?;
-                let merge_base = repo.merge_base(base, &resolved_head)?;
-                let diff = repo.diff_unified_zero(&merge_base, &resolved_head)?;
-                let scope = DiffScope::from_unified_diff(&diff);
-                let files = scope.paths();
-                (
-                    "diff",
-                    Some(merge_base),
-                    Some(resolved_head.clone()),
-                    Some(scope),
-                    files,
-                    Box::new(GitSource::new(repo, resolved_head)) as Box<dyn Source>,
-                )
-            }
-            ReviewMode::Repo => (
-                "repo",
-                None,
-                None,
-                None,
-                workspace.files()?,
-                Box::new(WorktreeSource::new(workspace.root())) as Box<dyn Source>,
-            ),
-        };
-
-        let mut skipped = Vec::new();
-        let mut selected = Vec::new();
-        for path in files {
-            if !include.is_match(&path) {
-                skipped.push(SkippedFile {
-                    path,
-                    reason: "not included".into(),
-                });
-                continue;
-            }
-            if exclude.is_match(&path) {
-                skipped.push(SkippedFile {
-                    path,
-                    reason: "excluded".into(),
-                });
-                continue;
-            }
-            let bytes = match source.read(&path)? {
-                Some(bytes) => bytes,
-                None => {
-                    skipped.push(SkippedFile {
-                        path,
-                        reason: "not a regular source file".into(),
-                    });
-                    continue;
-                }
-            };
-            if bytes.len() > options.max_file_bytes {
-                skipped.push(SkippedFile {
-                    path,
-                    reason: format!("larger than {} bytes", options.max_file_bytes),
-                });
-                continue;
-            }
-            if bytes.contains(&0) {
-                skipped.push(SkippedFile {
-                    path,
-                    reason: "binary".into(),
-                });
-                continue;
-            }
-            if std::str::from_utf8(&bytes).is_err() {
-                skipped.push(SkippedFile {
-                    path,
-                    reason: "not UTF-8".into(),
-                });
-                continue;
-            }
-            selected.push(SelectedFile { path, bytes });
-        }
-
-        // The readable scope of the run. In repo mode the selected set already
-        // is the repository, minus what the filters and the guards dropped. In
-        // diff mode it is only the changed files — and the caller of a changed
-        // function is precisely the file that did not change, so the rest of the
-        // filtered repository has to be reachable. Reportable scope stays the
-        // diff; the wider set is context, and `read_file` marks it as such.
-        let mut readable_paths: Vec<String> =
-            selected.iter().map(|file| file.path.clone()).collect();
-        if diff_scope.is_some() {
-            // A diff scope exists only for git mode, so the tree is a repository.
-            let repo = workspace
-                .git()
-                .ok_or_else(|| anyhow::anyhow!("a diff scope needs a git repository"))?;
-            // The reach set is the rest of the filtered repository, but it is
-            // still subject to the same file and size guards as the selected
-            // set. One `ls-tree` gives every blob at the reviewed revision and
-            // its size: the guard does not turn the whole repository into an
-            // inventory, and the reach set does not depend on what happens to be
-            // checked out, so a caller that exists at the reviewed revision but
-            // not in the current worktree is still reachable.
-            let blob_sizes = match head.as_deref() {
-                Some(revision) => repo.blob_sizes(revision)?,
-                None => HashMap::new(),
-            };
-            let known: HashSet<&str> = readable_paths.iter().map(String::as_str).collect();
-            let mut additions: Vec<String> = Vec::new();
-            for (path, size) in &blob_sizes {
-                if known.contains(path.as_str()) {
-                    continue;
-                }
-                if !include.is_match(path) || exclude.is_match(path) {
-                    continue;
-                }
-                if *size > options.max_file_bytes as u64 {
-                    continue;
-                }
-                additions.push(path.clone());
-            }
-            // `ls-tree` walks the tree in order, but a HashMap does not: sort
-            // so the reach set, and anything that records it, is reproducible.
-            additions.sort();
-            readable_paths.extend(additions);
-        }
-        let inventory = build_inventory(&selected, diff_scope.as_ref(), options.context_lines)?;
+        let unit = select_unit(&workspace, options)?;
+        let UnitSelection {
+            selected,
+            skipped,
+            readable_paths,
+            mode,
+            base,
+            head,
+            diff_scope,
+            source,
+            repo_head,
+            repo_tree,
+            revision,
+            inventory,
+        } = unit;
 
         let mode_name = mode;
         let run_dir = options.output_dir.join("run");
@@ -995,18 +1058,6 @@ impl<'a> Reviewer<'a> {
         };
         // The revision the counter-check's cache is keyed on. Computed before
         // the check so a `refuted` verdict never survives a code change.
-        let repo_head = workspace.head();
-        let repo_tree = Some(format!(
-            "sha256:{}",
-            sha256_hex(&workspace_fingerprint(&selected))
-        ));
-        let revision = revision_hash(
-            mode,
-            base.as_deref(),
-            head.as_deref(),
-            repo_head.as_deref(),
-            repo_tree.as_deref(),
-        );
         let refutation = refute::refute_findings(
             &mut report,
             &options.refute,
