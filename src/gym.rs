@@ -381,7 +381,11 @@ fn score_report_inner(
             .map(|(_, finding)| Hit {
                 case_id: case.id.clone(),
                 finding_id: finding.fingerprint.clone(),
-                pattern_id: finding.pattern_id.as_str().into(),
+                pattern_id: finding
+                    .pattern_id
+                    .map(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 priority: finding
                     .priority
                     .map(|p| p.as_str().to_string())
@@ -530,7 +534,11 @@ fn score_report_inner(
             .filter(|(index, _)| !matched_finding[*index])
             .map(|(_, finding)| FindingHit {
                 id: finding.fingerprint.clone(),
-                pattern_id: finding.pattern_id.as_str().into(),
+                pattern_id: finding
+                    .pattern_id
+                    .map(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 path: finding.path.clone(),
                 line_start: finding.line_start,
                 line_end: finding.line_end,
@@ -722,7 +730,7 @@ mod tests {
     fn finding(path: &str, start: usize, end: usize, pattern: crate::PatternId) -> ScoredFinding {
         ScoredFinding {
             fingerprint: format!("{path}:{pattern}:{start}-{end}"),
-            pattern_id: pattern,
+            pattern_id: Some(pattern),
             path: path.into(),
             line_start: start,
             line_end: end,

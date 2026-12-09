@@ -1,7 +1,6 @@
 {
   "findings": [
     {
-      "pattern_id": "EH02",
       "rule_id": null,
       "path": "payment.py",
       "line_start": 17,

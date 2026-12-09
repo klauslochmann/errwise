@@ -64,7 +64,11 @@ impl Baseline {
             .iter()
             .map(|finding| BaselineEntry {
                 fingerprint: finding.fingerprint(),
-                pattern_id: finding.pattern_id.as_str().into(),
+                pattern_id: finding
+                    .pattern_id
+                    .map(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 path: finding.path.clone(),
                 line_start: finding.line_start,
                 line_end: finding.line_end,
@@ -129,7 +133,11 @@ impl Baseline {
                 kind,
                 path: finding.path.clone(),
                 line_start: finding.line_start,
-                pattern_id: finding.pattern_id.as_str().into(),
+                pattern_id: finding
+                    .pattern_id
+                    .map(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 message: finding.message.clone(),
             });
         }

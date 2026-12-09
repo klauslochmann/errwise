@@ -1800,26 +1800,38 @@ mod reliability_schema_tests {
     use super::*;
 
     #[test]
-    fn finding_schema_accepts_all_reliability_patterns() {
+    fn finding_schema_no_longer_asks_for_a_pattern() {
         let schema = tool_parameters_for(ReviewScope::All.profile().schema).unwrap();
-        let patterns = schema
-            .pointer("/definitions/finding/properties/pattern_id/enum")
+        assert!(
+            schema
+                .pointer("/definitions/finding/properties/pattern_id")
+                .is_none(),
+            "the submission schema still carries pattern_id"
+        );
+        let required = schema
+            .pointer("/definitions/finding/required")
             .and_then(|value| value.as_array())
             .unwrap();
-        for pattern in ["EH01", "EH12", "RE13", "RE14", "RE15", "RE16"] {
-            assert!(patterns.iter().any(|value| value == pattern), "{pattern}");
-        }
+        assert!(!required.iter().any(|value| value == "pattern_id"));
+        // The rule id still rides along: a run that applies a rule file names the
+        // rule the finding is an instance of.
+        assert!(required.iter().any(|value| value == "rule_id"));
     }
 
     #[test]
-    fn review_prompt_covers_every_pattern_and_rejects_absence_only_claims() {
+    fn review_prompt_lists_what_to_look_for_and_rejects_absence_only_claims() {
         let prompt = ReviewScope::All.profile().prompt;
-        for pattern in [
-            "EH01", "EH02", "EH03", "EH04", "EH05", "EH06", "EH07", "EH08", "EH09", "EH10", "EH11",
-            "EH12", "RE13", "RE14", "RE15", "RE16",
+        for needle in [
+            "swallowed error",
+            "read-only retry",
+            "uncoordinated concurrent access",
         ] {
-            assert!(prompt.contains(pattern), "prompt is missing {pattern}");
+            assert!(prompt.contains(needle), "prompt is missing {needle}");
         }
+        assert!(
+            !prompt.contains("EH01"),
+            "the prompt still names a pattern id"
+        );
         assert!(prompt.contains("do not report the mere absence"));
     }
 

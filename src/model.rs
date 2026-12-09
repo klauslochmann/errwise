@@ -282,7 +282,13 @@ pub struct Evidence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
-    pub pattern_id: PatternId,
+    /// The legacy pattern this finding used to be classified as.
+    ///
+    /// `pattern_id` is no longer part of the submission, so a run has one only
+    /// when the finding was re-read from an older artefact. Nothing decides on
+    /// it: it is kept so old files still parse, and it never reaches a new run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<PatternId>,
     /// The rule this finding belongs to, when the run applies a rule file.
     ///
     /// The model picks the id from the file. It is not a priority and not a
@@ -307,10 +313,13 @@ pub struct Finding {
 
 impl Finding {
     pub fn fingerprint(&self) -> String {
-        format!(
-            "{}:{}:{}-{}",
-            self.path, self.pattern_id, self.line_start, self.line_end
-        )
+        match self.pattern_id {
+            Some(pattern) => format!(
+                "{}:{}:{}-{}",
+                self.path, pattern, self.line_start, self.line_end
+            ),
+            None => format!("{}:{}-{}", self.path, self.line_start, self.line_end),
+        }
     }
 }
 
@@ -412,7 +421,8 @@ pub struct Anchor {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredFinding {
     pub fingerprint: String,
-    pub pattern_id: PatternId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<PatternId>,
     pub path: String,
     pub line_start: usize,
     pub line_end: usize,
@@ -557,12 +567,7 @@ impl ScoredReport {
         let mut findings: Vec<ScoredFinding> =
             findings.iter().map(ScoredFinding::unscored).collect();
         findings.sort_by(|a, b| {
-            (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
-                &b.path,
-                b.line_start,
-                b.line_end,
-                b.pattern_id,
-            ))
+            (&a.path, a.line_start, a.line_end).cmp(&(&b.path, b.line_start, b.line_end))
         });
         Self {
             policy: policy.to_string(),

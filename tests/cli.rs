@@ -94,12 +94,12 @@ fn score_works_without_an_api_key() {
         .output()
         .unwrap();
     // Exit 1 is the blocking signal, not a failure to score: the artifacts are
-    // written either way. `--fail-on P0,P1` is the default and the fixture is a
-    // middle-band P1, so a blocking run is the expected outcome here.
+    // written either way. `--fail-on P0,P1` is the default and the fixture is an
+    // unobserved P1, so a blocking run is the expected outcome here.
     assert_eq!(output.status.code(), Some(1));
     let scored = std::fs::read_to_string(dir.path().join("findings.scored.json")).unwrap();
     assert!(scored.contains("\"priority\": \"P1\""));
-    assert!(scored.contains("\"matched_rule\": \"eh-r11\""));
+    assert!(scored.contains("\"matched_rule\": \"eh-r03\""));
     assert!(dir.path().join("results.sarif").is_file());
     assert!(dir.path().join("review.md").is_file());
 }
@@ -136,7 +136,6 @@ fn gym_score_works_offline_on_raw_findings() {
         r#"{
           "findings": [
             {
-              "pattern_id": "EH02",
               "rule_id": null,
               "path": "src/api.rs",
               "line_start": 50,
@@ -157,7 +156,6 @@ fn gym_score_works_offline_on_raw_findings() {
               "confidence": 0.9
             },
             {
-              "pattern_id": "EH01",
               "rule_id": null,
               "path": "src/api.rs",
               "line_start": 89,
@@ -472,7 +470,6 @@ fn submission_body() -> String {
         "submit_findings",
         serde_json::json!({
             "findings": [{
-                "pattern_id": "EH02",
                 "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
@@ -638,7 +635,7 @@ fn the_prompt_extension_reaches_the_provider_in_the_system_message() {
     );
     // The built-in prompt is still there, and it comes first: an extension
     // adds rules, it cannot replace the vocabulary or the evidence contract.
-    let builtin_marker = "EH01..EH12 only";
+    let builtin_marker = "a swallowed error";
     assert!(
         request.contains(builtin_marker),
         "the built-in prompt was dropped:\n{request}"

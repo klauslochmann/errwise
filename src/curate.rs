@@ -99,7 +99,7 @@ pub fn load_material(paths: &[PathBuf], max_bytes: usize) -> Result<Material> {
             observations.push(ObservationRef {
                 key: format!("{label}/{}", observation.id),
                 exploration: label.clone(),
-                pattern: observation.observed_pattern.clone(),
+                pattern: observation.observed_pattern.clone().unwrap_or_default(),
                 path: observation.reported.path.clone(),
                 line_start: observation.reported.line_start,
                 line_end: observation.reported.line_end,

@@ -158,7 +158,8 @@ pub struct Observation {
     /// taxonomy, which was demonstrably unstable across runs. Recorded so
     /// curation can see what the model thought, not so that anything depends on
     /// it. It disappears when the submission shrinks to the rule id.
-    pub observed_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_pattern: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refutation: Option<RefutationView>,
 }
@@ -302,7 +303,7 @@ impl Observation {
                     .map(|a| a.runs_total)
                     .unwrap_or(run.runs_completed),
             },
-            observed_pattern: finding.pattern_id.as_str().to_string(),
+            observed_pattern: finding.pattern_id.map(|p| p.as_str().to_string()),
             refutation: finding
                 .refutation
                 .as_ref()
@@ -424,7 +425,7 @@ mod tests {
                     seen: 3,
                     of: 3,
                 },
-                observed_pattern: "EH02".into(),
+                observed_pattern: Some("EH02".into()),
                 refutation: Some(RefutationView {
                     attempted: true,
                     verdict: "stands".into(),

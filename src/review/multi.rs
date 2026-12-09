@@ -998,18 +998,19 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
             (finding.line_start, finding.line_end)
         });
 
-    // Pattern: most frequent, tie to the lowest pattern id.
+    // Legacy pattern: the most frequent among the runs that still carry one,
+    // tied to the lowest id. A run no longer submits a pattern, so a union
+    // usually has none.
     let mut pattern_counts: BTreeMap<crate::model::PatternId, usize> = BTreeMap::new();
     for index in &ordered {
-        *pattern_counts
-            .entry(entries[*index].finding.pattern_id)
-            .or_default() += 1;
+        if let Some(pattern) = entries[*index].finding.pattern_id {
+            *pattern_counts.entry(pattern).or_default() += 1;
+        }
     }
     let pattern_id = pattern_counts
         .iter()
         .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-        .map(|(pattern, _)| *pattern)
-        .unwrap_or(entries[ordered[0]].finding.pattern_id);
+        .map(|(pattern, _)| *pattern);
 
     let representative = &entries[ordered[0]].finding;
     Finding {
@@ -1264,13 +1265,13 @@ fn adjudication_prompt(entries: &[UnionEntry], pairs: &[(usize, usize)]) -> Stri
             "\nPair {}\n  A: {} pattern {} lines {}-{}\n     message: {}\n{}\n  B: {} pattern {} lines {}-{}\n     message: {}\n{}\n",
             pair_id(number),
             a.path,
-            a.pattern_id,
+            a.pattern_id.map(|p| p.as_str()).unwrap_or("-"),
             a.line_start,
             a.line_end,
             a.message,
             evidence_lines(a),
             b.path,
-            b.pattern_id,
+            b.pattern_id.map(|p| p.as_str()).unwrap_or("-"),
             b.line_start,
             b.line_end,
             b.message,
@@ -1655,7 +1656,7 @@ mod tests {
         facts: Facts,
     ) -> Finding {
         Finding {
-            pattern_id: pattern,
+            pattern_id: Some(pattern),
             rule_id: None,
             path: "payment.py".into(),
             line_start: start,
@@ -1750,7 +1751,7 @@ mod tests {
 
         // A far-away pair with a different pattern is only dropped because of the
         // window: widening it brings the pair back.
-        entries[2].finding.pattern_id = PatternId::EH06;
+        entries[2].finding.pattern_id = Some(PatternId::EH06);
         let wide = candidate_pairs(&entries, 1000);
         assert!(wide.contains(&(1, 2)));
     }
@@ -2397,26 +2398,18 @@ mod tests {
     }
 
     fn payload(start: usize, end: usize, message: &str) -> Value {
-        payload_full("EH02", start, end, message, "pass")
+        payload_full(start, end, message, "pass")
     }
 
-    /// A one-finding payload with an explicit pattern and evidence quote. The
-    /// quote has to occur at `end` in the fixture, otherwise the submission is
+    /// A one-finding payload for `payment.py` with an evidence quote. The quote
+    /// has to occur at `end` in the fixture, otherwise the submission is
     /// rejected and the provider is asked a second time.
-    fn payload_full(pattern: &str, start: usize, end: usize, message: &str, quote: &str) -> Value {
-        payload_in("payment.py", pattern, start, end, message, quote)
+    fn payload_full(start: usize, end: usize, message: &str, quote: &str) -> Value {
+        payload_in("payment.py", start, end, message, quote)
     }
 
-    fn payload_in(
-        path: &str,
-        pattern: &str,
-        start: usize,
-        end: usize,
-        message: &str,
-        quote: &str,
-    ) -> Value {
+    fn payload_in(path: &str, start: usize, end: usize, message: &str, quote: &str) -> Value {
         json!({"findings": [{
-            "pattern_id": pattern,
             "rule_id": null,
             "path": path,
             "line_start": start,
@@ -3177,8 +3170,8 @@ mod tests {
             vec![
                 payload(17, 19, "A commit swallowed"),
                 payload(17, 19, "A commit swallowed"),
-                payload_in("ledger.py", "EH05", 4, 5, "B swallowed commit", "pass"),
-                payload_in("ledger.py", "EH05", 4, 5, "B swallowed commit", "pass"),
+                payload_in("ledger.py", 4, 5, "B swallowed commit", "pass"),
+                payload_in("ledger.py", 4, 5, "B swallowed commit", "pass"),
             ],
             vec![json!({"verdicts": [
                 {"pair_id": "p000", "verdict": "same", "reason": "same commit call"},
@@ -3371,19 +3364,11 @@ mod tests {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let x = finding_of(payload(17, 19, "commit failure is swallowed"));
-        let y = finding_of(payload_in(
-            "ledger.py",
-            "EH02",
-            3,
-            5,
-            "swallowed commit",
-            "pass",
-        ));
+        let y = finding_of(payload_in("ledger.py", 3, 5, "swallowed commit", "pass"));
         // A third defect, far enough from X in a different pattern that only
         // the adjudication keeps them apart.
         let z = finding_of(payload_in(
             "payment.py",
-            "EH03",
             23,
             28,
             "silent default",
@@ -3474,7 +3459,7 @@ mod tests {
         let provider = ScriptedProvider::new(
             vec![
                 payload(17, 19, "commit failure is swallowed"),
-                payload_in("ledger.py", "EH02", 3, 5, "swallowed commit", "pass"),
+                payload_in("ledger.py", 3, 5, "swallowed commit", "pass"),
             ],
             vec![],
         );

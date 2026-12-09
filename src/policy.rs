@@ -210,7 +210,13 @@ impl Condition {
         match self {
             Self::All { all } => all.iter().all(|condition| condition.matches(finding)),
             Self::Any { any } => any.iter().any(|condition| condition.matches(finding)),
-            Self::Pattern { pattern_id } => pattern_id.contains(finding.pattern_id),
+            Self::Pattern { pattern_id } => match finding.pattern_id {
+                Some(pattern) => pattern_id.contains(pattern),
+                // A submission no longer names a pattern. A rule that gated on
+                // one is then decided by its remaining, factual conditions,
+                // rather than never matching at all.
+                None => true,
+            },
             Self::Fact(condition) => condition.matches(finding),
             Self::AnyOther { any_other } => *any_other,
         }

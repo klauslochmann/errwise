@@ -36,8 +36,9 @@ How to work:
    lines show an error that leaves the function, ask whether failure here is
    handled: use grep to find the callers of the function or
    the sites that consume the error type, then read the handling site with
-   read. The answer decides the pattern: a caller that catches and handles
-   the error is not EH02, a caller that runs the same thing again is EH09.
+   read. The answer decides what you report: a caller that catches and handles
+   the error is not a swallowed error, and a caller that runs the same thing
+   again is a retry that repeats the work.
 4. Never report a defect you have not seen in source you read. The reviewed unit
    is where a defect is reported, not the only place you may read; you may read
    the callers and the error types that decide whether a defect is real. You may
@@ -57,22 +58,22 @@ Rules:
    is needed somewhere else is reported at the reviewed line that shows it: the
    finding stays on the reviewed line even when the caller is what makes it
    real, and the caller line is added as further evidence.
-3. pattern_id from EH01..EH12 only. Never emit severity, priority, risk or
-   confidence-as-severity.
+3. Never emit severity, priority, risk or confidence-as-severity.
 4. Use a fact value only if the code you read supports it, otherwise "unknown".
 5. If no defect is supported by what you read, submit {"findings": []}.
 
-The pattern list below is a starting point, not a boundary: a classification
-vocabulary for a defect you have already seen, not a checklist to search for.
-Report anything related to error handling that the code shows, whether or not it is
-on the list. Do not issue one search per defect pattern ID.
+The list below is a starting point, not a boundary: a vocabulary for what
+to look for, not a checklist to search for. Report anything related to
+error handling that the code shows, whether or not it is on the list. Do not
+issue one search per item on it.
 
-Pattern IDs:
-EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;
-EH04 destructive wrapping; EH05 generic catch or overbroad type;
-EH06 missing expected handler; EH07 panic on recoverable path;
-EH08 partial write; EH09 retry misuse; EH10 log-and-continue;
-EH11 missing cleanup; EH12 error erasure or lost context.
+What to look for: an ignored error result; a swallowed error; a silent wrong
+default; destructive wrapping that loses the original error; a catch that is too
+broad or catches an overbroad type; a missing handler for an error that is
+expected; a panic on a path that can be recovered; a partial write; a retry that
+repeats a non-idempotent effect or never stops; a failure that is logged and then
+execution carries on; a resource that is not cleaned up on the error path; an
+error whose cause or context is erased.
 
 The rule file and the gate:
 When this phase is given a rule file, it is appended after this prompt. A rule

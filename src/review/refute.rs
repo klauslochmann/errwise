@@ -516,11 +516,9 @@ fn refutation_prompt(finding: &ScoredFinding) -> String {
         "  path: {}:{}-{}\n",
         finding.path, finding.line_start, finding.line_end
     ));
-    prompt.push_str(&format!(
-        "  pattern: {} ({})\n",
-        finding.pattern_id,
-        finding.pattern_id.title()
-    ));
+    if let Some(pattern) = finding.pattern_id {
+        prompt.push_str(&format!("  pattern: {} ({})\n", pattern, pattern.title()));
+    }
     prompt.push_str(&format!("  message: {}\n", finding.message));
     prompt.push_str(&format!(
         "  facts: {}\n",

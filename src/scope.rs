@@ -324,10 +324,9 @@ mod tests {
         let profile = ReviewScope::default().profile();
         assert_eq!(ReviewScope::default(), ReviewScope::ErrorHandling);
         assert_eq!(profile.prompt_id, "error-handling-v3");
-        assert!(profile.prompt.contains("EH01..EH12 only"));
-        assert!(!profile.prompt.contains("RE13 non-idempotent"));
-        assert!(profile.schema.contains("EH12"));
-        assert!(!profile.schema.contains("RE13"));
+        assert!(profile.prompt.contains("a swallowed error"));
+        assert!(!profile.prompt.contains("read-only retry"));
+        assert!(!profile.schema.contains("pattern_id"));
         assert!(profile.policy.contains("version: 0.2.0"));
         assert!(!profile.policy.contains("RE13"));
         assert_eq!(profile.patterns.len(), 12);
@@ -364,10 +363,9 @@ mod tests {
     fn reliability_profile_has_its_own_prompt_schema_and_policy() {
         let profile = ReviewScope::Reliability.profile();
         assert_eq!(profile.prompt_id, "reliability-v3");
-        assert!(profile.prompt.contains("RE13..RE16 only"));
-        assert!(!profile.prompt.contains("EH01..EH12 only"));
-        assert!(profile.schema.contains("RE13"));
-        assert!(!profile.schema.contains("EH01"));
+        assert!(profile.prompt.contains("read-only retry"));
+        assert!(!profile.prompt.contains("a swallowed error"));
+        assert!(!profile.schema.contains("pattern_id"));
         assert!(profile.policy.contains("policy: reliability"));
         assert!(!profile.policy.contains("pattern_id: [EH"));
         assert_eq!(profile.patterns.len(), 4);
@@ -377,10 +375,10 @@ mod tests {
     fn all_profile_is_combined_and_experimental() {
         let profile = ReviewScope::All.profile();
         assert_eq!(profile.prompt_id, "all-v3");
-        for pattern in ["EH01", "EH12", "RE13", "RE16"] {
-            assert!(profile.prompt.contains(pattern), "prompt lacks {pattern}");
-            assert!(profile.schema.contains(pattern), "schema lacks {pattern}");
+        for needle in ["a swallowed error", "read-only retry"] {
+            assert!(profile.prompt.contains(needle), "prompt lacks {needle}");
         }
+        assert!(!profile.schema.contains("pattern_id"));
         assert!(profile
             .policy
             .contains("policy: error-handling-and-reliability"));
@@ -430,7 +428,7 @@ mod tests {
         let prompt = ReviewPrompt::load(profile, Some(&path)).unwrap();
         // The built-in prompt still comes first and is intact.
         assert!(prompt.text.starts_with(profile.prompt.trim_end()));
-        assert!(prompt.text.contains("EH01..EH12 only"));
+        assert!(prompt.text.contains("a swallowed error"));
         // The extension is at the end, and the id marks the run as extended.
         assert!(prompt
             .text

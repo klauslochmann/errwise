@@ -71,15 +71,20 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let _ = writeln!(out);
         let _ = writeln!(out, "### {priority}");
         for finding in findings {
+            let label = finding
+                .rule_id
+                .clone()
+                .or_else(|| {
+                    finding
+                        .pattern_id
+                        .map(|pattern| pattern.as_str().to_string())
+                })
+                .unwrap_or_else(|| "finding".to_string());
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "**{} · {}:{}–{} · {}**",
-                finding.pattern_id,
-                finding.path,
-                finding.line_start,
-                finding.line_end,
-                finding.pattern_id_title()
+                "**{} · {}:{}–{}**",
+                label, finding.path, finding.line_start, finding.line_end,
             );
             let _ = writeln!(out);
             let _ = writeln!(out, "{}", finding.message);
@@ -152,14 +157,4 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         }
     }
     out
-}
-
-trait PatternTitle {
-    fn pattern_id_title(&self) -> &'static str;
-}
-
-impl PatternTitle for ScoredFinding {
-    fn pattern_id_title(&self) -> &'static str {
-        self.pattern_id.title()
-    }
 }

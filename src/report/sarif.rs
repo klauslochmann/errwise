@@ -1,22 +1,32 @@
 use serde_json::{json, Value};
 
-use crate::model::{PatternId, ScoredReport};
+use crate::model::ScoredReport;
+
+/// The SARIF rule a finding points at: its rule id when the run applied a rule
+/// file, else the legacy pattern it still carries, else the tool itself.
+fn rule_id_of(finding: &crate::model::ScoredFinding) -> String {
+    finding
+        .rule_id
+        .clone()
+        .or_else(|| {
+            finding
+                .pattern_id
+                .map(|pattern| pattern.as_str().to_string())
+        })
+        .unwrap_or_else(|| "errwise".to_string())
+}
 
 pub fn render_sarif(report: &ScoredReport) -> Value {
-    let mut rule_ids: Vec<PatternId> = report
-        .findings
-        .iter()
-        .map(|finding| finding.pattern_id)
-        .collect();
-    rule_ids.sort_by_key(|id| id.as_str());
+    let mut rule_ids: Vec<String> = report.findings.iter().map(rule_id_of).collect();
+    rule_ids.sort();
     rule_ids.dedup();
     let rules: Vec<Value> = rule_ids
         .iter()
         .map(|id| {
             json!({
-                "id": id.as_str(),
-                "name": id.title().replace(' ', ""),
-                "shortDescription": { "text": id.title() },
+                "id": id,
+                "name": id,
+                "shortDescription": { "text": id },
                 "helpUri": "https://github.com/klauslochmann/errwise",
                 "properties": {
                     "category": "reliability",
@@ -45,7 +55,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                 priority.sarif_level()
             };
             Some(json!({
-                "ruleId": finding.pattern_id.as_str(),
+                "ruleId": rule_id_of(finding),
                 "level": level,
                 "message": {
                     "text": format!("{}: {}", priority, finding.message)

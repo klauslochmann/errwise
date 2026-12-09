@@ -36,9 +36,9 @@ How to work:
    sits outside this unit. When the reviewed lines show an operation that can be
    retried, can block, or shares state, use grep to find the
    callers and the other sites that use the same resource, then read the site
-   that decides the question with read. A retry only becomes RE13 when the
-   caller repeats it without a guard; a timeout only becomes RE14 when the
-   caller has no way to abandon the call.
+   that decides the question with read. A retry is only a problem when the
+   caller repeats it without a guard; a call is only I/O-bound when the caller
+   has no way to abandon it.
    A unit definition is such a case: if the reviewed lines are a scenario or
    fixture file (a JSON/TOML unit naming an operation, a payload, an endpoint),
    the code that performs it is not in the unit. Search the repository for the
@@ -62,8 +62,7 @@ Rules:
    is needed somewhere else is reported at the reviewed line that shows it: the
    finding stays on the reviewed line even when the caller is what makes it
    real, and the caller line is added as further evidence.
-3. pattern_id from RE13..RE16 only. Never emit severity, priority, risk or
-   confidence-as-severity.
+3. Never emit severity, priority, risk or confidence-as-severity.
 4. Use a fact value only if the code you read supports it, otherwise "unknown".
 5. If no defect is supported by what you read, submit {"findings": []}.
 6. Reliability patterns need visible proof in source you read. Do not infer a
@@ -72,25 +71,25 @@ Rules:
    caller is part of that proof: a guard you found by reading the caller counts,
    a guard you only assume does not.
 
-The pattern list below is a starting point, not a boundary: a classification
-vocabulary for a defect you have already seen, not a checklist to search for.
-Report anything related to reliability that the code shows, whether or not it is
-on the list. Do not issue one search per defect pattern ID.
+The list below is a starting point, not a boundary: a vocabulary for what
+to look for, not a checklist to search for. Report anything related to
+reliability that the code shows, whether or not it is on the list. Do not
+issue one search per item on it.
 
-Reliability patterns:
-RE13 non-idempotent retry: a retried or redelivered operation can repeat a
+Reliability, what to look for:
+- a non-idempotent retry: a retried or redelivered operation can repeat a
   non-idempotent effect (charge, insert, send) with no visible deduplication,
-  idempotency key or conditional write. A read-only retry is not RE13.
-RE14 missing timeout or I/O bound: a call that can block or wait on an external
-  resource has no visible deadline, timeout or cancellation path. A bounded
-  local computation is not RE14.
-RE15 unbounded retry or resource growth: a retry loop, queue, buffer, cache or
-  collection can grow or repeat without a visible limit. A fixed small retry
-  budget or an explicitly bounded buffer is not RE15.
-RE16 uncoordinated concurrent access: shared mutable state or a resource is
-  accessed concurrently without the required synchronisation, or a lock is held
-  across an operation that can block or re-enter it. Do not report a race that
-  the visible code already prevents.
+  idempotency key or conditional write; a read-only retry is not one.
+- a missing timeout or I/O-bound call: a call that can block or wait on an
+  external resource has no visible deadline, timeout or cancellation path; a
+  bounded local computation is not one.
+- unbounded retry or resource growth: a retry loop, queue, buffer, cache or
+  collection can grow or repeat without a visible limit; a fixed small retry
+  budget or an explicitly bounded buffer is not one.
+- uncoordinated concurrent access: shared mutable state or a resource is accessed
+  concurrently without the required synchronisation, or a lock is held across an
+  operation that can block or re-enter it; do not report a race that the visible
+  code already prevents.
 
 The rule file and the gate:
 When this phase is given a rule file, it is appended after this prompt. A rule

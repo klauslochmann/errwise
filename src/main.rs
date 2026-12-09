@@ -472,9 +472,8 @@ fn print_findings(report: &errwise::model::ScoredReport) {
             marker.push_str(" REFUTED");
         }
         println!(
-            "{} {} {}:{}-{} {} [{}]{} {}",
+            "{} {}:{}-{} {} [{}]{} {}",
             finding.priority.map(|p| p.as_str()).unwrap_or("-"),
-            finding.pattern_id,
             finding.path,
             finding.line_start,
             finding.line_end,

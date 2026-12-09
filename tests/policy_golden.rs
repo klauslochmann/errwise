@@ -1,4 +1,4 @@
-use errwise::model::{PatternId, Priority, ReviewInput, ScoredReport};
+use errwise::model::{Priority, ReviewInput, ScoredReport};
 use errwise::policy::{Policy, ALL_POLICY, BUILTIN_POLICY, RELIABILITY_POLICY};
 use errwise::validate::{read_input, schema_errors, semantic_errors};
 use std::path::PathBuf;
@@ -75,9 +75,14 @@ fn silent_default_is_p1_and_stable() {
     let second = score("tests/fixtures/valid/silent-default.json");
     assert_eq!(first, second);
     let finding = &first.findings[0];
-    assert_eq!(finding.pattern_id, PatternId::EH03);
+    assert!(
+        finding.pattern_id.is_none(),
+        "a submission no longer names a pattern"
+    );
     assert_eq!(finding.priority, Some(Priority::P1));
-    assert_eq!(finding.matched_rule.as_deref(), Some("eh-r11"));
+    // Without a pattern the middle band no longer needs it: the finding is
+    // claimed by the unobserved-path band, and still blocks as P1.
+    assert_eq!(finding.matched_rule.as_deref(), Some("eh-r03"));
     assert!(!finding.unverified);
 }
 
@@ -502,7 +507,7 @@ fn reliability_titles_and_sarif_rule_ids_are_stable() {
     assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "RE13");
     assert_eq!(
         sarif["runs"][0]["tool"]["driver"]["rules"][0]["name"],
-        "Non-idempotentretry"
+        "RE13"
     );
 }
 

@@ -1930,7 +1930,6 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "path": finding.path,
         "line_start": finding.line_start,
         "line_end": finding.line_end,
-        "pattern_id": finding.pattern_id,
         "facts": finding.facts,
         "confidence": finding.confidence,
         "message": finding.message,
@@ -2126,7 +2125,6 @@ mod tests {
     fn valid_payload() -> Value {
         json!({
             "findings": [{
-                "pattern_id": "EH02",
                 "rule_id": null,
                 "path": "payment.py",
                 "line_start": 17,
@@ -2441,7 +2439,6 @@ mod tests {
             crate::providers::TOOL_NAME,
             json!({
                 "findings": [{
-                    "pattern_id": "EH12",
                     "rule_id": null,
                     "path": "payment.py",
                     "line_start": 2,
@@ -2525,7 +2522,10 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let record: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(record["path"], "payment.py");
-        assert_eq!(record["pattern_id"], "EH02");
+        assert!(
+            record.get("pattern_id").is_none(),
+            "the finding record no longer carries a pattern"
+        );
         assert_eq!(record["line_start"], 17);
         assert_eq!(record["priority"], "P1");
         // The origin ties the finding back to the round and the accepted attempt.
@@ -2617,12 +2617,12 @@ mod tests {
         let messages = provider.messages.lock().unwrap();
         let system = messages[0][0]["content"].as_str().unwrap().to_string();
         assert!(
-            system.contains("EH01..EH12 only"),
+            system.contains("a swallowed error"),
             "built-in prompt missing"
         );
         assert!(system.contains(rule), "extension not sent");
         assert!(
-            system.find("EH01..EH12 only").unwrap() < system.find(rule).unwrap(),
+            system.find("a swallowed error").unwrap() < system.find(rule).unwrap(),
             "the built-in prompt must come first"
         );
         drop(messages);

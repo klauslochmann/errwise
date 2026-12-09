@@ -36,9 +36,10 @@ How to work:
    an error that leaves the function, or an operation that can be retried, can
    block, or shares state, use grep to find the callers and
    the sites that use the same resource, then read the handling site with
-   read. The answer decides the pattern: a caller that catches and handles
-   the error is not EH02, a caller that repeats the operation without a guard is
-   EH09 or RE13, a caller that can never abandon the call is RE14.
+   read. The answer decides what you report: a caller that catches and handles
+   the error is not a swallowed error, a caller that repeats the operation
+   without a guard is a retry that repeats the work, a caller that can never
+   abandon the call is an I/O-bound call.
 4. Never report a defect you have not seen in source you read. The reviewed unit
    is where a defect is reported, not the only place you may read; you may read
    the callers and the error types that decide whether a defect is real. You may
@@ -58,8 +59,7 @@ Rules:
    is needed somewhere else is reported at the reviewed line that shows it: the
    finding stays on the reviewed line even when the caller is what makes it
    real, and the caller line is added as further evidence.
-3. pattern_id from EH01..EH12 or RE13..RE16 only. Never emit severity,
-   priority, risk or confidence-as-severity.
+3. Never emit severity, priority, risk or confidence-as-severity.
 4. Use a fact value only if the code you read supports it, otherwise "unknown".
 5. If no defect is supported by what you read, submit {"findings": []}.
 6. Reliability patterns need visible proof in source you read. Do not infer a
@@ -68,32 +68,33 @@ Rules:
    caller is part of that proof: a guard you found by reading the caller counts,
    a guard you only assume does not.
 
-The pattern list below is a starting point, not a boundary: a classification
-vocabulary for a defect you have already seen, not a checklist to search for.
-Report anything related to error handling and reliability that the code shows, whether or not it is
-on the list. Do not issue one search per defect pattern ID.
+The list below is a starting point, not a boundary: a vocabulary for what
+to look for, not a checklist to search for. Report anything related to
+error handling that the code shows, whether or not it is on the list. Do not
+issue one search per item on it.
 
-Pattern IDs:
-EH01 ignored error result; EH02 swallowed error; EH03 silent wrong default;
-EH04 destructive wrapping; EH05 generic catch or overbroad type;
-EH06 missing expected handler; EH07 panic on recoverable path;
-EH08 partial write; EH09 retry misuse; EH10 log-and-continue;
-EH11 missing cleanup; EH12 error erasure or lost context.
+What to look for: an ignored error result; a swallowed error; a silent wrong
+default; destructive wrapping that loses the original error; a catch that is too
+broad or catches an overbroad type; a missing handler for an error that is
+expected; a panic on a path that can be recovered; a partial write; a retry that
+repeats a non-idempotent effect or never stops; a failure that is logged and then
+execution carries on; a resource that is not cleaned up on the error path; an
+error whose cause or context is erased.
 
-Reliability patterns:
-RE13 non-idempotent retry: a retried or redelivered operation can repeat a
+Reliability, what to look for:
+- a non-idempotent retry: a retried or redelivered operation can repeat a
   non-idempotent effect (charge, insert, send) with no visible deduplication,
-  idempotency key or conditional write. A read-only retry is not RE13.
-RE14 missing timeout or I/O bound: a call that can block or wait on an external
-  resource has no visible deadline, timeout or cancellation path. A bounded
-  local computation is not RE14.
-RE15 unbounded retry or resource growth: a retry loop, queue, buffer, cache or
-  collection can grow or repeat without a visible limit. A fixed small retry
-  budget or an explicitly bounded buffer is not RE15.
-RE16 uncoordinated concurrent access: shared mutable state or a resource is
-  accessed concurrently without the required synchronisation, or a lock is held
-  across an operation that can block or re-enter it. Do not report a race that
-  the visible code already prevents.
+  idempotency key or conditional write; a read-only retry is not one.
+- a missing timeout or I/O-bound call: a call that can block or wait on an
+  external resource has no visible deadline, timeout or cancellation path; a
+  bounded local computation is not one.
+- unbounded retry or resource growth: a retry loop, queue, buffer, cache or
+  collection can grow or repeat without a visible limit; a fixed small retry
+  budget or an explicitly bounded buffer is not one.
+- uncoordinated concurrent access: shared mutable state or a resource is accessed
+  concurrently without the required synchronisation, or a lock is held across an
+  operation that can block or re-enter it; do not report a race that the visible
+  code already prevents.
 
 The rule file and the gate:
 When this phase is given a rule file, it is appended after this prompt. A rule
