@@ -1,0 +1,196 @@
+# Repo-wide units
+
+A repo-wide run (`exploration repo`, `review repo`) puts every file of the
+selection into **one agent turn**: the run builds a single inventory and the
+model reads what it needs from that one context. That holds for a handful of
+files and falls apart for a repository. This document records the failure, what
+other reviewers do about it, and the design Errwise means to follow. Nothing here
+is implemented yet.
+
+## The failure, measured
+
+The first repo-wide exploration of a 30-file, ~21k-line Rust repository, three
+runs over the same commit, one model:
+
+- run 1 reported 2 findings, run 2 three, run 3 six, before the union;
+- the context compacted mid-turn — `compacting history (107 messages, 234833
+  tok)` → `compacted to 30 messages` — and after it the model re-read files it
+  had already read: `telegram.rs` 16 times, `mcp.rs` 9 times;
+- every file was read at least once, so nothing was missed for want of time, yet
+  recall stayed in single digits.
+
+The cause is structural, not the model's. One turn has to hold every file it
+reads; when it cannot, compaction drops what was read and the model reads it
+again. That is the "lost in the middle" effect with a feedback loop. The earlier
+note that a repo-wide run produced no findings over 63 files is the same failure.
+
+The limit is not the file count, it is the *shape of the turn*: a diff review
+selects hunks and stays small; a repo review selects whole files and does not.
+
+## What the field does
+
+Every product that reviews a whole repository splits the work. The patterns
+below are what they have in common; the names are only there to show the pattern
+is not invented here.
+
+- **Isolated contexts, fan-out/fan-in** (Claude Code subagents): a subagent gets
+  its own context window, reads its slice, and returns a *summary*, not the raw
+  reads, so the parent's context never holds the file bodies. A cheap model does
+  the exploring, an expensive one the judging.
+- **A staged harness** (CodeRabbit): understand/plan → investigate with tools in
+  a sandbox → review batches in parallel → *reconcile* the batches (cross-file
+  defects only appear when the parts meet) → *verify* against the live code →
+  publish. AST and a live call graph are built at run time rather than trusted
+  from a stale index.
+- **A cheap whole-repo outline** (Aider's repo map): tree-sitter extracts
+  definitions and references only, elides the bodies, and a personalized PageRank
+  over the symbol graph fits the most-connected signatures into a small token
+  budget. The model sees the *interface* of the whole project and opens only what
+  it needs.
+- **A controlled feed** (SWE-agent's agent-computer interface): a windowed file
+  viewer instead of `cat`, search results capped so a broad query forces a better
+  one, tool output truncated, history pruned, the prompt prefix cached.
+- **Change detection as a graph problem** (Cursor; Graphite/Bugbot): a Merkle
+  tree over file contents plus per-chunk hashes so unchanged code is never
+  re-reviewed, and *diff-context retrieval* that pulls the definitions and the
+  callers around a changed symbol.
+
+Two things follow for Errwise. First, the unit is the lever: shrink what one turn
+has to hold. Second, the *context* around a unit (the callers, the imported
+types) is what makes a small unit safe to judge — it must travel with the unit
+without enlarging what the unit is responsible for.
+
+## Language independence
+
+Errwise reviews UTF-8 source text, not one language, so a parser cannot be
+mandatory. The chunker is therefore a ladder, every rung producing the same
+`Unit`, and a grammar is only an accelerator:
+
+- **Tier 0 — text.** Blocks separated by blank lines, headings and form feeds.
+  Coarse, but it never fails, and it covers the non-code files a repository
+  contains.
+- **Tier 1 — block scanner.** Nesting of `()[]{}` plus indentation runs, with
+  string and comment skipping so a brace inside a literal does not count. Finds
+  balanced blocks in brace languages and, through indentation or `end` keywords,
+  in the rest.
+- **Tier 2 — universal definition patterns.** One merged pattern set over
+  `def|func|fn|function|class|struct|enum|interface|trait|type|impl|module` …
+  `Name(…)`, the same idea as universal-ctags' optlib and the semantic libraries.
+  Heuristic, and enough to name a unit and find its extent.
+- **Tier 3 — tree-sitter.** Precise boundaries when a grammar is shipped. The
+  grammars are optional (`--grammar`), never required: making them a dependency
+  is exactly what would break language independence.
+
+For the *graph* around the units, no language server is needed either:
+
+- **Import lines are near-universally textual** — `use`, `import`, `include`,
+  `require`, `from … import` give file-to-file edges with a pattern set.
+- **Identifier co-occurrence** gives symbol edges: tokenize words, subtract a
+  fixed multi-language stop list, and treat a shared identifier in another file
+  as a weak edge. Ranking then works on any graph, so the same PageRank idea
+  applies without a parser.
+- **Callers are a `grep` for the symbol name.** For error-handling and
+  reliability review that is usually enough: the anchors that matter are the
+  enclosing block and whoever calls it, not full type semantics.
+
+The honest limit: without a grammar the boundaries are heuristic. The exotic
+shapes fall back to Tier 0. That is why it is a ladder and not a switch.
+
+## What a unit is
+
+A unit is **not a file**. It is a set of whole blocks, packed by a token budget
+and by coherence:
+
+- a large file becomes several units (a struct and its impl; a group of handler
+  functions), each carried with the file's head — module declaration, imports,
+  the types it needs — so the model can place it;
+- small files are packed together into one unit when they belong together (same
+  module or directory), so a unit may span files;
+- packing stops at a token ceiling **without ever cutting a block in half**; a
+  single definition larger than the ceiling is split into its logical blocks but
+  keeps its enclosing signature as a wrapper.
+
+Each unit plays two roles, and the two must not be confused:
+
+- the unit itself is a **partition**: every line of the selection belongs to
+  exactly one unit, and a finding has to sit on one of its lines — the unit is
+  the *reportable* scope;
+- the anchors around it are **context**: the referenced definitions, the callers.
+  They are read and may be cited as further evidence, but a finding on an anchor
+  line is not reportable. Context grows; responsibility does not.
+
+The existing pipeline already speaks this language: a selection is a list of
+`path` plus line ranges, and the diff mode already turns hunks (± context lines)
+into ranges. The repo mode is the one place that returns the whole file as a
+single range. Composing units is a change in how those ranges are produced, not a
+change to the turn, the submission, or the union.
+
+## Making the units: a model planner
+
+The coherence question — which files belong together, which are generated or
+vendored and can be dropped — is the one part of chunking that heuristics are bad
+at and a model is good at. So the plan is made by a model, under a strict
+contract:
+
+- **Input is small and deterministic**: the directory tree, the file names and a
+  line count per file. No source text, so the call is cheap.
+- **Output is a schema, not prose**: a list of units, each a list of paths, plus a
+  `needs_split` list for files too large to be one unit.
+- **The output is validated like a submission**: every path exactly once (the
+  partition), no invented paths, no unit over the budget. A refusal is returned
+  as the tool's own result and the model repairs it in the same loop. Whatever a
+  repair still leaves marked for splitting, the block scanner (Tier 1) splits.
+- **There is a deterministic floor**: if the call fails or the plan stays
+  invalid, a naive packing — whole files, packed by budget — runs instead. The
+  planner is an optimisation over the floor, never a dependency.
+
+**State.** The plan is not written to an artefact that another run reads back.
+Errwise stays stateless: a run is self-contained, and the units it used are
+reported in its own `run.json`/`coverage.json`, not offered as input. Two
+consequences, both accepted:
+
+- the same commit planned twice may give two different partitions, so runs are
+  not comparable unit by unit; fingerprints and baselines are revision-scoped
+  already, and this adds one more reason they are;
+- **the runs become independent samples** of what a repo review can find, which
+  is what the multi-run union wants: different groupings see different things.
+
+The determinism Errwise keeps is in the *review*, not in the planning. For a
+repo-wide **review** (as opposed to the exploration) this would have to be
+revisited: a gate should not depend on a model call for its partition. A diff
+review is untouched either way, because there the diff is the partition.
+
+## Rollout
+
+- **Step 1 — pack whole files.** Repo mode packs files into budget-sized units
+  instead of one turn: large files split, small files grouped. No scanner, no
+  anchors. This alone removes the single-turn collapse, and it is mostly a change
+  to how the selection is built.
+- **Step 2 — block scanner.** Tier 1 so a large file splits at block boundaries,
+  so no unit ends mid-function, and the file head travels with each unit.
+- **Step 3 — the planner.** The model groups and triages; the validator, the
+  repair round and the deterministic floor as above.
+- **Step 4 — anchors and ranking, if measured need.** Dependency anchors and a
+  ranked outline, added only where the numbers ask for it. A graph, a cache and a
+  full index are deliberately *not* step 1.
+
+Each step is measurable against the same commit with `gym`, and the union,
+dedup and refutation passes already exist as the reduce step, so the map-reduce
+shape costs no new machinery.
+
+## Sources
+
+Consulted, via web search summaries unless fetched directly — read the patterns,
+not the wording:
+
+- Claude Code subagents: `code.claude.com/docs/en/sub-agents`.
+- CodeRabbit context engineering and the review harness:
+  `coderabbit.ai/guides/agentic-context-engineering`.
+- Aider's repo map: `aider.chat/docs/repomap.html` and
+  `aider.chat/2023/10/22/repomap.html`.
+- SWE-agent's agent-computer interface: `swe-agent.com`; the paper,
+  <https://arxiv.org/abs/2405.15793>.
+- Cursor's codebase indexing: `cursor.com/blog/secure-codebase-indexing`.
+- Graphite's full-repo-vs-diff note:
+  `graphite.com/guides/ai-code-review-context-full-repo-vs-diff`.
+- universal-ctags: <https://docs.ctags.io/>.

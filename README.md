@@ -121,6 +121,8 @@ errwise review repo --rules errwise-rules.yaml \
 ## Documentation
 
 - [docs/rule-lifecycle.md](docs/rule-lifecycle.md) — the design this branch implements.
+- [docs/repo-units.md](docs/repo-units.md) — the design for repo-wide runs: units, the
+  language-independent chunker, and the model planner (not yet built).
 - [docs/released-cli.md](docs/released-cli.md) — the manual for the released tool: every command,
   flag, artefact and measurement behind the released design.
 - [docs/gym.md](docs/gym.md), [docs/agreement-gate.md](docs/agreement-gate.md),
