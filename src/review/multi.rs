@@ -266,7 +266,14 @@ impl<'a> MultiReviewer<'a> {
                 started,
             )?;
             eprintln!("errwise: run {index}/{runs} started");
-            match Reviewer::new(self.provider).run(&run_options).await {
+            let run = if score {
+                Reviewer::new(self.provider).run(&run_options).await
+            } else {
+                Reviewer::new(self.provider)
+                    .run_unscored(&run_options)
+                    .await
+            };
+            match run {
                 Ok(outcome) => {
                     let counts = outcome.report.counts();
                     summaries.push(RunSummary {
