@@ -26,8 +26,9 @@ build rests on something a reader can check:
 | `errwise review --rules <file>` | code, a rule file | the gate file a PR check consumes |
 
 No verdict is written into `exploration.json`: it carries what was seen and how many runs agreed, and
-nothing a build could be failed on. Something that carries a verdict will eventually be used as a
-gate, and a learning run is not a gate.
+nothing a build could be failed on. The run does not score at all — no policy is applied to its
+findings — so no severity exists that a later decision could mistake for a gate. Something that
+carries a verdict will eventually be used as a gate, and a learning run is not a gate.
 
 The **rule file** is the only place a gate decision is authored. Each rule carries a disposition, the
 literal idiom it is about, the sites it was learned from, and the benign twins that keep it precise.
@@ -39,9 +40,16 @@ blocks.**
 
 ## Where we are
 
-Implemented on this branch: `exploration` and its artefact, `curate`, and `review --rules` with the
-anchor rule above. `--fail-on` is gone from `review`; a run given no rule file keeps the historical
-P0/P1 band and says so on stderr.
+Implemented on this branch: `exploration` with its own pipeline, `curate`, and `review --rules` with
+the anchor rule above. `--fail-on` is gone from `review`; a run given no rule file keeps the
+historical P0/P1 band and says so on stderr.
+
+`exploration` and `review` share a decision-free kernel — the file selection, the agent turn and the
+union of the runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`) — and differ only
+above it: the exploration applies no policy and writes `exploration.json`, the review scores, gates
+and writes the SARIF a scanner reads. The counter-check runs on **every** finding by default
+(`--refute all`, `--refute-max 50`), and `--strict` confines the read-only tools to the reviewed
+files.
 
 Still a design: the analysers that establish the facts a rule can be softened by, the gym as the
 instrument that would authorise a rule, and the promotion threshold that decides how much evidence a
@@ -73,7 +81,8 @@ errwise review repo --rules rules/error-handling.next.yaml \
 
 | Path | What it holds |
 | --- | --- |
-| `src/exploration.rs` | the exploration artefact: what was seen, and how uncertain the runs were |
+| `src/exploration.rs` | the exploration's own pipeline and its artefact: what was seen, and how uncertain the runs were |
+| `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that scores, gates and writes SARIF on top of it |
 | `src/curate.rs` | the curation call and the checks the harness applies to what the model proposes |
 | `src/rules.rs` | the rule file: the contract `review` refuses to run without |
 | `src/policy.rs` | the P0–P3 policy the released design used, until the rules replace it |

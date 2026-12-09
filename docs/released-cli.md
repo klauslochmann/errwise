@@ -585,13 +585,15 @@ reported as **not blocking**: `review.md` marks it, SARIF raises it as a
 not validate, a provider error, or an exhausted budget leaves the finding
 blocking.
 
-The check runs on the union once, only on the findings that would block, so it
-costs little. It is on by default:
+The check runs on the union once. It is on by default, on **every** finding — a
+verdict on the low-priority findings is as useful as one on the blockers, and an
+unrefuted finding is one nobody tried to disprove:
 
-- `--refute blocking` (default) checks every blocking finding,
+- `--refute all` (default) checks every finding,
+- `--refute blocking` restricts it to the findings that would gate,
 - `--refute off` disables it,
 - `--refute-model` uses a different (usually cheaper) model,
-- `--refute-max` caps the findings checked per run,
+- `--refute-max` caps the findings checked per run (default 50),
 - `--refute-steps` caps the rounds per finding.
 
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source
