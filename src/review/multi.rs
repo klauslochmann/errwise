@@ -20,7 +20,6 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::git::GitRepo;
 use crate::model::{
     Agreement, BaselineStatus, Evidence, Facts, Finding, ReviewInput, ScoredReport,
 };
@@ -28,6 +27,7 @@ use crate::policy::Policy;
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
+use crate::workspace::Workspace;
 
 use super::refute::{refute_blocking, RefutationSummary};
 use super::{
@@ -373,18 +373,21 @@ impl<'a> MultiReviewer<'a> {
         // without a quorum is not a candidate. It needs a source and the
         // readable file set of the review, which the individual runs did not
         // keep.
-        let repo = GitRepo::discover(&options.review.repo)?;
+        let workspace = Workspace::discover(&options.review.repo)?;
         let source: Box<dyn Source + '_> = match &options.review.mode {
             ReviewMode::Diff { head, .. } => {
+                let repo = workspace
+                    .git()
+                    .ok_or_else(|| anyhow::anyhow!("diff mode needs a git repository"))?;
                 let resolved = repo.resolve(head)?;
-                Box::new(GitSource::new(&repo, resolved))
+                Box::new(GitSource::new(repo, resolved))
             }
-            ReviewMode::Repo => Box::new(WorktreeSource::new(repo.root())),
+            ReviewMode::Repo => Box::new(WorktreeSource::new(workspace.root())),
         };
         let include = build_globs(&options.review.include)?;
         let exclude = build_globs(&options.review.exclude)?;
-        let files: Vec<String> = repo
-            .tracked_files()?
+        let files: Vec<String> = workspace
+            .files()?
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
@@ -400,7 +403,7 @@ impl<'a> MultiReviewer<'a> {
             &mut report,
             &options.review.refute,
             &profile,
-            repo.root(),
+            workspace.root(),
             source.as_ref(),
             &files,
             &revision,

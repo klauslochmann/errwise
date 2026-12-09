@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::baseline::{Baseline, BaselineDiff};
-use crate::git::GitRepo;
 use crate::model::{Finding, Priority, ReviewInput, ScoredReport};
 use crate::policy::Policy;
 use crate::providers::{
@@ -18,6 +17,7 @@ use crate::providers::{
 use crate::scope::{ReviewProfile, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
+use crate::workspace::Workspace;
 
 pub mod multi;
 pub mod refute;
@@ -592,12 +592,18 @@ impl<'a> Reviewer<'a> {
             None => prompt,
         };
         let policy = Policy::load_profile(options.policy_path.as_deref(), &profile)?;
-        let repo = GitRepo::discover(&options.repo)?;
+        let workspace = Workspace::discover(&options.repo)?;
         let include = build_globs(&options.include)?;
         let exclude = build_globs(&options.exclude)?;
 
         let (mode, base, head, diff_scope, files, source) = match &options.mode {
             ReviewMode::Diff { base, head } => {
+                let repo = workspace.git().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "diff mode needs a git repository; {} is a plain directory",
+                        workspace.root().display()
+                    )
+                })?;
                 let resolved_head = repo.resolve(head)?;
                 let merge_base = repo.merge_base(base, &resolved_head)?;
                 let diff = repo.diff_unified_zero(&merge_base, &resolved_head)?;
@@ -609,7 +615,7 @@ impl<'a> Reviewer<'a> {
                     Some(resolved_head.clone()),
                     Some(scope),
                     files,
-                    Box::new(GitSource::new(&repo, resolved_head)) as Box<dyn Source>,
+                    Box::new(GitSource::new(repo, resolved_head)) as Box<dyn Source>,
                 )
             }
             ReviewMode::Repo => (
@@ -617,8 +623,8 @@ impl<'a> Reviewer<'a> {
                 None,
                 None,
                 None,
-                repo.tracked_files()?,
-                Box::new(WorktreeSource::new(repo.root())) as Box<dyn Source>,
+                workspace.files()?,
+                Box::new(WorktreeSource::new(workspace.root())) as Box<dyn Source>,
             ),
         };
 
@@ -682,6 +688,10 @@ impl<'a> Reviewer<'a> {
         let mut readable_paths: Vec<String> =
             selected.iter().map(|file| file.path.clone()).collect();
         if diff_scope.is_some() {
+            // A diff scope exists only for git mode, so the tree is a repository.
+            let repo = workspace
+                .git()
+                .ok_or_else(|| anyhow::anyhow!("a diff scope needs a git repository"))?;
             // The reach set is the rest of the filtered repository, but it is
             // still subject to the same file and size guards as the selected
             // set. One `ls-tree` gives every blob at the reviewed revision and
@@ -752,7 +762,7 @@ impl<'a> Reviewer<'a> {
             let result = self
                 .submit_inventory(
                     &inventory,
-                    repo.root(),
+                    workspace.root(),
                     diff_scope.as_ref(),
                     options,
                     &prompt,
@@ -967,7 +977,7 @@ impl<'a> Reviewer<'a> {
         };
         // The revision the counter-check's cache is keyed on. Computed before
         // the check so a `refuted` verdict never survives a code change.
-        let repo_head = repo.head().ok();
+        let repo_head = workspace.head();
         let repo_tree = Some(format!(
             "sha256:{}",
             sha256_hex(&workspace_fingerprint(&selected))
@@ -983,7 +993,7 @@ impl<'a> Reviewer<'a> {
             &mut report,
             &options.refute,
             &profile,
-            repo.root(),
+            workspace.root(),
             source.as_ref(),
             &readable_paths,
             &revision,

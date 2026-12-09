@@ -13,6 +13,7 @@ pub mod rules;
 pub mod scope;
 pub mod source;
 pub mod validate;
+pub mod workspace;
 
 pub use model::{PatternId, Priority};
 pub use policy::Policy;
