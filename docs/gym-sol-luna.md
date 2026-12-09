@@ -1,5 +1,13 @@
 # Errwise gym: gpt-6-sol and gpt-6-luna on the bundled corpus
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 > **Historical.** These runs were taken on the loop errwise used to own. The loop
 > is Thegan's now (see [review-engine.md](review-engine.md)); the tool names, the
 > round counters and the summary fields below are the ones that existed then. The

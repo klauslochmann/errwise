@@ -1,5 +1,13 @@
 # Errwise gym
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 The gym is a synthetic repository with a known answer key. It exists to answer
 the one question the frozen-Thegan campaigns could not: **which findings are
 real, and which real defects are missed?** A reviewer that reports only what it

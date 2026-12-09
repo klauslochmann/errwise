@@ -1,5 +1,13 @@
 # Checking whether Errwise is reliable on your own codebase
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 This file prescribes how to determine whether Errwise is reliable for **your**
 language and **your** codebase. It is written to be followed literally by an
 agent working inside this repository, and the result of following it is a

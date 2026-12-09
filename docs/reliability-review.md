@@ -1,5 +1,13 @@
 # Extending the review vocabulary to reliability
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 > **Historical.** Measured on the loop errwise used to own. The loop is Thegan's
 > now (see [review-engine.md](review-engine.md)); the numbers stand as
 > measurements, the mechanics have moved.

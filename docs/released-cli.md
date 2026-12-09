@@ -1,8 +1,16 @@
 # The released CLI, as a manual
 
-This is the manual for the released tool: `errwise review`, `score`, `validate`,
-`policy`, `baseline`, `gym` and `health`, with the P0–P3 policy design that they
-were built on. It describes `v0.3.0` and `master`.
+This is the manual for the released tool: `errwise review`, `validate`,
+`baseline`, `gym` and `health`, plus `exploration` and `curate`. It describes
+`v0.3.0` and `master`.
+
+> **The policy layer is gone.** Earlier revisions described a built-in P0–P3
+> policy, a submission that carried eight `facts`, and a `score` subcommand that
+> re-ran that policy offline. All of them were removed: the model now reports a
+> rule id, a location, evidence and a message, and the project's rule file decides
+> what blocks. A run given no `--rules` can block nothing. Where this manual still
+> narrates the policy era — the priority example, the fact list, the `P0`/`P1`
+> rule tables — read it as history.
 
 The direction this repository is moving in — three commands, a rule file, and a
 gate that needs a literal anchor — is in [rule-lifecycle.md](rule-lifecycle.md),
@@ -36,26 +44,23 @@ def write_ledger(db, entry):
 A shortened finding from `review.md`:
 
 ```text
-### P1
+### Blocking
 
-EH02 · payment.py:17–19 · Swallowed error
+R1 · payment.py:17–19
 
 A failed ledger commit is swallowed; the caller receives success and a missing
 transaction goes unnoticed.
 
-- Rule: `eh-r03` · The failure acts without being observed
-- Facts: observability=neither
+- Rule: `R1` · blocking · anchor matched
 - Evidence: `payment.py:19` — `pass`
 - Suggestion: Roll back and return a failure, or propagate the commit exception.
 ```
 
-The model's job is the pattern, location, verbatim evidence, facts and message —
-not the priority. The built-in policy assigns P1 through rule `eh-r03`, and the
-exit code is `1` because P0/P1 findings block by default.
-
-This example is reproducible offline from
-`tests/fixtures/valid/swallowed-commit.json` with `errwise score`; see
-[Offline scoring and validation](#offline-scoring-and-validation).
+The model's job is the rule the finding is an instance of, the location, the
+verbatim evidence and the message — never a severity. The finding blocks because
+the project's rule file marks `R1` blocking and its idiom `pass` occurs literally
+on the cited line; the exit code is `1`. A run given no rule file reports the same
+finding and exits `0`.
 
 ## Install
 
@@ -114,9 +119,9 @@ errwise review repo \
 ```
 
 `review repo` scans every tracked file (`git ls-files`) instead of a diff. The
-scope is not just an output filter: it selects the system prompt, the submission
-schema and the built-in policy together, so the run cannot ask for one
-vocabulary and validate or score against another. The default is
+scope is not just an output filter: it selects the system prompt and the
+submission schema together, so the run cannot ask for one vocabulary and
+validate against another. The default is
 `error-handling`; pass `--scope reliability` for RE13–RE16 only or `--scope all`
 for both. See [Review scopes](#review-scopes).
 
@@ -172,18 +177,19 @@ Exit codes:
 
 Artifacts are written to `.errwise/` by default:
 
-- `review.md`: human-readable review,
-- `findings.raw.json`: validated observations without priorities,
-- `findings.scored.json`: priorities, matched rules and explanations,
-- `findings.jsonl`: one flat scored finding per line; a multi-run review adds
+- `review.md`: human-readable review, blocking findings first,
+- `findings.raw.json`: the observations as they were submitted,
+- `findings.json`: the report — the rule each finding claimed, its gate decision,
+  its baseline status and its agreement,
+- `findings.jsonl`: one flat finding per line; a multi-run review adds
   `runs_seen`, `runs_total`, `runs_required`, `agreement_quorum` and
   `advisory`, and a counter-checked review adds `refuted`, `refutation_verdict`
   and `refutation_reason`,
 - `refutation.jsonl`: append-only progress of the counter-check, one line per candidate as it starts and as it finishes,
 - `results.sarif`: SARIF 2.1.0 for code scanning,
-- `run.json`: status, model, sampling, scope, prompt id, policy/schema/prompt
-  hashes, the provider endpoint and the names of extra headers, plus
-  reproducibility metadata,
+- `run.json`: status, model, sampling, scope, prompt id, schema/prompt hashes,
+  the provider endpoint and the names of extra headers, plus reproducibility
+  metadata,
 - `coverage.json`: reviewed and skipped files in repository mode,
 - `baseline-diff.json`: baseline comparison, when configured,
 - `units/unit-NNN/status.json`: per-unit attempts and the computed summary,
@@ -360,16 +366,15 @@ errwise gym prepare --repo-dir .errwise-gym/repo
 errwise gym run --repo-dir .errwise-gym/repo --output .errwise-gym/review \
   --scope reliability \
   --provider openrouter --model deepseek/deepseek-v4.1-flash --runs 1
-errwise gym score --input .errwise-gym/review/findings.scored.json
+errwise gym score --input .errwise-gym/review/findings.json
 ```
 
 `gym run` grades only the cases of the selected scope, so the benchmark can be
 run per vocabulary. `gym prepare` and `gym run` default to `error-handling`;
-`gym score` defaults to `all` because a scored report may contain either
-vocabulary. Raw findings are validated against the selected scope's schema, so
-a mixed raw report cannot be re-graded through a narrower scope — feed it
-`findings.scored.json`, or use `--scope all`. Scoring is offline and
-deterministic. See [docs/gym.md](gym.md) for the corpus, matching rules
+`gym score` defaults to `all` because a findings file may contain either
+vocabulary. Findings are validated against the selected scope's schema, so a
+mixed report cannot be re-graded through a narrower scope — use `--scope all`.
+Scoring is offline and deterministic. See [docs/gym.md](gym.md) for the corpus, matching rules
 and how to read the result. The corpus covers every EH pattern, including
 multi-line, cross-function and cross-file cases; when comparing models, read the
 per-pattern results first — a pooled recall is dominated by whichever pattern
@@ -400,30 +405,24 @@ evidence required for each RE pattern and cites the sources.
 ### Review scopes
 
 `--scope` selects which defects a run looks for. A scope is not an output
-filter: it picks the system prompt, the submission schema and the built-in
-policy together, so a run cannot ask for reliability findings and then validate
-or score them with the error-handling contract.
+filter: it picks the system prompt and the submission schema together, so a run
+cannot ask for reliability findings and then validate them with the
+error-handling contract. Each scope has a prompt per phase, named
+`<phase>-<scope>`.
 
-- `error-handling` (default): EH01–EH12 with the pre-scope prompt and policy
-  v0.2.0. Pattern IDs, policy rules and finding fingerprints stay
-  `path:pattern:line_start-line_end`; the run-level input fingerprint is scoped
-  and is not comparable across scope profiles.
-- `reliability`: RE13–RE16 only, with its own prompt and policy v0.2.0. The
-  EH-specific rules are not part of this profile.
-- `all`: both vocabularies in one prompt, with the combined policy v0.4.0. Its
-  generic EH rules are explicitly bounded to EH01–EH12 so they cannot preempt
-  the RE rules.
+- `error-handling` (default): the error-handling vocabulary.
+- `reliability`: the reliability vocabulary only.
+- `all`: both vocabularies in one prompt.
 
 `run.json` records the scope, the prompt id (`error-handling-v3`,
-`reliability-v3`, `all-v3`) and the hashes of the prompt, schema and policy that
-were actually used. The id moved to `-v2` with the caller-context protocol (a
+`reliability-v3`, `all-v3` for a review; `exploration-<scope>-v1` for an
+exploration) and the hashes of the prompt and schema that were actually used. The id moved to `-v2` with the caller-context protocol (a
 v1 run could not read a caller) and to `-v3` when the search tool was spelled
 out as a literal substring rather than a regex, so a v3 finding set must never
 be compared with a v2 or v1 one as if only the model had changed. `--scope` is
-available on
-`review diff`, `review repo`, `validate`, `score`, `baseline create`, `policy`
-and `gym`; `gym score`
-defaults to `all` because an existing report may contain either vocabulary.
+available on `review diff`, `review repo`, `exploration`, `validate`,
+`baseline create` and `gym`; `gym score` defaults to `all` because a findings
+file may contain either vocabulary.
 
 Errwise is language-independent: it reviews UTF-8 source text and does not need
 to compile the project. Diff mode limits findings to the changed lines; repo
@@ -477,24 +476,24 @@ Cost and reproducibility:
 `gym run`, so a language-specific rule can be measured against the
 known-answer corpus instead of only being trusted.
 
-## Deterministic priorities, not deterministic detection
+## The model reports sites; the rules decide
 
 The model returns only:
 
-- one of EH01–EH12 or RE13–RE16,
+- the `rule_id` of the project rule the finding is an instance of (`null` when it
+  belongs to none),
 - a source location and verbatim evidence,
-- eight facts: failure point and effect, data class, blast radius, exposure,
-  test coverage, observability and recoverability,
+- a message and an optional suggestion,
 - a confidence value for the observation.
 
-The schema has **no severity, priority, risk or critical field**. A versioned
-policy then applies ordered rules, first match wins. Rule-based priorities name
-the rule, policy version and facts that produced them.
+The schema has **no severity, priority, risk, critical or facts field**. A project
+rule file then decides what blocks: a finding of a blocking rule blocks only when
+the rule's idiom occurs literally on the lines it cites, and a finding of an
+advisory rule, of no rule, or of an unknown id is reported and does not block.
+Nothing ranks findings; the report groups the ones that block from the ones that
+do not.
 
-Missing facts are `unknown`; they are never treated as the worst case. A P0/P1
-match with an unknown decisive fact is downgraded to P2 and marked `unverified`.
-
-This makes priorities repeatable for identical findings and policy input. It
+This makes the gate repeatable for identical findings and rule file. It
 does **not** make detection repeatable, and it does not prove that a finding is
 true. A wrong observation can be stably wrong.
 
@@ -543,10 +542,9 @@ If LLM adjudication cannot be completed, Errwise falls back to `exact`.
 
 ### Blocking needs agreement between runs
 
-A finding blocks only when the runs agree on it. A finding whose priority is in
-`--fail-on` (by default `P0,P1`) blocks only if it was reported by **more than
-half** of the completed runs. Anything below that is still reported, keeps its
-priority, and is marked as a hint: `review.md` prints `advisory, not blocking`,
+A finding blocks only when the runs agree on it. A finding a rule would block
+blocks only if it was reported by **more than half** of the completed runs.
+Anything below that is still reported, keeps its rule, and is marked as a hint: `review.md` prints `advisory, not blocking`,
 `findings.jsonl` carries `advisory: true`, and SARIF raises it as a `warning`
 instead of an `error`. A hint never changes the exit code.
 
@@ -563,12 +561,12 @@ fails, because fewer completed runs lower the bar. `findings.jsonl` records
 `runs_seen`, `runs_total`, `runs_required`,
 `agreement_quorum` and `advisory` per finding, and `run.json` carries the
 `agreement` summary. With `--runs 1` there is no quorum question and a finding
-blocks on its priority as before.
+blocks on its rule alone.
 
 Use `--provider-slug` to pin an OpenRouter upstream. `--temperature` is omitted
 unless you set it, so the provider default applies. `run.json` records the
-model, sampling parameters, provider slug, policy/schema/prompt hashes and
-repository head/tree.
+model, sampling parameters, provider slug, schema/prompt hashes and repository
+head/tree.
 
 ## Counter-checking blocking findings
 
@@ -579,7 +577,7 @@ call that tries to refute it from the code — the caller, the configuration, th
 language. A finding is refuted only with a quoted source line that shows the
 defect cannot happen or is already handled.
 
-A refuted finding keeps its priority (the policy stays deterministic) but is
+A refuted finding keeps its rule but is
 reported as **not blocking**: `review.md` marks it, SARIF raises it as a
 `warning`, and it does not change the exit code. A refutation whose evidence does
 not validate, a provider error, or an exhausted budget leaves the finding
@@ -652,54 +650,30 @@ With `--baseline-aware`, only `new` and `changed` findings can block. Accepted
 and false-positive entries stay visible. A finding that disappears from a later
 scan produces a `fixed` entry in `baseline-diff.json`.
 
-Fingerprints currently use `path:pattern:line_start-line_end`; moved code can
-therefore look new. Treat baselines as a review aid, not as proof of a fix.
+Fingerprints use `path:line_start-line_end` (with the legacy pattern, when a
+finding still carries one); moved code can therefore look new. Treat baselines
+as a review aid, not as proof of a fix.
 
-## Policy
+## Policy — removed
 
-Show and customize the built-in policy:
+There is no policy: no `--policy`, no `policy check`/`show-builtin` subcommand, no
+`policies/*.yaml`. A review gates through the project's rule file (`--rules`); a
+run without one reports findings and blocks nothing. The design that replaced it
+is [rule-lifecycle.md](rule-lifecycle.md).
 
-```sh
-errwise policy show-builtin > policy.yaml
-errwise policy check policy.yaml
-```
-
-`show-builtin` prints the policy of the selected scope (`--scope`, default
-`error-handling`): `error-handling` v0.2.0, `reliability` v0.2.0 or the combined
-`all` v0.4.0. Pass a policy to a review with `--policy policy.yaml`; without it,
-the scope's built-in policy applies. Rules are ordered and use
-`all`, `any`, `pattern_id`, fact comparisons and `any_other`; unknown fields are
-rejected. An example is in
-[`examples/policy.yaml`](../examples/policy.yaml).
-
-Priorities by intent:
-
-- P0: externally reachable data/integrity damage, or material partial writes,
-- P1: silent failures, recoverable failures escalating to a larger outage, or
-  material retry/timeout/boundedness/concurrency defects, or a concrete
-  error-handling defect without external exposure or a material data class
-  (rule `eh-r11`, the middle band),
-- P2: unverified, or tested-and-observed paths,
-- P3: logged or propagated diagnostic findings.
-
-A policy change is a review-policy change: version it and test it.
-
-## Offline scoring and validation
+## Offline validation
 
 The deterministic parts run without an API key:
 
 ```sh
 errwise validate --input findings.json --repo .
-errwise score --input findings.json --output .errwise
-errwise policy check policy.yaml
 ```
 
-`validate` checks the strict schema and source evidence. `score` repeats the
-same policy decision for the same JSON and policy and writes byte-identical
-scored JSON. Both default to `--scope error-handling`; pass `--scope` so the
-input is checked against the vocabulary that produced it. A raw `all` report
-cannot be validated or scored with `error-handling` or `reliability` — use
-`--scope all`. `gym score` is the exception: it also accepts a scored report.
+`validate` checks the strict schema and source evidence. It defaults to
+`--scope error-handling`; pass `--scope` so the input is checked against the
+vocabulary that produced it. A raw `all` report cannot be validated with
+`error-handling` or `reliability` — use `--scope all`. `gym score` also accepts a
+findings file.
 
 ## GitHub Action
 
@@ -720,13 +694,14 @@ runs a review and exposes its exit code. A workflow example is in
 ```
 
 The action also accepts `scope` (`error-handling`, `reliability`, `all`) and
-`policy`; `scope` defaults to `error-handling` and selects the prompt, schema
-and built-in policy. `errwise-version` defaults to `latest`; pin a tag for
-reproducibility. SARIF upload to code scanning needs `security-events: write`.
+`rules`; `scope` defaults to `error-handling` and selects the prompt and schema,
+and `rules` points at the project's rule file — without it a run cannot block.
+`errwise-version` defaults to `latest`; pin a tag for reproducibility. SARIF
+upload to code scanning needs `security-events: write`.
 
 The snippet above is the pre-scope core, without `scope`. With `v0.2.0` and
-later the `scope` input is available, so the same step can select the prompt,
-schema and built-in policy directly instead of passing `--scope` on the CLI.
+later the `scope` input is available, so the same step can select the prompt and
+schema directly instead of passing `--scope` on the CLI.
 
 ## Privacy, cost and scope
 
@@ -784,8 +759,8 @@ filter. A submission that arrives before anything was read is refused, so the
 review cannot degrade into answering from memory — and the refusal is the
 submission tool's own result, so the model repairs it in the next round of the
 same turn rather than in a second conversation. The scope selected for the run
-supplies the system prompt, the submission schema and the built-in policy;
-validation, priorities and exit codes work the same way in every scope. Reach
+supplies the system prompt and the submission schema; validation and exit codes
+work the same way in every scope. Reach
 and cost are bounded, but a unit is not sealed: an error-handling verdict often
 depends on the caller, so `read` and `grep` are pointed at the repository root
 and reach the other files of the run. The reviewed unit stays the *reportable*
@@ -811,8 +786,9 @@ causes and 25 fix patterns:
 > *Information and Software Technology*, 199, 108264.
 > [https://doi.org/10.1016/j.infsof.2026.108264](https://doi.org/10.1016/j.infsof.2026.108264)
 
-EH01–EH12 are adapted for language-independent review and deterministic policy
-evaluation; they are not a one-to-one reproduction of that taxonomy.
+EH01–EH12 are adapted for language-independent review; they are not a
+one-to-one reproduction of that taxonomy. (The ids are history: a submission no
+longer carries them, and the prompts describe the categories in prose.)
 
 <details>
 <summary>BibTeX</summary>
@@ -853,24 +829,12 @@ limited by its caller is not a finding. RE13 is for repeated effects, not
 read-only retries; RE16 needs shared mutable state, not simply the presence of
 threads or `unsafe`.
 
-The RE rules live in the `reliability` and `all` scopes. `eh-r07`–`eh-r10`
-assign P1 only when facts support material impact (for example money or
-business-critical data for a repeated charge, or service/system blast radius
-for unbounded growth). `eh-r12`, the RE middle band, then grades a concrete
-reliability defect without such material-impact evidence P1 — the same gap the
-EH middle band closes, and it is identical in both scopes so a finding's
-priority does not depend on which one ran. The model still never assigns
-severity.
-
-`eh-r11` (the middle band, `error-handling` and `all` scopes) covers the
-concrete defects that the P0 rules reject because their gates are cut for a
-networked service — no external exposure, no money or business-critical data
-class, no service-wide blast radius — which is the shape of a local tool. It
-grades them P1, so they block under the default `--fail-on P0,P1` instead of
-being filed as a quiet P2. `degraded_only` and `unknown` effects are excluded:
-the first is the weakest effect and `eh-r06` already grades it P3 when the path
-is tested and observed, the second is not evidence. `eh-r12` excludes the same
-two for the same reasons.
+> **Historical.** The paragraphs that stood here described the built-in policy
+> rules (`eh-r07`–`eh-r12`) that graded a reliability finding `P0`–`P3` from its
+> facts. That policy was removed: a reliability finding today blocks only through
+> a project rule file. The patterns above — what each reliability category means
+> and where it came from — are unchanged; only the ids and the priority grading
+> are gone.
 
 ### Sources and how they were used
 
@@ -882,7 +846,7 @@ The reliability extension is a synthesis, not a reproduction of one taxonomy:
   and 18 fix patterns across 1,119 bugs. Its concurrency root cause and its
   hang/memory-leak symptoms motivate looking at synchronisation and resource
   lifetime; its symptom/root-cause separation supports keeping a classification
-  vocabulary distinct from policy rules. Most of its categories (FL privacy,
+  vocabulary distinct from the rules. Most of its categories (FL privacy,
   build/installation, framework API misuse) are out of scope for a
   language-independent reliability review.
   [arXiv:2308.05014v2](https://arxiv.org/abs/2308.05014v2) ·
@@ -964,9 +928,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-Tests cover golden policy cases, severity-leak rejection, evidence verification,
-deterministic score bytes, baseline transitions, CLI exit codes, provider
-request shape and multi-run merging.
+Tests cover the rule gate and its anchors, severity-leak rejection, evidence
+verification, baseline transitions, CLI exit codes, provider request shape and
+multi-run merging.
 
 ## License
 

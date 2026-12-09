@@ -114,7 +114,6 @@ errwise review repo --rules rules/error-handling.next.yaml \
 | `src/curate.rs` | the curation call and the checks the harness applies to what the model proposes |
 | `src/rules.rs` | the rule file: the contract `review` refuses to run without |
 | `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that gates and writes SARIF on top of it |
-| `rules/` | the project's rule files |
 | `prompts/`, `schemas/` | the prompts and tool schemas, one per phase and scope (`<phase>-<scope>`) |
 | `tests/fixtures/gym/` | a synthetic repository with a known answer key |
 | `docs/` | the design (`rule-lifecycle.md`) and everything measured so far |

@@ -1,5 +1,13 @@
 # The review engine
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 Errwise is a deterministic harness around a model that reads. This document
 describes what a review actually is, why it is built that way, and exactly
 where its limits are.

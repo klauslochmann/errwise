@@ -1,5 +1,13 @@
 # Making reviews stable: candidate ideas
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 Findings can vary. Priorities don't — that was the claim. The blocking set
 measurement says otherwise in one specific way: with `--runs 3` the gate fires
 reliably, but *which* defect it fires on is close to a coin flip. In the

@@ -1,5 +1,13 @@
 # After the fixes: what the second campaign shows
 
+> **Policy era.** Written while findings carried a `P0`–`P3` priority from the
+> built-in policy. The policy, the submission's `facts` and the `score`
+> subcommand were later removed: the model reports a rule id, a location,
+> evidence and a message, and the project's rule file decides what blocks.
+> The mechanism and the measurements below are otherwise unchanged; where they
+> name a priority or a policy rule, read it as history.
+
+
 The first measurement established the shape of the problem: the gate fires
 reliably, the list it fires on does not repeat. The obvious next question is
 what happens after someone acts on the findings — fix the defects, re-run, see
