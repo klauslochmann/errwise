@@ -1217,7 +1217,6 @@ pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
 /// it costs, because there is no harmless reason to set it.
 pub const INSECURE_TLS_ENV: &str = "ERRWISE_INSECURE_TLS";
 
-
 /// Thegan's own provider, built from an errwise provider's vendor and key.
 ///
 /// The review runs on Thegan's agent loop now, and that loop owns its

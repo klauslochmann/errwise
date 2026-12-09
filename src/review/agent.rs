@@ -137,9 +137,7 @@ pub(super) async fn run_turn(
     let registry = ToolRegistry::new(std::env::temp_dir())
         .with_root(root.to_path_buf())
         .with_tool(tool_name, spec, move |args: &Value| {
-            if require_inspection
-                && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if require_inspection && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed) {
                 return format!(
                     "rejected: nothing has been read yet. Read the code you are judging with \
                      `read` or `grep`, then call {tool_name} again."
@@ -147,14 +145,16 @@ pub(super) async fn run_turn(
             }
             match submit(args) {
                 Ok(message) => {
-                    *handler_accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(args.clone());
+                    *handler_accepted.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(args.clone());
                     handler_done.store(true, std::sync::atomic::Ordering::Relaxed);
                     handler_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     message
                 }
                 Err(message) => {
                     handler_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *handler_errors.lock().unwrap_or_else(|e| e.into_inner()) = vec![message.clone()];
+                    *handler_errors.lock().unwrap_or_else(|e| e.into_inner()) =
+                        vec![message.clone()];
                     message
                 }
             }
@@ -259,7 +259,10 @@ pub(super) async fn run_turn(
 
     let accepted = accepted.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let rejection_count = rejections.load(std::sync::atomic::Ordering::Relaxed);
-    let last_errors = last_errors.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let last_errors = last_errors
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     drop(agent);
     Ok(Turn {
         accepted,
@@ -367,7 +370,12 @@ pub(super) async fn submit_unit(
     let attempt = UnitAttempt {
         attempt: 1,
         purpose: "review".into(),
-        outcome: if turn.accepted.is_some() { "ok" } else { "failed" }.into(),
+        outcome: if turn.accepted.is_some() {
+            "ok"
+        } else {
+            "failed"
+        }
+        .into(),
         model: (!model.is_empty()).then(|| model.clone()),
         usage: turn.usage.first().cloned(),
         metadata: None,
