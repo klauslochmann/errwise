@@ -1892,7 +1892,8 @@ fn the_counter_check_can_clear_a_blocking_finding() {
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
-    assert_eq!(run["refutation"]["mode"], "blocking");
+    // No `--refute` given, so the pass runs in its default `all` mode.
+    assert_eq!(run["refutation"]["mode"], "all");
     assert_eq!(run["refutation"]["refuted"], 1);
     assert_eq!(run["refutation"]["candidates"], 1);
 

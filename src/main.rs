@@ -283,14 +283,16 @@ struct ReviewCommon {
     /// Verdict cache reused across invocations. Defaults to <output>/dedup-cache.jsonl.
     #[arg(long)]
     dedup_cache: Option<PathBuf>,
-    /// Adversarial counter-check of blocking findings: a second pass tries to
-    /// refute each P0/P1 from the code and removes the block if it succeeds.
-    #[arg(long, value_enum, default_value_t = errwise::review::RefuteMode::Blocking)]
+    /// Adversarial counter-check: a second pass tries to refute each finding
+    /// from the code and removes the block if it succeeds. Defaults to `all`
+    /// findings; `blocking` checks only the ones that would gate; `off` skips
+    /// the pass.
+    #[arg(long, value_enum, default_value_t = errwise::review::RefuteMode::All)]
     refute: errwise::review::RefuteMode,
     /// Model for the counter-check; defaults to the review model.
     #[arg(long, env = "ERRWISE_REFUTE_MODEL")]
     refute_model: Option<String>,
-    /// Largest number of blocking findings checked per run.
+    /// Largest number of findings checked per run.
     #[arg(long, default_value_t = errwise::review::refute::DEFAULT_REFUTE_MAX)]
     refute_max: usize,
     /// Model rounds one counter-check may use.
@@ -486,7 +488,7 @@ fn print_findings(report: &errwise::model::ScoredReport) {
 
 /// One line about the counter-check, when it ran and had anything to do.
 fn print_refutation(summary: &errwise::review::RefutationSummary) {
-    if summary.mode == "blocking" && summary.candidates > 0 {
+    if !summary.is_off() && summary.candidates > 0 {
         println!(
             "errwise: refute {} candidate(s), {} refuted, {} stands, {} unsure, {} call(s)",
             summary.candidates, summary.refuted, summary.stands, summary.unsure, summary.calls

@@ -29,7 +29,7 @@ use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
 use crate::workspace::Workspace;
 
-use super::refute::{refute_blocking, RefutationSummary};
+use super::refute::{refute_findings, RefutationSummary};
 use super::{
     build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewMode,
     ReviewOptions, ReviewOutcome, Reviewer, RunEnvironment,
@@ -399,7 +399,7 @@ impl<'a> MultiReviewer<'a> {
             first.environment.repo_head.as_deref(),
             first.environment.repo_tree.as_deref(),
         );
-        let refutation = refute_blocking(
+        let refutation = refute_findings(
             &mut report,
             &options.review.refute,
             &profile,

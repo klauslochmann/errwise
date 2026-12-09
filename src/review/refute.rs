@@ -28,14 +28,18 @@ use crate::source::{Source, WorktreeSource};
 use crate::validate::{evidence_errors, refutation_schema_errors};
 
 /// Candidates checked per run unless the caller asks for a different count.
-pub const DEFAULT_REFUTE_MAX: usize = 10;
+pub const DEFAULT_REFUTE_MAX: usize = 50;
 /// Rounds one refutation may spend before it gives up and keeps the block.
 pub const DEFAULT_REFUTE_STEPS: usize = 8;
 /// Whether the counter-check runs, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum RefuteMode {
-    /// Check every finding that would block.
+    /// Check every finding, whatever its priority. The default for a command-line
+    /// run: a verdict on the low-priority findings is as useful as one on the
+    /// blockers, and an unrefuted finding is one nobody has tried to disprove.
+    All,
+    /// Check only the findings that would block, leaving the rest unrefuted.
     Blocking,
     /// Do not check; the report is exactly the one scoring produced.
     #[default]
@@ -63,7 +67,7 @@ impl Default for RefuteOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefutationSummary {
-    /// `blocking` when the pass ran, `off` otherwise.
+    /// `all` or `blocking` when the pass ran, `off` otherwise.
     pub mode: String,
     pub model: String,
     pub candidates: usize,
@@ -109,11 +113,12 @@ impl Default for RefutationSummary {
     }
 }
 
-/// Run the counter-check over every finding of `report` that would block, and
-/// record the verdict on the finding. Returns the summary; a failure to run the
-/// pass at all is not fatal, it just leaves the findings blocking.
+/// Run the counter-check over the findings [`RefuteMode`] selects — every one of
+/// them, or only the ones that would block — and record the verdict on each.
+/// Returns the summary; a failure to run the pass at all is not fatal, it just
+/// leaves the findings unrefuted.
 #[allow(clippy::too_many_arguments)]
-pub async fn refute_blocking(
+pub async fn refute_findings(
     report: &mut ScoredReport,
     options: &RefuteOptions,
     _profile: &ReviewProfile,
@@ -135,11 +140,17 @@ pub async fn refute_blocking(
     let prompt_sha = crate::hash::sha256_hex(REFUTE_SYSTEM_PROMPT.as_bytes());
     let schema_sha = crate::hash::sha256_hex(REFUTE_SCHEMA.as_bytes());
 
+    // `All` checks every finding; `Blocking` only the ones a `fail_on` priority
+    // would gate on. The mode is the only difference — the pass itself and the
+    // record it writes are the same.
     let candidates: Vec<usize> = report
         .findings
         .iter()
         .enumerate()
-        .filter(|(_, finding)| finding.blocks(fail_on, baseline_aware))
+        .filter(|(_, finding)| match options.mode {
+            RefuteMode::Blocking => finding.blocks(fail_on, baseline_aware),
+            _ => true,
+        })
         .map(|(index, _)| index)
         .take(options.max)
         .collect();
@@ -149,8 +160,12 @@ pub async fn refute_blocking(
         .clone()
         .unwrap_or_else(|| output.join("refute-cache.jsonl"));
     let mut cache = load_cache(&cache_path);
+    let mode = match options.mode {
+        RefuteMode::All => "all",
+        _ => "blocking",
+    };
     let mut summary = RefutationSummary {
-        mode: "blocking".into(),
+        mode: mode.into(),
         model: model.clone(),
         candidates: candidates.len(),
         refuted: 0,
@@ -169,7 +184,7 @@ pub async fn refute_blocking(
     let started = Instant::now();
     log.append(&json!({
         "record": "start",
-        "mode": "blocking",
+        "mode": mode,
         "model": model.clone(),
         "candidates": summary.candidates,
         "revision": revision,
@@ -813,7 +828,7 @@ mod tests {
         let repo = repo_with_payment();
         let source = crate::source::WorktreeSource::new(repo.path());
         let profile = crate::scope::ReviewScope::default().profile();
-        refute_blocking(
+        refute_findings(
             report,
             &RefuteOptions {
                 mode,
@@ -920,6 +935,84 @@ mod tests {
         assert_eq!(summary.stands, 1);
     }
 
+    /// A P1 finding and a mock provider ready for one read and one verdict
+    /// round: enough for one counter-check.
+    fn p1_report_and_provider() -> (MockProvider, ScoredReport, tempfile::TempDir) {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(verdict_round("stands", json!([]))),
+        ]);
+        (provider, p1_report(), tempfile::tempdir().unwrap())
+    }
+
+    #[tokio::test]
+    async fn all_mode_checks_a_finding_that_would_not_block() {
+        let (provider, mut report, output) = p1_report_and_provider();
+        let repo = repo_with_payment();
+        let source = crate::source::WorktreeSource::new(repo.path());
+        let profile = crate::scope::ReviewScope::default().profile();
+        let summary = refute_findings(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::All,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            repo.path(),
+            &source,
+            &["payment.py".to_string()],
+            false,
+            "rev-all",
+            // Only P0 gates, so the P1 finding would not block.
+            &[Priority::P0],
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.mode, "all");
+        assert_eq!(summary.candidates, 1, "the P1 finding is still checked");
+        assert_eq!(summary.stands, 1);
+        assert_eq!(
+            report.findings[0].refutation.as_ref().unwrap().verdict,
+            "stands"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_mode_skips_a_finding_that_would_not_block() {
+        // An empty provider would panic if the pass called the model at all.
+        let provider = MockProvider::new(vec![]);
+        let mut report = p1_report();
+        let output = tempfile::tempdir().unwrap();
+        let repo = repo_with_payment();
+        let source = crate::source::WorktreeSource::new(repo.path());
+        let profile = crate::scope::ReviewScope::default().profile();
+        let summary = refute_findings(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::Blocking,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            repo.path(),
+            &source,
+            &["payment.py".to_string()],
+            false,
+            "rev-blocking",
+            &[Priority::P0],
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.mode, "blocking");
+        assert_eq!(summary.candidates, 0, "nothing blocks under a P0-only gate");
+        assert_eq!(summary.calls, 0);
+    }
+
     #[tokio::test]
     async fn a_provider_error_keeps_the_finding_blocking() {
         // Thegan retries a transport failure once before giving up.
@@ -995,7 +1088,7 @@ mod tests {
             cache_path: Some(cache.clone()),
             ..RefuteOptions::default()
         };
-        let summary = refute_blocking(
+        let summary = refute_findings(
             &mut first,
             &options,
             &profile,
@@ -1018,7 +1111,7 @@ mod tests {
         // cache hit for the same revision.
         let empty = MockProvider::new(vec![]);
         let mut second = p1_report();
-        let summary = refute_blocking(
+        let summary = refute_findings(
             &mut second,
             &options,
             &profile,
@@ -1044,7 +1137,7 @@ mod tests {
             Ok(verdict_round("stands", json!([]))),
         ]);
         let mut third = p1_report();
-        let summary = refute_blocking(
+        let summary = refute_findings(
             &mut third,
             &options,
             &profile,

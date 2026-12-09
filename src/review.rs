@@ -997,7 +997,7 @@ impl<'a> Reviewer<'a> {
             repo_head.as_deref(),
             repo_tree.as_deref(),
         );
-        let refutation = refute::refute_blocking(
+        let refutation = refute::refute_findings(
             &mut report,
             &options.refute,
             &profile,

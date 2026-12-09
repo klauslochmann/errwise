@@ -3,6 +3,15 @@
 Status: umgesetzt.
 Branch: `feat/refute-blocking`.
 
+> **Nachtrag:** Der Gegencheck läuft per Default jetzt über **alle** Findings
+> (`--refute all`), nicht nur die blockierenden — ein Verdikt auf den
+> niedrigprioren Findings ist so nützlich wie eines auf den Blockern, und ein
+> ungeprüftes Finding ist eines, das niemand zu widerlegen versucht hat. Der
+> Kandidaten-Deckel `refute_max` ist von 10 auf **50** gestiegen. `--refute
+> blocking` schränkt weiter auf die blockierenden Kandidaten ein, `--refute off`
+> überspringt den Lauf. Die Beschreibung unten ist der ursprüngliche Entwurf und
+> bleibt für den `blocking`-Modus gültig.
+
 ## 1. Ziel und Hebel
 
 Der teuerste Fehler des Tools ist ein **falsch blockierendes Finding**: Ein
@@ -158,7 +167,7 @@ pub refutation: RefutationSummary,
 
 ```rust
 pub struct RefutationSummary {
-    /// `blocking` (nur blockierende Kandidaten) oder `off`.
+    /// `all` (jedes Finding), `blocking` (nur blockierende Kandidaten) oder `off`.
     pub mode: String,
     pub model: String,
     pub candidates: usize,
@@ -243,7 +252,7 @@ Guardrails:
 * **Mindestens ein Read vor der Submission.** Sonst ist es keine Prüfung,
   sondern eine Behauptung. Das prüft errwise selbst, im Submission-Handler.
 * `refute_steps` (Default 8) ist `max_turns` des Turns, `refute_max`
-  (Default 10) die Anzahl Kandidaten pro Lauf.
+  (Default 50) die Anzahl Kandidaten pro Lauf.
 * Findings werden vor dem Turn dedupliziert (gleicher Fingerprint ⇒ ein Turn).
 
 **Weggefallen mit der eigenen Schleife:** der eigene Lese-Byte-Topf
