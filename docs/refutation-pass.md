@@ -259,8 +259,8 @@ Guardrails:
 
 * **Mindestens ein Read vor der Submission.** Sonst ist es keine Prüfung,
   sondern eine Behauptung. Das prüft errwise selbst, im Submission-Handler.
-* `refute_steps` (Default 8) ist `max_turns` des Turns, `refute_max`
-  (Default 50) die Anzahl Kandidaten pro Lauf.
+* `refute_steps` (Default 100) ist das Rundenbudget eines Counter-Checks,
+  `refute_max` (Default 50) die Anzahl Kandidaten pro Lauf.
 * Findings werden vor dem Turn dedupliziert (gleicher Fingerprint ⇒ ein Turn).
 
 **Weggefallen mit der eigenen Schleife:** der eigene Lese-Byte-Topf
@@ -384,11 +384,12 @@ Priorität bleibt P0/P1, es blockt nur nicht.
 ## 11. CLI
 
 ```
---refute <blocking|off>     Default blocking (nur blockierende Kandidaten)
---refute-model <MODEL>      Default: Review-Modell
---refute-max <N>            Default 10 Kandidaten pro Lauf
---refute-steps <N>          Default 8 Runden pro Kandidat
---refute-cache <FILE>       Default <output>/refute-cache.jsonl
+--refute <all|blocking|off>  Default all (jeder Fund wird geprüft)
+--refute-model <MODEL>       Default: Review-Modell
+--refute-max <N>             Default 50 Kandidaten pro Lauf
+--refute-steps <N>           Default 100 Runden pro Kandidat
+--refute-parallel <N>        Default 5 gleichzeitig
+--refute-cache <FILE>        Default <output>/refute-cache.jsonl
 ```
 
 `--runs 1` und `score`/`gym`: `score` hat keinen Provider und überspringt den

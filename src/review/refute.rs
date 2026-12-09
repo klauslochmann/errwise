@@ -31,7 +31,13 @@ use crate::validate::{evidence_errors, refutation_schema_errors};
 /// Candidates checked per run unless the caller asks for a different count.
 pub const DEFAULT_REFUTE_MAX: usize = 50;
 /// Rounds one refutation may spend before it gives up and keeps the block.
-pub const DEFAULT_REFUTE_STEPS: usize = 8;
+///
+/// Generous on purpose: a counter-check that runs out of rounds returns
+/// `unsure`, which keeps the finding blocking — so a low ceiling turns "I could
+/// not disprove it" into "I gave up", and the block stays either way. The cap
+/// is a runaway guard, not a cost control; `--refute-max` and the parallel
+/// fan-out are what bound the pass.
+pub const DEFAULT_REFUTE_STEPS: usize = 100;
 /// Counter-checks in flight at once. Each one is a bounded conversation of its
 /// own and none depends on another, so a report of many findings would
 /// otherwise spend the whole pass on round-trips it could overlap.
