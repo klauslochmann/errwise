@@ -1898,3 +1898,103 @@ fn refute_off_keeps_the_block() {
     assert!(record.get("refuted").is_none(), "{record:#}");
     assert!(!output_dir.path().join("refutation.jsonl").exists());
 }
+
+/// A three-file work tree, so a repo run can be split into more than one unit.
+fn three_file_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "errwise@example.invalid"]);
+    run(&["config", "user.name", "Errwise Test"]);
+    std::fs::copy(
+        fixture("tests/fixtures/source/payment.py"),
+        dir.path().join("payment.py"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("alpha.py"), "def alpha():\n    return 1\n").unwrap();
+    std::fs::write(dir.path().join("beta.py"), "def beta():\n    return 2\n").unwrap();
+    run(&["add", "payment.py", "alpha.py", "beta.py"]);
+    run(&["commit", "-q", "-m", "initial"]);
+    dir
+}
+
+/// A repo run with units is one turn per unit, and the units' findings are
+/// merged into the run's single report.
+#[test]
+fn units_split_a_repo_run_into_one_turn_per_unit() {
+    // One read and one submission per unit: three files, one file per unit.
+    let mut bodies = Vec::new();
+    for _ in 0..3 {
+        bodies.push(read_body());
+        bodies.push(submission_body());
+    }
+    let (url, _requests, _handle) = mock_server(bodies);
+    let repo = three_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--units",
+            "pack",
+            "--unit-files",
+            "1",
+            "--runs",
+            "1",
+            "--dedup",
+            "off",
+            "--refute",
+            "off",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // One artefact directory per unit, so the per-unit turns left their trail.
+    for index in 0..3 {
+        let dir = output_dir
+            .path()
+            .join("units")
+            .join(format!("unit-{index:03}"));
+        assert!(dir.join("run").is_dir(), "unit run dir missing: {dir:?}");
+    }
+
+    // The three units contributed one finding each, and the run merged them.
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(run["findings"], 3, "one finding per unit: {run}");
+    assert!(
+        stderr.contains("unit(s)"),
+        "the plan was not reported:\n{stderr}"
+    );
+    // A unit confines its read-only tools by default: without it a unit could
+    // read the whole repository and be as wide as the turn it replaced.
+    assert!(
+        stderr.contains("are confined to each unit's files"),
+        "the confinement was not reported:\n{stderr}"
+    );
+}

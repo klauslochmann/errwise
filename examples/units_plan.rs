@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use errwise::model::ProviderKind;
 use errwise::planner;
 use errwise::providers;
-use errwise::units::{plan as pack_files, FileEntry, Unit, UnitOptions};
+use errwise::units::{plan as pack_files, FileEntry, UnitOptions};
 use errwise::workspace::Workspace;
 
 #[tokio::main]
@@ -70,8 +70,8 @@ async fn main() -> ExitCode {
     let (units, dropped, source) = match providers::sampling_from_env(kind, None, None, false)
         .and_then(|sampling| providers::make_provider(kind, model, sampling))
     {
-        Ok(provider) => match plan_with_model(&provider, &files, &options).await {
-            Ok((units, dropped)) => (units, dropped, "model"),
+        Ok(provider) => match planner::plan_with_model(&provider, &files, &options).await {
+            Ok(planned) => (planned.units, planned.dropped, "model"),
             Err(error) => {
                 eprintln!("units_plan: the model plan was not usable ({error:#}); packing alone");
                 (
@@ -120,34 +120,6 @@ async fn main() -> ExitCode {
         source
     );
     ExitCode::SUCCESS
-}
-
-/// One planning call, with the check wired as the tool's refusals so the model
-/// has a chance to repair a grouping the harness cannot use.
-async fn plan_with_model(
-    provider: &dyn providers::ReviewProvider,
-    files: &[FileEntry],
-    options: &UnitOptions,
-) -> anyhow::Result<(Vec<Unit>, Vec<planner::DropEntry>)> {
-    let contract = providers::units_contract()?;
-    let input = planner::input(files);
-    // The check is handed to the call and outlives this frame, so it owns the
-    // file list rather than borrowing it.
-    let known = files.to_vec();
-    let (payload, _usage) = errwise::review::one_shot_checked(
-        provider,
-        contract.system_prompt,
-        &input,
-        contract.tool_name,
-        contract.description,
-        contract.parameters,
-        move |value| planner::check(&known, value),
-        // One call, plus room to repair a refused grouping.
-        4,
-    )
-    .await?;
-    let planned = planner::plan(files, &payload, options)?;
-    Ok((planned.units, planned.dropped))
 }
 
 fn collect(root: &std::path::Path) -> anyhow::Result<Vec<FileEntry>> {

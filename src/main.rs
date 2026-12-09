@@ -242,6 +242,23 @@ struct ReviewCommon {
     /// Context lines around changed lines in diff mode.
     #[arg(long, default_value_t = 30)]
     context_lines: usize,
+    /// How a repo-wide run forms its units: `off` (one turn over every file,
+    /// the default), `pack` (split the files by budget) or `plan` (a model
+    /// groups them first, the packer packs the groups). Only repo mode has more
+    /// than one unit; a diff run is small by nature.
+    #[arg(long, value_enum, default_value_t = errwise::units::UnitMode::Off)]
+    units: errwise::units::UnitMode,
+    /// Largest unit, in bytes, when units are on. Roughly four bytes a token.
+    #[arg(long, default_value_t = 65536)]
+    unit_bytes: usize,
+    /// Most files in one unit when units are on; 0 means no cap.
+    #[arg(long, default_value_t = 8)]
+    unit_files: usize,
+    /// How far a unit's read-only tools reach: `unit` (the unit's files only,
+    /// the default) or `repo` (the whole repository, so a unit can cite its
+    /// callers — at the cost of the width the units exist to remove).
+    #[arg(long, value_enum, default_value_t = errwise::units::UnitReach::Unit)]
+    unit_reach: errwise::units::UnitReach,
     /// Number of independent reviews to run and merge. 1 disables the union.
     #[arg(long, env = "ERRWISE_RUNS", default_value_t = errwise::review::multi::DEFAULT_RUNS)]
     runs: usize,
@@ -501,6 +518,19 @@ fn pipeline_options(
             max: common.refute_max,
             steps: common.refute_steps,
             cache_path: common.refute_cache.clone(),
+        },
+        units: unit_plan(common),
+    }
+}
+
+/// The unit settings a command line asked for.
+fn unit_plan(common: &ReviewCommon) -> errwise::units::UnitPlan {
+    errwise::units::UnitPlan {
+        mode: common.units,
+        reach: common.unit_reach,
+        pack: errwise::units::UnitOptions {
+            max_unit_bytes: common.unit_bytes,
+            max_files_per_unit: common.unit_files,
         },
     }
 }
@@ -773,6 +803,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         steps: args.common.refute_steps,
                         cache_path: args.common.refute_cache.clone(),
                     },
+                    units: unit_plan(&args.common),
                 },
                 runs: args.common.runs,
                 dedup: DedupOptions {

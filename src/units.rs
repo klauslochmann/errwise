@@ -19,6 +19,8 @@
 
 use std::collections::HashMap;
 
+use clap::ValueEnum;
+
 /// One file as the planner sees it: its path and how large it is.
 ///
 /// Only these two fields exist on purpose. A size is enough to pack; anything
@@ -30,6 +32,41 @@ pub struct FileEntry {
     pub path: String,
     /// The file's size in bytes.
     pub bytes: usize,
+}
+
+/// How a repo-wide run forms its units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum UnitMode {
+    /// One turn over every file, as before.
+    #[default]
+    Off,
+    /// Pack whole files into budget-sized units; no model call.
+    Pack,
+    /// A model groups the files and drops what is not worth reading; the packer
+    /// then packs each group. Falls back to `pack` on any failure.
+    Plan,
+}
+
+/// How far a unit's read-only tools may reach.
+///
+/// A unit exists so a turn holds only its own files. Without confinement the
+/// model can read the whole repository again and the turn is as wide as before,
+/// which is the failure the units are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum UnitReach {
+    /// `read`/`grep`/`list` see the unit's files only. The default with units.
+    #[default]
+    Unit,
+    /// The tools reach the whole repository, so a unit can cite its callers.
+    Repo,
+}
+
+/// The unit settings of a run, with the packer's own options.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnitPlan {
+    pub mode: UnitMode,
+    pub reach: UnitReach,
+    pub pack: UnitOptions,
 }
 
 /// How the planner packs. A byte budget stands in for a token budget — roughly

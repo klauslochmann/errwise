@@ -198,18 +198,28 @@ review is untouched either way, because there the diff is the partition.
 
 ## Rollout
 
-- **Step 1 — pack whole files.** Repo mode packs files into budget-sized units
-  instead of one turn: large files split, small files grouped. No scanner, no
-  anchors. This alone removes the single-turn collapse, and it is mostly a change
-  to how the selection is built. *The packer is built (`src/units.rs`); wiring it
-  into the selection is not.*
+- **Step 1 — pack whole files.** *Built.* `--units pack` (or `plan`) makes a
+  repo-wide run one turn per unit: the selection is planned into units, each unit
+  gets its own inventory and its own turn, and the turns' findings are merged
+  into the run's one report before the union, dedup and refutation pass over it.
+  A diff run is untouched — the diff is already the partition — and `--units off`
+  is the default, so nothing changes until a caller asks for it. `--unit-bytes`
+  and `--unit-files` size the units. Only the within-file split is missing.
+
+  **A unit confines its read tools to its own files.** That is the point: a unit
+  that may read anything is as wide as the single turn it replaced, and the
+  compaction/thrash comes straight back. `--unit-reach repo` gives the reach back
+  — useful when a unit has to cite a caller — at exactly the cost the units exist
+  to remove. The confinement is the default and it is reported in the log.
 - **Step 2 — block scanner.** Tier 1 so a large file splits at block boundaries,
-  so no unit ends mid-function, and the file head travels with each unit.
-- **Step 3 — the planner.** The model groups and triages; the validator, the
-  repair round and the deterministic floor as above.
+  so no unit ends mid-function, and the file head travels with each unit. Until
+  then such a file is a unit of its own, flagged `oversized`.
+- **Step 3 — the planner.** *Built.* `--units plan` asks the model for the
+  grouping and the drop list, the harness checks it, and a refusal returns to the
+  model to repair. A dropped file is not reviewed and is reported as skipped.
 - **Step 4 — anchors and ranking, if measured need.** Dependency anchors and a
   ranked outline, added only where the numbers ask for it. A graph, a cache and a
-  full index are deliberately *not* step 1.
+  full index are deliberately *not* part of any step so far.
 
 Each step is measurable against the same commit with `gym`, and the union,
 dedup and refutation passes already exist as the reduce step, so the map-reduce

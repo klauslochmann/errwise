@@ -2066,6 +2066,7 @@ mod tests {
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
                 refute: crate::review::RefuteOptions::default(),
+                units: crate::units::UnitPlan::default(),
             },
             runs,
             dedup: DedupOptions {

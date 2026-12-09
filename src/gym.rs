@@ -575,6 +575,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         sampling,
         max_steps: options.max_steps,
         refute: crate::review::RefuteOptions::default(),
+        units: crate::units::UnitPlan::default(),
     };
     let scored = if options.runs <= 1 {
         Reviewer::new(&provider).run(&review_options).await?.report

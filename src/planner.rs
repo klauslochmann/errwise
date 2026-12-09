@@ -152,6 +152,36 @@ pub fn check(files: &[FileEntry], value: &Value) -> Vec<String> {
     errors
 }
 
+/// Ask a model to group the files, then pack the groups.
+///
+/// The call is small — a tree of paths and sizes, never contents — and the
+/// check is wired as the tool's refusals, so an unusable grouping comes back to
+/// the model and it repairs in the same call. The caller decides what to do when
+/// this fails: the packer alone is always available as the floor.
+pub async fn plan_with_model(
+    provider: &dyn crate::providers::ReviewProvider,
+    files: &[FileEntry],
+    options: &UnitOptions,
+) -> Result<Planned> {
+    let contract = crate::providers::units_contract()?;
+    let input = input(files);
+    // The check outlives this frame, so it owns the file list.
+    let known = files.to_vec();
+    let (payload, _usage) = crate::review::one_shot_checked(
+        provider,
+        contract.system_prompt,
+        &input,
+        contract.tool_name,
+        contract.description,
+        contract.parameters,
+        move |value| check(&known, value),
+        // One call, plus room to repair a refused grouping.
+        4,
+    )
+    .await?;
+    plan(files, &payload, options)
+}
+
 /// Turn a checked submit into units.
 ///
 /// Each group is packed to the budget independently, so units never span two

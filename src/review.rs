@@ -15,6 +15,7 @@ use crate::providers::{
 };
 use crate::scope::{PromptPhase, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
+use crate::units::{plan as pack_units, FileEntry, Unit, UnitMode, UnitPlan, UnitReach};
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 use crate::workspace::Workspace;
 
@@ -174,6 +175,9 @@ pub struct KernelOptions {
     pub max_steps: usize,
     /// The adversarial counter-check the run applies to its findings.
     pub refute: RefuteOptions,
+    /// How a repo-wide run forms its units. `off` keeps the single turn over
+    /// everything; see `docs/repo-units.md`.
+    pub units: UnitPlan,
 }
 
 impl KernelOptions {
@@ -194,6 +198,7 @@ impl KernelOptions {
             sampling: self.sampling.clone(),
             max_steps: self.max_steps,
             refute: self.refute.clone(),
+            units: self.units.clone(),
             phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
             rules: None,
@@ -241,6 +246,11 @@ pub struct ReviewOptions {
     pub max_steps: usize,
     /// The adversarial counter-check for blocking findings.
     pub refute: RefuteOptions,
+    /// How a repo-wide run forms its units. `off` keeps the single turn over
+    /// every file; `pack` splits by budget; `plan` lets a model group first.
+    /// Only repo mode has more than one unit; a diff run is small by nature.
+    /// See `docs/repo-units.md`.
+    pub units: UnitPlan,
 }
 
 #[derive(Debug, Clone)]
@@ -765,6 +775,40 @@ struct UnitTurn {
     protocol_retries: usize,
 }
 
+impl UnitTurn {
+    fn empty() -> Self {
+        Self {
+            raw: ReviewInput {
+                findings: Vec::new(),
+            },
+            infos: Vec::new(),
+            origins: Vec::new(),
+            usage: Vec::new(),
+            observed_models: Vec::new(),
+            warnings: Vec::new(),
+            repair_attempts: 0,
+            protocol_retries: 0,
+        }
+    }
+
+    /// Fold one unit's turn into the run's. Units partition the files, so the
+    /// findings cannot collide; the counters add up and the models deduplicate.
+    fn absorb(&mut self, other: Self) {
+        self.raw.findings.extend(other.raw.findings);
+        self.infos.extend(other.infos);
+        self.origins.extend(other.origins);
+        self.usage.extend(other.usage);
+        for model in other.observed_models {
+            if !model.is_empty() && !self.observed_models.contains(&model) {
+                self.observed_models.push(model);
+            }
+        }
+        self.warnings.extend(other.warnings);
+        self.repair_attempts += other.repair_attempts;
+        self.protocol_retries += other.protocol_retries;
+    }
+}
+
 pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
     refute_provider: Option<&'a dyn ReviewProvider>,
@@ -1111,6 +1155,56 @@ impl<'a> Reviewer<'a> {
         })
     }
 
+    /// The unit plan of a repo-wide run: the files of each unit, and the paths a
+    /// planner dropped (empty without one).
+    ///
+    /// [`UnitMode::Plan`] asks a model and falls back to [`UnitMode::Pack`] when
+    /// the call or its plan cannot be used, so the deterministic floor is always
+    /// in the path.
+    async fn plan_units(
+        &self,
+        entries: &[FileEntry],
+        options: &ReviewOptions,
+    ) -> (Vec<Vec<String>>, Vec<String>) {
+        let packed = || -> Vec<Vec<String>> {
+            let units = pack_units(entries, &options.units.pack);
+            report_units(&units, options);
+            units.into_iter().map(|unit| unit.paths).collect()
+        };
+        match options.units.mode {
+            UnitMode::Off => (
+                vec![entries.iter().map(|file| file.path.clone()).collect()],
+                Vec::new(),
+            ),
+            UnitMode::Pack => (packed(), Vec::new()),
+            UnitMode::Plan => {
+                match crate::planner::plan_with_model(self.provider, entries, &options.units.pack)
+                    .await
+                {
+                    Ok(planned) => {
+                        report_units(&planned.units, options);
+                        eprintln!(
+                            "errwise: planner grouped {} file(s) into {} unit(s) and dropped {}",
+                            entries.len(),
+                            planned.units.len(),
+                            planned.dropped.len()
+                        );
+                        (
+                            planned.units.into_iter().map(|unit| unit.paths).collect(),
+                            planned.dropped.into_iter().map(|drop| drop.path).collect(),
+                        )
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "errwise: warning: the unit planner failed ({error:#}); packing alone"
+                        );
+                        (packed(), Vec::new())
+                    }
+                }
+            }
+        }
+    }
+
     async fn run_inner(
         &self,
         options: &ReviewOptions,
@@ -1132,8 +1226,8 @@ impl<'a> Reviewer<'a> {
         let workspace = Workspace::discover(&options.repo)?;
         let unit = select_unit(&workspace, options)?;
         let UnitSelection {
-            selected,
-            skipped,
+            mut selected,
+            mut skipped,
             readable_paths,
             mode,
             base,
@@ -1147,19 +1241,108 @@ impl<'a> Reviewer<'a> {
         } = unit;
 
         let mode_name = mode;
-        let turn = self
-            .run_unit_turn(
-                options,
-                mode_name,
-                &inventory,
-                workspace.root(),
-                diff_scope.as_ref(),
-                &skipped,
-                options.strict.then_some(readable_paths.as_slice()),
-                &prompt,
-                started,
-            )
-            .await?;
+        // Units: a repo-wide run can be one turn per unit instead of one turn over
+        // everything, which is what stops a large tree from compacting mid-turn
+        // and re-reading itself. A diff run stays one turn — the diff is already
+        // the partition — and so does `--units off`, the default.
+        let single = options.units.mode == UnitMode::Off || mode != "repo";
+        let plans: Vec<(Option<PathBuf>, Inventory)> = if single {
+            vec![(None, inventory)]
+        } else {
+            let entries: Vec<FileEntry> = selected
+                .iter()
+                .map(|file| FileEntry {
+                    path: file.path.clone(),
+                    bytes: file.bytes.len(),
+                })
+                .collect();
+            let (plan, dropped) = self.plan_units(&entries, options).await;
+            // A file the planner dropped is not reviewed, and the coverage has
+            // to say so rather than count it as read.
+            if !dropped.is_empty() {
+                let mut kept = Vec::new();
+                for file in selected.drain(..) {
+                    if dropped.iter().any(|path| *path == file.path) {
+                        skipped.push(SkippedFile {
+                            path: file.path,
+                            reason: "dropped by the unit planner".into(),
+                        });
+                    } else {
+                        kept.push(file);
+                    }
+                }
+                selected = kept;
+            }
+            let mut plans = Vec::new();
+            for (index, paths) in plan.iter().enumerate() {
+                let members: Vec<SelectedFile> = selected
+                    .iter()
+                    .filter(|file| paths.contains(&file.path))
+                    .cloned()
+                    .collect();
+                let inventory =
+                    build_inventory(&members, diff_scope.as_ref(), options.context_lines)?;
+                let dir = options
+                    .output_dir
+                    .join("units")
+                    .join(format!("unit-{index:03}"));
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("create unit directory {}", dir.display()))?;
+                plans.push((Some(dir), inventory));
+            }
+            plans
+        };
+        let multiple = plans.len() > 1;
+        // With units on, the unit *is* the file list under review, so the read
+        // tools are confined to it by default: a unit that could read the whole
+        // repository would be as wide as the single turn the units replaced.
+        // `--unit-reach repo` gives the reach back, at the cost of the width.
+        let confined = options.strict
+            || (options.units.mode != UnitMode::Off && options.units.reach == UnitReach::Unit);
+        if !single {
+            eprintln!(
+                "errwise: units: reads {}",
+                if confined {
+                    "are confined to each unit's files"
+                } else {
+                    "reach the whole repository"
+                }
+            );
+        }
+        let mut merged = UnitTurn::empty();
+        for (index, (dir, inventory)) in plans.iter().enumerate() {
+            let mut unit_options = options.clone();
+            if let Some(dir) = dir {
+                unit_options.output_dir = dir.clone();
+            }
+            let reach: Vec<String> = if confined {
+                inventory.paths.clone()
+            } else {
+                readable_paths.clone()
+            };
+            let turn = self
+                .run_unit_turn(
+                    &unit_options,
+                    mode_name,
+                    inventory,
+                    workspace.root(),
+                    diff_scope.as_ref(),
+                    &skipped,
+                    confined.then_some(reach.as_slice()),
+                    &prompt,
+                    started,
+                )
+                .await?;
+            if multiple {
+                merged.warnings.push(format!(
+                    "unit {}/{} read {} file(s)",
+                    index + 1,
+                    plans.len(),
+                    inventory.paths.len()
+                ));
+            }
+            merged.absorb(turn);
+        }
         let UnitTurn {
             raw,
             infos,
@@ -1169,7 +1352,7 @@ impl<'a> Reviewer<'a> {
             mut warnings,
             repair_attempts,
             protocol_retries,
-        } = turn;
+        } = merged;
 
         let mut report = ScoredReport::unscored(&raw.findings);
         // A run that applies rules gates by them: every finding gets the gate
@@ -1739,6 +1922,38 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 /// Build the run's inventory from every selected file: the paths under review
 /// and the line ranges in scope, as one list. There is no grouping and no size
 /// cap — the model reads what it needs from each file.
+/// Say what the plan came out as, and name the files that stand alone because
+/// they exceed the budget — a within-file split (the block scanner) is a later
+/// step; for now such a file is a unit of its own.
+fn report_units(units: &[Unit], options: &ReviewOptions) {
+    let files: usize = units.iter().map(|unit| unit.paths.len()).sum();
+    eprintln!(
+        "errwise: units: {} unit(s) over {} file(s), budget {} bytes, at most {} file(s) per unit",
+        units.len(),
+        files,
+        options.units.pack.max_unit_bytes,
+        options.units.pack.max_files_per_unit
+    );
+    let oversized: Vec<&str> = units
+        .iter()
+        .filter(|unit| unit.oversized)
+        .map(|unit| unit.paths[0].as_str())
+        .collect();
+    if !oversized.is_empty() {
+        let shown = oversized
+            .iter()
+            .take(5)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "errwise: warning: {} file(s) exceed the unit budget and stand alone: {}",
+            oversized.len(),
+            shown
+        );
+    }
+}
+
 fn build_inventory(
     files: &[SelectedFile],
     diff_scope: Option<&DiffScope>,
@@ -2003,6 +2218,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
+            units: UnitPlan::default(),
         };
         assert_eq!(kernel.without_gate().phase, PromptPhase::Exploration);
         assert_eq!(kernel.without_gate().artefacts, ArtefactMode::Diagnosis);
@@ -2028,6 +2244,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
+            units: UnitPlan::default(),
         }
     }
 
@@ -2037,6 +2254,45 @@ mod tests {
             max_steps,
             ..test_options(repo, output)
         }
+    }
+
+    fn entry(path: &str, bytes: usize) -> FileEntry {
+        FileEntry {
+            path: path.to_string(),
+            bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn units_off_keeps_one_unit_over_everything() {
+        let provider = ScriptedProvider::new(vec![]);
+        let reviewer = Reviewer::new(&provider);
+        let options = test_options(Path::new("/tmp"), Path::new("/tmp"));
+        let files = vec![entry("a.rs", 60), entry("b.rs", 60)];
+        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        assert_eq!(plan, vec![vec!["a.rs".to_string(), "b.rs".to_string()]]);
+        assert!(dropped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pack_units_partitions_the_repo_selection() {
+        let provider = ScriptedProvider::new(vec![]);
+        let reviewer = Reviewer::new(&provider);
+        let mut options = test_options(Path::new("/tmp"), Path::new("/tmp"));
+        options.units = UnitPlan {
+            mode: UnitMode::Pack,
+            reach: crate::units::UnitReach::default(),
+            pack: crate::units::UnitOptions {
+                max_unit_bytes: 100,
+                max_files_per_unit: 0,
+            },
+        };
+        let files = vec![entry("a.rs", 60), entry("b.rs", 60), entry("c.rs", 10)];
+        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        assert!(dropped.is_empty());
+        assert_eq!(plan.len(), 2, "60 and 60+10 do not share a 100-byte unit");
+        assert_eq!(plan[0], vec!["a.rs"]);
+        assert_eq!(plan[1], vec!["b.rs", "c.rs"]);
     }
 
     fn test_repo() -> tempfile::TempDir {
@@ -2507,6 +2763,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
+            units: UnitPlan::default(),
         };
         let provider = ScriptedProvider::new(vec![Ok(tool_round(
             crate::providers::TOOL_NAME,
