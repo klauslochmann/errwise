@@ -3,7 +3,7 @@
   "title": "Errwise refutation verdict",
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "reason", "evidence"],
+  "required": ["verdict", "reason"],
   "properties": {
     "verdict": {
       "type": "string",
@@ -16,7 +16,7 @@
     },
     "evidence": {
       "type": "array",
-      "description": "The source lines the verdict rests on. Required for refuted; empty is allowed otherwise.",
+      "description": "The source lines the verdict rests on. Optional: the verdict is recorded as given and the quotes are not checked against the source, so offer them when they are at hand but do not let a quote you cannot reproduce keep you from answering.",
       "items": {
         "type": "object",
         "additionalProperties": false,

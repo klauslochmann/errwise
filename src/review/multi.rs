@@ -432,7 +432,6 @@ impl<'a> MultiReviewer<'a> {
             &options.review.refute,
             &profile,
             workspace.root(),
-            source.as_ref(),
             &files,
             options.review.strict,
             &revision,

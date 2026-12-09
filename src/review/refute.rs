@@ -25,8 +25,7 @@ use serde_json::{json, Value};
 use crate::model::{Evidence, Refutation, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, REFUTE_SCHEMA, REFUTE_SYSTEM_PROMPT};
 use crate::scope::ReviewProfile;
-use crate::source::{Source, WorktreeSource};
-use crate::validate::{evidence_errors, refutation_schema_errors};
+use crate::validate::refutation_schema_errors;
 
 /// Candidates checked per run unless the caller asks for a different count.
 pub const DEFAULT_REFUTE_MAX: usize = 50;
@@ -87,8 +86,6 @@ pub struct RefutationSummary {
     pub refuted: usize,
     pub stands: usize,
     pub unsure: usize,
-    /// Candidates whose quoted evidence did not validate against the source.
-    pub invalid_evidence: usize,
     pub cache_hits: usize,
     pub calls: usize,
     pub usage: Vec<Value>,
@@ -105,7 +102,6 @@ impl RefutationSummary {
             refuted: 0,
             stands: 0,
             unsure: 0,
-            invalid_evidence: 0,
             cache_hits: 0,
             calls: 0,
             usage: Vec::new(),
@@ -136,7 +132,6 @@ pub async fn refute_findings(
     options: &RefuteOptions,
     _profile: &ReviewProfile,
     repo_root: &Path,
-    source: &dyn Source,
     files: &[String],
     strict: bool,
     revision: &str,
@@ -183,7 +178,6 @@ pub async fn refute_findings(
         refuted: 0,
         stands: 0,
         unsure: 0,
-        invalid_evidence: 0,
         cache_hits: 0,
         calls: 0,
         usage: Vec::new(),
@@ -232,7 +226,6 @@ pub async fn refute_findings(
             calls: 0,
             usage: Vec::new(),
             cacheable: true,
-            invalid_evidence: false,
             from_cache: true,
         });
         log.append(&json!({
@@ -266,15 +259,7 @@ pub async fn refute_findings(
                         // In strict mode the counter-check sees exactly the files
                         // under review, the same scope the review itself had.
                         let scope = strict.then_some(files);
-                        refute_one(
-                            &item.finding,
-                            repo_root,
-                            source,
-                            provider,
-                            scope,
-                            options.steps,
-                        )
-                        .await
+                        refute_one(&item.finding, repo_root, provider, scope, options.steps).await
                     }
                 };
                 (slot, outcome, candidate_started.elapsed().as_millis())
@@ -296,16 +281,13 @@ pub async fn refute_findings(
         if outcome.from_cache {
             summary.cache_hits += 1;
         }
-        if outcome.invalid_evidence {
-            summary.invalid_evidence += 1;
-        }
         match outcome.verdict.as_str() {
             "refuted" => summary.refuted += 1,
             "stands" => summary.stands += 1,
             _ => summary.unsure += 1,
         }
 
-        if outcome.cacheable && !outcome.invalid_evidence {
+        if outcome.cacheable {
             cache.insert(
                 key.clone(),
                 CacheEntry {
@@ -343,7 +325,6 @@ pub async fn refute_findings(
             "verdict": outcome.verdict,
             "reason": outcome.reason,
             "evidence": outcome.evidence,
-            "invalid_evidence": outcome.invalid_evidence,
             "cache": outcome.from_cache,
             "calls": outcome.calls,
             "duration_ms": duration_ms,
@@ -363,7 +344,6 @@ pub async fn refute_findings(
         "refuted": summary.refuted,
         "stands": summary.stands,
         "unsure": summary.unsure,
-        "invalid_evidence": summary.invalid_evidence,
         "cache_hits": summary.cache_hits,
         "calls": summary.calls,
         "duration_ms": started.elapsed().as_millis(),
@@ -378,9 +358,8 @@ struct RefuteOutcome {
     evidence: Vec<Evidence>,
     calls: usize,
     usage: Vec<Value>,
-    /// A real answer that may be stored. Failures and invalid evidence are not.
+    /// A real answer that may be stored. Failures are not.
     cacheable: bool,
-    invalid_evidence: bool,
     /// The verdict came from the cache; no model call was made for it.
     from_cache: bool,
 }
@@ -393,7 +372,6 @@ impl RefuteOutcome {
             calls,
             usage,
             cacheable: false,
-            invalid_evidence: false,
             from_cache: false,
         }
     }
@@ -411,7 +389,6 @@ impl RefuteOutcome {
 async fn refute_one(
     finding: &ScoredFinding,
     repo_root: &Path,
-    source: &dyn Source,
     provider: &dyn ReviewProvider,
     files: Option<&[String]>,
     steps: usize,
@@ -436,19 +413,16 @@ async fn refute_one(
     });
 
     let submit: super::agent::Submit = {
-        let check_source = WorktreeSource::new(repo_root.to_path_buf());
         let tool_name = contract.tool_name;
-        Arc::new(
-            move |arguments: &Value| match parse_refutation(arguments, &check_source) {
-                Ok(_) => Ok(
-                    "accepted: the verdict is recorded. Reply with one short line and stop."
-                        .to_string(),
-                ),
-                Err(message) => Err(format!(
-                    "rejected: {message}. Fix it and call {tool_name} again."
-                )),
-            },
-        )
+        Arc::new(move |arguments: &Value| match parse_refutation(arguments) {
+            Ok(_) => Ok(
+                "accepted: the verdict is recorded. Reply with one short line and stop."
+                    .to_string(),
+            ),
+            Err(message) => Err(format!(
+                "rejected: {message}. Fix it and call {tool_name} again."
+            )),
+        })
     };
 
     let turn = match super::agent::run_turn(super::agent::TurnRequest {
@@ -478,7 +452,7 @@ async fn refute_one(
         .and_then(|usage| usage["calls"].as_u64())
         .unwrap_or(0) as usize;
     match turn.accepted {
-        Some(arguments) => match parse_refutation(&arguments, source) {
+        Some(arguments) => match parse_refutation(&arguments) {
             Ok(outcome) => RefuteOutcome {
                 calls,
                 usage: turn.usage,
@@ -495,13 +469,15 @@ async fn refute_one(
     }
 }
 
-/// Validate a submitted verdict. `Err` means the answer is malformed and the
-/// model gets another round; `Ok` is always a verdict, possibly `unsure` when
-/// the quoted evidence did not validate.
-fn parse_refutation(
-    arguments: &Value,
-    source: &dyn Source,
-) -> std::result::Result<RefuteOutcome, String> {
+/// Read a submitted verdict. `Err` means the answer is malformed and the model
+/// gets another round; `Ok` is always a verdict.
+///
+/// The quoted lines are **not** held to the source. Asking a model to reproduce
+/// a line exactly is a transcription task it reliably fails, and a transcription
+/// slip must not turn a considered `refuted` into `unsure`. What still holds is
+/// that the turn read something before it answered (`require_inspection`), so a
+/// verdict is never an opinion formed without looking at the code.
+fn parse_refutation(arguments: &Value) -> std::result::Result<RefuteOutcome, String> {
     let errors = refutation_schema_errors(arguments)
         .map_err(|error| format!("refutation schema is unavailable: {error:#}"))?;
     if !errors.is_empty() {
@@ -524,39 +500,13 @@ fn parse_refutation(
         serde_json::from_value(arguments.get("evidence").cloned().unwrap_or(json!([])))
             .map_err(|error| format!("evidence is malformed: {error}"))?;
 
-    // Only a `refuted` verdict rests on the quoted lines, so only it is held to
-    // them. A `stands`/`unsure` answer may mention evidence, but it does not
-    // change the outcome and is not validated: a paraphrase must not turn a
-    // blocking `stands` into an `unsure` with a rewritten reason.
-    if verdict != "refuted" {
-        return Ok(RefuteOutcome {
-            verdict,
-            reason,
-            evidence: Vec::new(),
-            calls: 0,
-            usage: Vec::new(),
-            cacheable: true,
-            invalid_evidence: false,
-            from_cache: false,
-        });
-    }
-
-    let evidence_problems = evidence_errors(source, &evidence);
-    if !evidence_problems.is_empty() {
-        return Ok(RefuteOutcome {
-            verdict: "unsure".into(),
-            reason: format!(
-                "the quoted evidence did not validate: {}",
-                evidence_problems.join("; ")
-            ),
-            evidence: Vec::new(),
-            calls: 0,
-            usage: Vec::new(),
-            cacheable: false,
-            invalid_evidence: true,
-            from_cache: false,
-        });
-    }
+    // Only a `refuted` keeps its quotes; a `stands`/`unsure` answer may mention
+    // them, but they do not change the outcome, so they are dropped.
+    let evidence = if verdict == "refuted" {
+        evidence
+    } else {
+        Vec::new()
+    };
 
     Ok(RefuteOutcome {
         verdict,
@@ -565,7 +515,6 @@ fn parse_refutation(
         calls: 0,
         usage: Vec::new(),
         cacheable: true,
-        invalid_evidence: false,
         from_cache: false,
     })
 }
@@ -915,7 +864,6 @@ mod tests {
         ]);
         let mut report = two_findings_report();
         let repo = repo_with_payment();
-        let source = crate::source::WorktreeSource::new(repo.path());
         let profile = crate::scope::ReviewScope::default().profile();
         let output = tempfile::tempdir().unwrap();
         let summary = refute_findings(
@@ -927,7 +875,6 @@ mod tests {
             },
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev",
@@ -958,7 +905,6 @@ mod tests {
         mode: RefuteMode,
     ) -> RefutationSummary {
         let repo = repo_with_payment();
-        let source = crate::source::WorktreeSource::new(repo.path());
         let profile = crate::scope::ReviewScope::default().profile();
         refute_findings(
             report,
@@ -971,7 +917,6 @@ mod tests {
             },
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             revision,
@@ -1017,7 +962,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refutation_with_invalid_evidence_is_unsure_and_keeps_blocking() {
+    async fn a_refutation_is_not_held_to_its_quotes() {
+        // Reproducing a source line exactly is a transcription task the model
+        // fails often, so the verdict is recorded as the model gave it. What
+        // still holds is that the turn read something before it answered.
         let provider = MockProvider::new(vec![
             Ok(read_round()),
             Ok(verdict_round(
@@ -1036,13 +984,11 @@ mod tests {
         )
         .await;
 
-        assert_eq!(
-            report.findings[0].refutation.as_ref().unwrap().verdict,
-            "unsure"
-        );
-        assert!(report.blocks(false));
-        assert_eq!(summary.invalid_evidence, 1);
-        assert_eq!(summary.unsure, 1);
+        let refutation = report.findings[0].refutation.as_ref().unwrap();
+        assert_eq!(refutation.verdict, "refuted");
+        assert_eq!(refutation.evidence.len(), 1);
+        assert!(!report.blocks(false));
+        assert_eq!(summary.refuted, 1);
     }
 
     #[tokio::test]
@@ -1084,7 +1030,6 @@ mod tests {
     async fn all_mode_checks_a_finding_that_would_not_block() {
         let (provider, mut report, output) = p1_report_and_provider();
         let repo = repo_with_payment();
-        let source = crate::source::WorktreeSource::new(repo.path());
         let profile = crate::scope::ReviewScope::default().profile();
         let summary = refute_findings(
             &mut report,
@@ -1095,7 +1040,6 @@ mod tests {
             },
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev-all",
@@ -1124,7 +1068,6 @@ mod tests {
         report.findings[0].gate = None;
         let output = tempfile::tempdir().unwrap();
         let repo = repo_with_payment();
-        let source = crate::source::WorktreeSource::new(repo.path());
         let profile = crate::scope::ReviewScope::default().profile();
         let summary = refute_findings(
             &mut report,
@@ -1135,7 +1078,6 @@ mod tests {
             },
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev-blocking",
@@ -1220,7 +1162,6 @@ mod tests {
         let mut first = blocking_report();
         let profile = crate::scope::ReviewScope::default().profile();
         let repo = repo_with_payment();
-        let source = crate::source::WorktreeSource::new(repo.path());
         let options = RefuteOptions {
             mode: RefuteMode::Blocking,
             parallel: 1,
@@ -1232,7 +1173,6 @@ mod tests {
             &options,
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev-1",
@@ -1254,7 +1194,6 @@ mod tests {
             &options,
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev-1",
@@ -1279,7 +1218,6 @@ mod tests {
             &options,
             &profile,
             repo.path(),
-            &source,
             &["payment.py".to_string()],
             false,
             "rev-2",
@@ -1389,7 +1327,7 @@ mod tests {
         ]);
         let mut report = blocking_report();
         let output = tempfile::tempdir().unwrap();
-        let summary = run(
+        run(
             &provider,
             &mut report,
             output.path(),
@@ -1401,7 +1339,6 @@ mod tests {
         let refutation = report.findings[0].refutation.as_ref().unwrap();
         assert_eq!(refutation.verdict, "stands");
         assert!(refutation.evidence.is_empty());
-        assert_eq!(summary.invalid_evidence, 0);
         assert!(report.blocks(false));
     }
 

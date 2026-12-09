@@ -1477,7 +1477,6 @@ impl<'a> Reviewer<'a> {
             &options.refute,
             &profile,
             workspace.root(),
-            source.as_ref(),
             &readable_paths,
             options.strict,
             &revision,

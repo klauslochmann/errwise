@@ -574,14 +574,14 @@ A blocking finding is the most expensive mistake the tool can make: it stops a
 merge, and if it is wrong it costs trust. Before the report is written, every
 finding that would block gets one adversarial second opinion: a bounded agentic
 call that tries to refute it from the code — the caller, the configuration, the
-language. A finding is refuted only with a quoted source line that shows the
-defect cannot happen or is already handled.
+language. A refutation is a verdict about the code the check read, not about a
+quote it managed to transcribe: the turn must have read something before it
+answers, but the lines it offers are recorded, not held to the source.
 
 A refuted finding keeps its rule but is
 reported as **not blocking**: `review.md` marks it, SARIF raises it as a
-`warning`, and it does not change the exit code. A refutation whose evidence does
-not validate, a provider error, or an exhausted budget leaves the finding
-blocking.
+`warning`, and it does not change the exit code. A provider error or an exhausted
+budget leaves the finding blocking.
 
 The check runs on the union once. It is on by default, on **every** finding — a
 verdict on the low-priority findings is as useful as one on the blockers, and an

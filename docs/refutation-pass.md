@@ -20,6 +20,16 @@ Branch: `feat/refute-blocking`.
 > überspringt den Lauf. Die Beschreibung unten ist der ursprüngliche Entwurf und
 > bleibt für den `blocking`-Modus gültig.
 
+> **Nachtrag 2 — Evidenz-Validierung entfernt.** Abschnitt 7 unten beschreibt,
+> wie ein `refuted` an seinen Zitaten gemessen wird. Das ist **weg**: ein Modell
+> eine Quellzeile exakt reproduzieren zu lassen ist eine Transkriptionsaufgabe,
+> die es zuverlässig verfehlt, und ein Transkriptionsfehler darf ein erwogenes
+> `refuted` nicht in ein `unsure` verwandeln. Das Verdikt wird so aufgezeichnet,
+> wie das Modell es gibt; die Zitate werden mitgeschrieben, aber nicht geprüft,
+> und `evidence` ist im Schema nicht mehr Pflicht. Was bleibt: `require_inspection`
+> — der Turn muss etwas gelesen haben, bevor er antwortet. `invalid_evidence`
+> gibt es nicht mehr in `RefutationSummary` und `run.json`.
+
 ## 1. Ziel und Hebel
 
 Der teuerste Fehler des Tools ist ein **falsch blockierendes Finding**: Ein
