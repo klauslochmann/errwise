@@ -126,6 +126,12 @@ whole paths, so use `'src/**/*.rs'` (or `'**/*.py'`, `'**/*.ts'`) rather than a
 bare directory name. Default excludes (`target/**`, `node_modules/**`, `*.min.js`,
 images and archives) still apply on top.
 
+`--strict` confines the review's read-only tools to the files under review.
+Without it the model may `read`, `grep` and `list` anything under the repo root —
+which is how `grep` reaches the callers of a function. With it the file list is
+the whole scope: a `read` of anything else is refused, `grep` searches only the
+listed files, and `list` shows only them.
+
 To review a pull request instead, use `review diff` with a base ref that exists
 in your repository — `origin/main` or `origin/master`. The CLI default is
 `origin/main`, the GitHub Action defaults to `origin/master`, and the diff starts

@@ -38,9 +38,9 @@ happened. Everything below is about that boundary.
 
 ## How a review is run
 
-- A review is one turn of Thegan's loop. The tools offered are Thegan's `read`
-  and `grep` — both read-only — plus errwise's `submit_findings`. Everything else
-  in Thegan's registry is switched off by the filter, `bash` included, so the
+- A review is one turn of Thegan's loop. The tools offered are Thegan's `read`,
+  `grep` and `list` — all read-only — plus errwise's `submit_findings`. Everything
+  else in Thegan's registry is switched off by the filter, `bash` included, so the
   model can neither write nor run a command.
 - The first message is an **inventory**, not the source: the files and, in diff mode, the line range under review of each. No source text.
   The model calls `read` for every line it wants to see, the way a coding agent
@@ -51,6 +51,15 @@ happened. Everything below is about that boundary.
   that can search goes straight at the code under review. Its `path` defaults to
   the reviewed tree, so a search reaches the callers of a function; see
   [Caller context](#caller-context).
+- `list {path, limit}` shows what a directory holds, a directory marked with `/`.
+  It is the orient step: before reading a file, the model can see what lies next
+  to it instead of guessing from the inventory.
+- **`--strict` makes the run's file list the scope.** By default the three tools
+  reach anything under the repo root, which is how `grep` finds a caller outside
+  the reviewed set. With `--strict` the allowed files are the whole scope: a
+  `read` of anything else is refused, `grep` searches only the listed files, and
+  `list` shows only them. A review that was handed a file list cannot look past
+  it — at the cost of the caller context the loose scope is there to find.
 - **A submission with nothing read behind it is refused**, and the refusal is the
   tool's own result: the model reads and calls again in the same turn. The check
   exists because a model can write a plausible quote from memory; without it the
