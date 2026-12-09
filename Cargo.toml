@@ -27,7 +27,7 @@ sha2 = "0.10"
 #
 # Pinned to a revision rather than a branch: a run's evidence should not change
 # because someone pushed. Move the pin to a released tag once the library lands.
-thegan = { git = "https://github.com/klauslochmann/thegan", rev = "3a85b84738eaa41c7d2330005de36d3e9a3df61a", default-features = false }
+thegan = { git = "https://github.com/klauslochmann/thegan", rev = "95d6815b236dc75a5bc76097f9d280d7004a3c8f", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
