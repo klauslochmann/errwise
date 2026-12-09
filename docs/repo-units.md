@@ -144,6 +144,16 @@ contract:
   invalid, a naive packing — whole files, packed by budget — runs instead. The
   planner is an optimisation over the floor, never a dependency.
 
+The floor exists: `src/units.rs` is `plan(files, options) -> Vec<Unit>`, a pure
+partition of a file list (`path` + `bytes`) into budget-sized subsets, with no
+contents and no language. It never splits a file — one larger than the budget
+stands alone and is flagged `oversized`, which is the hook for the block scanner.
+Try it without touching the CLI:
+
+```sh
+cargo run --quiet --example units -- --budget 65536 --files 8 <repo>
+```
+
 **State.** The plan is not written to an artefact that another run reads back.
 Errwise stays stateless: a run is self-contained, and the units it used are
 reported in its own `run.json`/`coverage.json`, not offered as input. Two
@@ -165,7 +175,8 @@ review is untouched either way, because there the diff is the partition.
 - **Step 1 — pack whole files.** Repo mode packs files into budget-sized units
   instead of one turn: large files split, small files grouped. No scanner, no
   anchors. This alone removes the single-turn collapse, and it is mostly a change
-  to how the selection is built.
+  to how the selection is built. *The packer is built (`src/units.rs`); wiring it
+  into the selection is not.*
 - **Step 2 — block scanner.** Tier 1 so a large file splits at block boundaries,
   so no unit ends mid-function, and the file head travels with each unit.
 - **Step 3 — the planner.** The model groups and triages; the validator, the

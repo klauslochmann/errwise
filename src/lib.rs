@@ -11,6 +11,7 @@ pub mod review;
 pub mod rules;
 pub mod scope;
 pub mod source;
+pub mod units;
 pub mod validate;
 pub mod workspace;
 
