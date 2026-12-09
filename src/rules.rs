@@ -9,7 +9,7 @@
 //! The design is in `docs/rule-lifecycle.md`. Two properties matter here:
 //!
 //! - **A rule that names no idiom can never block.** The gate only blocks a
-//!   finding when a literal anchor of its rule occurs in the unit, so a rule
+//!   finding when a literal anchor of its rule occurs in a reviewed file, so a rule
 //!   without an anchor can advise and nothing more. Loading does not reject such
 //!   a rule — a rule file derived mechanically from a policy has none yet — but
 //!   it says so, and `can_block()` is the honest answer.
@@ -260,7 +260,7 @@ impl LoadedRules {
     /// The gate decision for one finding.
     ///
     /// The anchor is looked for on the finding's own lines, not anywhere in the
-    /// unit: the model says where the defect is, and the idiom has to be there.
+    /// review: the model says where the defect is, and the idiom has to be there.
     /// A wider search would anchor every finding of a rule as soon as one
     /// occurrence existed anywhere in the file, which is exactly the labelling
     /// without evidence the anchor exists to prevent.

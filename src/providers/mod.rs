@@ -203,7 +203,7 @@ pub enum ProviderErrorKind {
     /// request this program built wrong) or `InvalidJson` (a body the provider
     /// sent wrong), this says nothing about the request: the identical request
     /// may well succeed on the next attempt, so the loop is allowed to retry it
-    /// instead of failing a unit that may already have read twenty files.
+    /// instead of failing a review that may already have read twenty files.
     Transport,
     /// The call produced no answer within the client deadline. A reasoning
     /// model can spend minutes on one round, so this is reported separately
@@ -599,7 +599,7 @@ pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
 }
 
 /// The read-only tools a review round offers at once: reading, listing and
-/// searching the unit, plus the submission tool. The model chooses; nothing else
+/// searching the reviewed tree, plus the submission tool. The model chooses; nothing else
 /// is reachable from this request.
 pub fn review_tools() -> Result<Value> {
     review_tools_for(&ReviewScope::default().profile())
@@ -902,7 +902,7 @@ fn foreign_reasoning_effort_env(kind: ProviderKind) -> &'static str {
 ///
 /// Reading the effort here rather than inside `apply_sampling` is deliberate.
 /// `apply_sampling` runs once per round, so a variable read there could change
-/// the effort between round 3 and round 4 of the same unit, and would leave
+/// the effort between round 3 and round 4 of the same review, and would leave
 /// `run.json` recording a value the later rounds never used.
 pub fn sampling_from_env(
     kind: ProviderKind,
@@ -1004,7 +1004,7 @@ fn parse_reasoning_effort(var: &str, value: Option<&str>) -> Result<Option<Strin
 /// `deepseek/deepseek-v4.1-flash` ran 80-100 s with a few thousand tokens of
 /// context. The old 180 s deadline killed exactly those rounds and was then
 /// reported as a broken connection. The deadline stays finite so a hung
-/// provider cannot block a unit forever.
+/// provider cannot block a review forever.
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn http_client() -> Result<reqwest::Client> {
@@ -1836,7 +1836,7 @@ mod reliability_schema_tests {
     /// it out of `required`; it is expressed by adding `null` to its `type`.
     ///
     /// This was a real failure: `search` had `required: ["pattern"]` while
-    /// offering `path_glob` and `limit`, so every review of a unit that offered
+    /// offering `path_glob` and `limit`, so every review that offered
     /// the search tool got
     /// "Invalid schema for function 'search': In context=(), 'required' is
     /// required to be supplied and to be an array including every key in

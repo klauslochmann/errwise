@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(unescape_rust_unicode("a\\u12"), "a\\u12");
     }
 
-    /// The four submission errors that killed review units in a real Ergo
+    /// The four submission errors that killed reviews in a real Ergo
     /// experiment. All four are presentation slips and must now validate.
     #[test]
     fn the_observed_real_world_slips_validate() {

@@ -149,7 +149,7 @@ struct GymRunArgs {
     /// Disable reasoning tokens (`--no-reasoning`).
     #[arg(long = "no-reasoning", default_value_t = false)]
     no_reasoning: bool,
-    /// Model rounds per unit.
+    /// Model rounds per review.
     #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
     max_steps: usize,
     /// Independent reviews to union. Default 1; more cost more money.
@@ -299,7 +299,7 @@ struct ReviewCommon {
     /// Verdict cache reused across invocations. Defaults to <output>/refute-cache.jsonl.
     #[arg(long)]
     refute_cache: Option<PathBuf>,
-    /// Model rounds per unit. One round is one request, whether it reads or
+    /// Model rounds per review. One round is one request, whether it reads or
     /// submits; this is the primary cost control.
     #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
     max_steps: usize,
