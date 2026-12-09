@@ -1165,15 +1165,19 @@ impl<'a> Reviewer<'a> {
         &self,
         entries: &[FileEntry],
         options: &ReviewOptions,
-    ) -> (Vec<Vec<String>>, Vec<String>) {
-        let packed = || -> Vec<Vec<String>> {
+    ) -> (Vec<Unit>, Vec<String>) {
+        let packed = || -> Vec<Unit> {
             let units = pack_units(entries, &options.units.pack);
             report_units(&units, options);
-            units.into_iter().map(|unit| unit.paths).collect()
+            units
         };
         match options.units.mode {
             UnitMode::Off => (
-                vec![entries.iter().map(|file| file.path.clone()).collect()],
+                vec![Unit {
+                    paths: entries.iter().map(|file| file.path.clone()).collect(),
+                    bytes: entries.iter().map(|file| file.bytes).sum(),
+                    oversized: false,
+                }],
                 Vec::new(),
             ),
             UnitMode::Pack => (packed(), Vec::new()),
@@ -1185,10 +1189,7 @@ impl<'a> Reviewer<'a> {
                 let naive = pack_units(entries, &options.units.pack);
                 if naive.len() <= 1 {
                     report_units(&naive, options);
-                    return (
-                        naive.into_iter().map(|unit| unit.paths).collect(),
-                        Vec::new(),
-                    );
+                    return (naive, Vec::new());
                 }
                 match crate::planner::plan_with_model(self.provider, entries, &options.units.pack)
                     .await
@@ -1202,7 +1203,7 @@ impl<'a> Reviewer<'a> {
                             planned.dropped.len()
                         );
                         (
-                            planned.units.into_iter().map(|unit| unit.paths).collect(),
+                            planned.units,
                             planned.dropped.into_iter().map(|drop| drop.path).collect(),
                         )
                     }
@@ -1258,8 +1259,10 @@ impl<'a> Reviewer<'a> {
         // and re-reading itself. A diff run stays one turn — the diff is already
         // the partition — and so does `--units off`, the default.
         let single = options.units.mode == UnitMode::Off || mode != "repo";
-        let plans: Vec<(Option<PathBuf>, Inventory)> = if single {
-            vec![(None, inventory)]
+        // One plan entry is one turn: a unit, or one block of a file too large
+        // for a single unit. The scope is the entry's reportable lines.
+        let plans: Vec<(Option<PathBuf>, Inventory, Option<DiffScope>)> = if single {
+            vec![(None, inventory, diff_scope.clone())]
         } else {
             let entries: Vec<FileEntry> = selected
                 .iter()
@@ -1268,7 +1271,7 @@ impl<'a> Reviewer<'a> {
                     bytes: file.bytes.len(),
                 })
                 .collect();
-            let (plan, dropped) = self.plan_units(&entries, options).await;
+            let (units, dropped) = self.plan_units(&entries, options).await;
             // A file the planner dropped is not reviewed, and the coverage has
             // to say so rather than count it as read.
             if !dropped.is_empty() {
@@ -1286,21 +1289,56 @@ impl<'a> Reviewer<'a> {
                 selected = kept;
             }
             let mut plans = Vec::new();
-            for (index, paths) in plan.iter().enumerate() {
+            let mut index = 0usize;
+            for unit in &units {
                 let members: Vec<SelectedFile> = selected
                     .iter()
-                    .filter(|file| paths.contains(&file.path))
+                    .filter(|file| unit.paths.contains(&file.path))
                     .cloned()
                     .collect();
-                let inventory =
-                    build_inventory(&members, diff_scope.as_ref(), options.context_lines)?;
-                let dir = options
-                    .output_dir
-                    .join("units")
-                    .join(format!("unit-{index:03}"));
-                std::fs::create_dir_all(&dir)
-                    .with_context(|| format!("create unit directory {}", dir.display()))?;
-                plans.push((Some(dir), inventory));
+
+                // A file too large for one unit is cut at its block boundaries
+                // so no turn ends in the middle of a function. The pieces share
+                // the file, each with its own lines as the reportable scope.
+                let mut pieces: Vec<Option<DiffScope>> = Vec::new();
+                if unit.oversized && members.len() == 1 {
+                    let file = &members[0];
+                    let text = String::from_utf8_lossy(&file.bytes);
+                    let ranges = crate::blocks::split(&text, options.units.pack.max_unit_bytes);
+                    if ranges.len() > 1 {
+                        for (start, end) in ranges {
+                            pieces.push(Some(DiffScope::from_ranges(vec![(
+                                file.path.clone(),
+                                start,
+                                end,
+                            )])));
+                        }
+                    }
+                }
+                if pieces.is_empty() {
+                    pieces.push(diff_scope.clone());
+                }
+
+                for scope in pieces {
+                    // A block piece carries no context lines: the block is the
+                    // whole of what that turn reviews, and a neighbour line
+                    // belongs to the piece next to it.
+                    let context = if scope.as_ref().is_some_and(|s| !s.is_empty()) && unit.oversized
+                    {
+                        0
+                    } else {
+                        options.context_lines
+                    };
+                    let inventory = build_inventory(&members, scope.as_ref(), context)?;
+                    let dir = options
+                        .output_dir
+                        .join("units")
+                        .join(format!("unit-{index:03}"));
+                    index += 1;
+                    std::fs::create_dir_all(&dir)
+                        .with_context(|| format!("create unit directory {}", dir.display()))?;
+                    plans.push((Some(dir), inventory, scope));
+                }
             }
             plans
         };
@@ -1322,7 +1360,7 @@ impl<'a> Reviewer<'a> {
             );
         }
         let mut merged = UnitTurn::empty();
-        for (index, (dir, inventory)) in plans.iter().enumerate() {
+        for (index, (dir, inventory, scope)) in plans.iter().enumerate() {
             let mut unit_options = options.clone();
             if let Some(dir) = dir {
                 unit_options.output_dir = dir.clone();
@@ -1338,7 +1376,7 @@ impl<'a> Reviewer<'a> {
                     mode_name,
                     inventory,
                     workspace.root(),
-                    diff_scope.as_ref(),
+                    scope.as_ref(),
                     &skipped,
                     confined.then_some(reach.as_slice()),
                     &prompt,
@@ -1934,9 +1972,9 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 /// Build the run's inventory from every selected file: the paths under review
 /// and the line ranges in scope, as one list. There is no grouping and no size
 /// cap — the model reads what it needs from each file.
-/// Say what the plan came out as, and name the files that stand alone because
-/// they exceed the budget — a within-file split (the block scanner) is a later
-/// step; for now such a file is a unit of its own.
+/// Say what the plan came out as, and name the files that exceed the budget:
+/// each is cut at its own block boundaries, so it stands alone as a *file* but
+/// is reviewed in pieces.
 fn report_units(units: &[Unit], options: &ReviewOptions) {
     let files: usize = units.iter().map(|unit| unit.paths.len()).sum();
     eprintln!(
@@ -1959,7 +1997,8 @@ fn report_units(units: &[Unit], options: &ReviewOptions) {
             .collect::<Vec<_>>()
             .join(", ");
         eprintln!(
-            "errwise: warning: {} file(s) exceed the unit budget and stand alone: {}",
+            "errwise: warning: {} file(s) exceed the unit budget and are cut at their block \
+             boundaries: {}",
             oversized.len(),
             shown
         );
@@ -2268,6 +2307,10 @@ mod tests {
         }
     }
 
+    fn paths_of(units: &[Unit]) -> Vec<Vec<String>> {
+        units.iter().map(|unit| unit.paths.clone()).collect()
+    }
+
     fn entry(path: &str, bytes: usize) -> FileEntry {
         FileEntry {
             path: path.to_string(),
@@ -2282,7 +2325,10 @@ mod tests {
         let options = test_options(Path::new("/tmp"), Path::new("/tmp"));
         let files = vec![entry("a.rs", 60), entry("b.rs", 60)];
         let (plan, dropped) = reviewer.plan_units(&files, &options).await;
-        assert_eq!(plan, vec![vec!["a.rs".to_string(), "b.rs".to_string()]]);
+        assert_eq!(
+            paths_of(&plan),
+            vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
+        );
         assert!(dropped.is_empty());
     }
 
@@ -2298,7 +2344,10 @@ mod tests {
         assert_eq!(options.units.mode, UnitMode::Plan);
         let files = vec![entry("a.rs", 10), entry("b.rs", 10)];
         let (plan, dropped) = reviewer.plan_units(&files, &options).await;
-        assert_eq!(plan, vec![vec!["a.rs".to_string(), "b.rs".to_string()]]);
+        assert_eq!(
+            paths_of(&plan),
+            vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
+        );
         assert!(dropped.is_empty());
         assert_eq!(provider.round_count(), 0, "the planner was called");
     }
@@ -2319,6 +2368,7 @@ mod tests {
         let files = vec![entry("a.rs", 60), entry("b.rs", 60), entry("c.rs", 10)];
         let (plan, dropped) = reviewer.plan_units(&files, &options).await;
         assert!(dropped.is_empty());
+        let plan = paths_of(&plan);
         assert_eq!(plan.len(), 2, "60 and 60+10 do not share a 100-byte unit");
         assert_eq!(plan[0], vec!["a.rs"]);
         assert_eq!(plan[1], vec!["b.rs", "c.rs"]);

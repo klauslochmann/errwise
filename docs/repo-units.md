@@ -217,9 +217,14 @@ where the diff is the partition and the planner never runs.
   compaction/thrash comes straight back. `--unit-reach repo` gives the reach back
   — useful when a unit has to cite a caller — at exactly the cost the units exist
   to remove. The confinement is the default and it is reported in the log.
-- **Step 2 — block scanner.** Tier 1 so a large file splits at block boundaries,
-  so no unit ends mid-function, and the file head travels with each unit. Until
-  then such a file is a unit of its own, flagged `oversized`.
+- **Step 2 — block scanner.** *Built.* `src/blocks.rs` cuts a file that exceeds
+  the budget at its block boundaries — bracket nesting and indentation, with
+  strings and triple-quoted docstrings skipped — and the pieces become turns of
+  their own, each piece its own reportable scope. The scanner is a heuristic; the
+  one thing it guarantees is that the ranges **tile the file exactly**, so a bad
+  guess about a language can never lose a line. A file that ends up in one piece
+  is one unit, as before. The file head is not injected: the piece's files stay
+  readable, so the model can look at the head itself.
 - **Step 3 — the planner.** *Built.* `--units plan` asks the model for the
   grouping and the drop list, the harness checks it, and a refusal returns to the
   model to repair. A dropped file is not reviewed and is reported as skipped.

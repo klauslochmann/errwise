@@ -2002,3 +2002,112 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
         "the confinement was not reported:\n{stderr}"
     );
 }
+
+/// A file larger than one unit is cut at its block boundaries, so no turn ends
+/// in the middle of a function.
+#[test]
+fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
+    let mut content = String::new();
+    for index in 0..6 {
+        content.push_str(&format!(
+            "def f{index}():\n    value = {index}\n    return value\n\n"
+        ));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "errwise@example.invalid"]);
+    run_git(&["config", "user.name", "Errwise Test"]);
+    std::fs::write(dir.path().join("big.py"), &content).unwrap();
+    run_git(&["add", "big.py"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    // The same scanner the binary uses, so the script answers the pieces the
+    // run will actually ask for.
+    let budget = 120;
+    let pieces = errwise::blocks::split(&content, budget);
+    assert!(pieces.len() > 1, "the file must be cut: {pieces:?}");
+    let lines: Vec<&str> = content.lines().collect();
+
+    let mut bodies = Vec::new();
+    for (start, end) in &pieces {
+        // The first line of the piece that carries code, quoted verbatim.
+        let line = (*start..=*end)
+            .find(|line| !lines[line - 1].trim().is_empty())
+            .expect("a piece holds a non-blank line");
+        bodies.push(tool_call_round(
+            "read",
+            serde_json::json!({"path": "big.py", "offset": 1, "limit": 200}),
+        ));
+        bodies.push(tool_call_round(
+            "submit_findings",
+            serde_json::json!({
+                "findings": [{
+                    "rule_id": null,
+                    "path": "big.py",
+                    "line_start": line,
+                    "line_end": line,
+                    "evidence": [{"path": "big.py", "line": line, "quote": lines[line - 1].trim()}],
+                    "message": "a finding for this block",
+                    "suggestion": null,
+                    "confidence": 0.5
+                }]
+            }),
+        ));
+    }
+
+    let (url, _requests, _handle) = mock_server(bodies);
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            dir.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--units",
+            "pack",
+            "--unit-bytes",
+            &budget.to_string(),
+            "--runs",
+            "1",
+            "--dedup",
+            "off",
+            "--refute",
+            "off",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        run["findings"],
+        pieces.len(),
+        "one finding per block piece: {run}"
+    );
+    assert!(stderr.contains("exceed the unit budget"), "{stderr}");
+}

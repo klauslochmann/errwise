@@ -1,4 +1,5 @@
 pub mod baseline;
+pub mod blocks;
 pub mod curate;
 pub mod exploration;
 pub mod git;

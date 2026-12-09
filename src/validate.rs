@@ -262,6 +262,12 @@ pub struct DiffScope {
 }
 
 impl DiffScope {
+    /// A scope from explicit ranges. The block scanner uses this to make one
+    /// piece of a large file the reportable scope of its turn.
+    pub fn from_ranges(ranges: Vec<(String, usize, usize)>) -> Self {
+        Self { ranges }
+    }
+
     pub fn from_unified_diff(diff: &str) -> Self {
         let mut ranges = Vec::new();
         let mut current_path = None;
