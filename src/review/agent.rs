@@ -253,7 +253,6 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
                     arguments: json!({ "label": arguments }),
                     result: String::new(),
                     model: None,
-                    usage: None,
                     metadata: None,
                     rejected: None,
                     context: false,
@@ -279,12 +278,18 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     let usage = stats
         .as_ref()
         .map(|stats| {
-            json!({
+            let mut usage = json!({
                 "prompt_tokens": stats.prompt_tokens,
                 "completion_tokens": stats.completion_tokens,
                 "total_tokens": stats.total_tokens,
                 "calls": stats.calls,
-            })
+            });
+            // Only when the provider named a price: an unpriced turn must not
+            // be reported as a free one.
+            if stats.cost_known {
+                usage["cost"] = json!(stats.cost);
+            }
+            usage
         })
         .into_iter()
         .collect::<Vec<Value>>();

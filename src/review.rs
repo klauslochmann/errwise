@@ -492,8 +492,6 @@ struct AgenticStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    usage: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     metadata: Option<crate::providers::ResponseMetadata>,
     /// Set when the model called a tool that is not part of the exploration
     /// round, or when its arguments were rejected. The round still counts
@@ -1783,9 +1781,6 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
     let mut submissions = 0usize;
     let mut rejected = 0usize;
     let mut models: Vec<String> = Vec::new();
-    let mut tokens = 0u64;
-    let mut cost = 0f64;
-    let mut has_cost = false;
     for step in by_step.values() {
         rounds += 1;
         // Three tools can appear: Thegan's `read` and `grep`, and the
@@ -1806,7 +1801,16 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
                 models.push(model.clone());
             }
         }
-        if let Some(usage) = &step.usage {
+    }
+    // Tokens and cost come from the attempt, not the round. Thegan reports one
+    // usage per turn — the sum over every call the turn made — so there is no
+    // per-round figure to read; a summary that looked for one reported zero
+    // tokens for a run that had paid for every call it made.
+    let mut tokens = 0u64;
+    let mut cost = 0f64;
+    let mut has_cost = false;
+    for attempt in attempts {
+        if let Some(usage) = &attempt.usage {
             if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
                 tokens += total;
             }
@@ -3048,15 +3052,13 @@ mod tests {
                 arguments: json!({}),
                 result: "r".into(),
                 model: Some("m".into()),
-                // The usage lives on the round, not on the attempt: a failed
-                // attempt records no usage of its own, so the summary has to sum
-                // the rounds or it reports zero tokens for a paid-for run.
-                usage: (next == 1).then(|| json!({"total_tokens": 100, "cost": 0.5})),
                 metadata: None,
                 rejected: rejected.then(|| "no".to_string()),
                 context: false,
             }
         };
+        // The usage lives on the attempt: Thegan reports one figure per turn,
+        // the sum over every call it made, so the summary reads it there.
         let attempts = vec![ModelAttempt {
             attempt: 1,
             purpose: "agentic".into(),
