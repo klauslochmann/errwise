@@ -8,6 +8,11 @@ sites, deterministic code establishes facts, and a rule file decides what blocks
 
 ## The approach
 
+```mermaid
+flowchart LR
+  E["1 · exploration<br/>what was seen"] --> C["2 · curation<br/>what is worth remembering"] --> R["3 · review<br/>what blocks a build"]
+```
+
 A model reading code can point at a place that is probably wrong. It cannot be trusted to say *how*
 wrong. It does not know the call graph or the test suite, so "how far does this failure reach", "who
 can trigger it", "does a test cover the path" are guesses — and a guessed severity is not something to
