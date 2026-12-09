@@ -240,8 +240,6 @@ pub struct CaseOutcome {
     pub line_start: usize,
     pub line_end: usize,
     pub detected: bool,
-    pub pattern_match: bool,
-    pub expected_pattern: Option<String>,
     pub hits: Vec<Hit>,
 }
 
@@ -260,7 +258,6 @@ pub struct GymMetrics {
     pub defect_findings: usize,
     /// Findings that overlapped at least one benign case.
     pub benign_findings: usize,
-    pub pattern_hits: usize,
     /// Share of the graded findings that overlap a seeded defect.
     ///
     /// A finding on a case of another scope is out of scope, not wrong. A
@@ -357,7 +354,6 @@ fn score_report_inner(
     let mut false_positives = Vec::new();
     let mut false_negatives = Vec::new();
     let mut matched_finding = vec![false; report.findings.len()];
-    let mut pattern_hits = 0;
 
     for case in &cases.cases {
         let hits: Vec<Hit> = report
@@ -393,16 +389,6 @@ fn score_report_inner(
             })
             .collect();
         let detected = !hits.is_empty();
-        let pattern_match = match (&case.pattern_id, case.kind) {
-            (Some(expected), CaseKind::Defect) => {
-                let matched = hits.iter().any(|hit| hit.pattern_id == expected.as_str());
-                if matched {
-                    pattern_hits += 1;
-                }
-                matched
-            }
-            _ => false,
-        };
         let outcome = CaseOutcome {
             id: case.id.clone(),
             kind: case.kind,
@@ -410,8 +396,6 @@ fn score_report_inner(
             line_start: case.line_start,
             line_end: case.line_end,
             detected,
-            pattern_match,
-            expected_pattern: case.pattern_id.clone(),
             hits,
         };
         match case.kind {
@@ -520,7 +504,6 @@ fn score_report_inner(
             unscored_findings,
             defect_findings,
             benign_findings,
-            pattern_hits,
             precision,
             recall,
             f1,
@@ -657,19 +640,15 @@ pub fn render_summary(report: &GymReport) -> String {
         metrics.true_negative_cases
     ));
     out.push_str(&format!(
-        "precision {:.3} · recall {:.3} · F1 {:.3} · pattern agreement {}/{}\n",
-        metrics.precision, metrics.recall, metrics.f1, metrics.pattern_hits, report.defects_total
+        "precision {:.3} · recall {:.3} · F1 {:.3}\n",
+        metrics.precision, metrics.recall, metrics.f1
     ));
     if !report.false_positives.is_empty() {
         out.push_str("\nFalse positives (a benign case the review flagged):\n");
         for case in &report.false_positives {
             out.push_str(&format!(
-                "  {} {}:{}-{} — {}\n",
-                case.id,
-                case.path,
-                case.line_start,
-                case.line_end,
-                case.expected_pattern.as_deref().unwrap_or("")
+                "  {} {}:{}-{}\n",
+                case.id, case.path, case.line_start, case.line_end
             ));
             for hit in &case.hits {
                 out.push_str(&format!(
@@ -872,7 +851,6 @@ mod tests {
         assert_eq!(scored.metrics.defect_findings, 2);
         assert_eq!(scored.metrics.benign_findings, 1);
         assert_eq!(scored.metrics.unscored_findings, 1);
-        assert_eq!(scored.metrics.pattern_hits, 1);
         // The finding outside every known case now counts against precision.
         assert!((scored.metrics.precision - 2.0 / 4.0).abs() < 1e-9);
         assert_eq!(scored.metrics.recall, 1.0);
