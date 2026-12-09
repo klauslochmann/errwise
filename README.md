@@ -35,47 +35,22 @@ artefact and its own verb:
 
 In one line: **the model reports sites, the tool establishes facts, and the rules decide what blocks.**
 
-## The pipeline
+## The refutation
 
 ```mermaid
-flowchart TB
-  code["code — a repository or a pull-request diff"]
-
-  subgraph E["1 · exploration — what was seen, no verdict"]
-    turn["the agent turn: read · grep · list, read-only"]
-    merge["N runs merged: union + dedup; support = how many runs saw it"]
-    refuteE["refutation: a second opinion tries to refute each observation"]
-    turn --> merge --> refuteE
-  end
-
-  obs["exploration.json — observations, support and a verdict. No priority, no gate."]
-
-  subgraph C["2 · curation — what is worth remembering"]
-    author["a frontier model authors the rules"]
-    check["the harness checks them: evidence exists, idiom literal, ids unique"]
-    file["rule file: one per scope and language"]
-    author --> check --> file
-  end
-
-  subgraph R["3 · review — what blocks a build"]
-    apply["apply the rule file"]
-    refuteR["refutation: on every finding, by default"]
-    gate["gate artefact: review.json · SARIF · exit code"]
-    apply --> refuteR --> gate
-  end
-
-  code --> turn
-  refuteE --> obs
-  obs --> author
-  file --> apply
-  code --> apply
+flowchart LR
+  code["code"] --> r1["run 1"]
+  code --> r2["run 2"]
+  code --> rN["run N"]
+  r1 --> union["the union: what repeated, and how often — support"]
+  r2 --> union
+  rN --> union
+  union --> refute["refutation: try to refute each observation"]
+  refute --> obs["exploration.json — no verdict"]
 ```
 
-Read top to bottom: code goes in, **observations** come out with no verdict; curation turns
-observations into a **rule file**; review applies that file to the code and produces the **gate** —
-`review.json`, `review.md`, SARIF and an exit code.
-
-## The refutation
+An exploration is not one reading: **N runs** read the same code independently, the union records what
+repeated and how often (**support**), and only then does the counter-check run.
 
 The counter-check is what keeps both ends honest. Before a finding is believed, a bounded agentic
 second opinion tries to **refute** it from the code — the caller, the configuration, the language. A
