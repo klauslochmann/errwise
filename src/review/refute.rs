@@ -197,7 +197,7 @@ pub async fn refute_findings(
         let finding = report.findings[index].clone();
         let finding_key = finding_key(&finding);
         let key = cache_key(&finding_key, revision, &prompt_sha, &schema_sha, &model);
-        log.append(&json!({
+        let mut candidate = json!({
             "record": "candidate",
             "phase": "start",
             "index": position + 1,
@@ -206,9 +206,14 @@ pub async fn refute_findings(
             "path": finding.path.clone(),
             "line_start": finding.line_start,
             "line_end": finding.line_end,
-            "priority": finding.priority,
             "elapsed_ms": started.elapsed().as_millis(),
-        }))?;
+        });
+        // A scored run records the priority it is checking; an unscored one has
+        // none to record.
+        if let Some(priority) = finding.priority {
+            candidate["priority"] = json!(priority);
+        }
+        log.append(&candidate)?;
         let candidate_started = Instant::now();
         let outcome = if let Some(hit) = cache.get(&key) {
             summary.cache_hits += 1;
@@ -800,7 +805,7 @@ mod tests {
         .unwrap();
         let policy = crate::policy::Policy::from_yaml(crate::policy::BUILTIN_POLICY).unwrap();
         let report = policy.score(&input);
-        assert_eq!(report.findings[0].priority, Priority::P1);
+        assert_eq!(report.findings[0].priority, Some(Priority::P1));
         report
     }
 
@@ -870,7 +875,11 @@ mod tests {
         .await;
 
         let finding = &report.findings[0];
-        assert_eq!(finding.priority, Priority::P1, "priority must not change");
+        assert_eq!(
+            finding.priority,
+            Some(Priority::P1),
+            "priority must not change"
+        );
         let refutation = finding.refutation.as_ref().unwrap();
         assert!(refutation.refuted());
         assert_eq!(refutation.verdict, "refuted");

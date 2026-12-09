@@ -369,7 +369,7 @@ impl Policy {
                             path: finding.path.clone(),
                             line_start: finding.line_start,
                             line_end: finding.line_end,
-                            priority,
+                            priority: Some(priority),
                             baseline_status: BaselineStatus::New,
                             matched_rule: Some(rule.id.clone()),
                             reason: format!(
@@ -402,7 +402,7 @@ impl Policy {
                     path: finding.path.clone(),
                     line_start: finding.line_start,
                     line_end: finding.line_end,
-                    priority,
+                    priority: Some(priority),
                     baseline_status: BaselineStatus::New,
                     matched_rule: Some(rule.id.clone()),
                     reason: rule.because.clone(),
@@ -430,7 +430,7 @@ impl Policy {
             path: finding.path.clone(),
             line_start: finding.line_start,
             line_end: finding.line_end,
-            priority: Priority::P2,
+            priority: Some(Priority::P2),
             baseline_status: BaselineStatus::New,
             matched_rule: None,
             reason: "No rule matched; default P2".into(),
@@ -457,6 +457,10 @@ pub fn normalize_scores(report: &ScoredReport) -> BTreeMap<String, Priority> {
     report
         .findings
         .iter()
-        .map(|finding| (finding.fingerprint.clone(), finding.priority))
+        .filter_map(|finding| {
+            finding
+                .priority
+                .map(|priority| (finding.fingerprint.clone(), priority))
+        })
         .collect()
 }

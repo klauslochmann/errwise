@@ -63,7 +63,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let findings: Vec<&ScoredFinding> = report
             .findings
             .iter()
-            .filter(|finding| finding.priority == priority)
+            .filter(|finding| finding.priority == Some(priority))
             .collect();
         if findings.is_empty() {
             continue;

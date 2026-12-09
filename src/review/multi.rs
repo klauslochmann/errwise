@@ -334,7 +334,11 @@ impl<'a> MultiReviewer<'a> {
             .build_union(options, &outcomes, runs_total, &output)
             .await?;
 
-        let mut report = policy.score(&union_input);
+        let mut report = if options.review.score {
+            policy.score(&union_input)
+        } else {
+            ScoredReport::unscored(&policy.policy, &policy.version, &union_input.findings)
+        };
         let baseline_diff = match &options.review.baseline_path {
             Some(path) if path.is_file() => {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
@@ -492,6 +496,7 @@ impl<'a> MultiReviewer<'a> {
             baseline_diff.as_ref(),
             &run_runs,
             options.review.artefacts,
+            options.review.score,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -1181,7 +1186,9 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            advisory: fail_on.contains(&finding.priority) && baseline_blocks && !quorum,
+            advisory: finding.priority.is_some_and(|p| fail_on.contains(&p))
+                && baseline_blocks
+                && !quorum,
         });
     }
 }
@@ -1430,10 +1437,16 @@ fn write_union_artifacts(
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     artefacts: crate::review::ArtefactMode,
+    score: bool,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
     write_json(&output.join("findings.union.json"), union)?;
-    write_json(&output.join("findings.scored.json"), report)?;
+    let report_file = if score {
+        "findings.scored.json"
+    } else {
+        "findings.reported.json"
+    };
+    write_json(&output.join(report_file), report)?;
     write_json(&output.join("run.json"), run)?;
     let mut jsonl = String::new();
     for finding in &report.findings {
@@ -1507,6 +1520,7 @@ fn clean_stale(output: &Path) -> Result<()> {
         "findings.raw.json",
         "findings.union.json",
         "findings.scored.json",
+        "findings.reported.json",
         "findings.jsonl",
         "refutation.jsonl",
         "review.md",
@@ -2433,6 +2447,7 @@ mod tests {
                 policy_path: None,
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
+                score: true,
                 rules: None,
                 baseline_path: None,
                 include: vec!["**".into()],

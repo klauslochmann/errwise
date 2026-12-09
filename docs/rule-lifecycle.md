@@ -64,6 +64,10 @@ So the exploration artefact is decision-free **by construction**, not by a flag:
 
 - no blocking verdict and no severity level: no such field appears here;
 - no `exit_code` and no `--fail-on`;
+- **no scoring at all**: the run does not apply the policy. Each finding is
+  recorded as it was submitted — no priority, no matched rule, no reason — and
+  the diagnosis record is named `findings.reported.json`, not
+  `findings.scored.json`;
 - exit code 0 unless the run itself failed technically.
 
 What it carries instead is *what was seen* and *how uncertain it was*: how many runs reported the

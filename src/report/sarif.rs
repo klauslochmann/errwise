@@ -28,7 +28,10 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
     let results: Vec<Value> = report
         .findings
         .iter()
-        .map(|finding| {
+        .filter_map(|finding| {
+            // SARIF is a gate artefact, written only by a run that scored its
+            // findings; one with no priority has no level to give it here.
+            let priority = finding.priority?;
             let advisory = finding.agreement.is_some_and(|a| a.advisory);
             let refuted = finding
                 .refutation
@@ -39,13 +42,13 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
             let level = if advisory || refuted {
                 "warning"
             } else {
-                finding.priority.sarif_level()
+                priority.sarif_level()
             };
-            json!({
+            Some(json!({
                 "ruleId": finding.pattern_id.as_str(),
                 "level": level,
                 "message": {
-                    "text": format!("{}: {}", finding.priority, finding.message)
+                    "text": format!("{}: {}", priority, finding.message)
                 },
                 "locations": [{
                     "physicalLocation": {
@@ -60,7 +63,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                     "errwiseFingerprint": finding.fingerprint
                 },
                 "properties": {
-                    "priority": finding.priority.as_str(),
+                    "priority": priority.as_str(),
                     "policy": report.policy,
                     "policyVersion": report.policy_version,
                     "matchedRule": finding.matched_rule,
@@ -82,7 +85,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "evidence": refutation.evidence,
                     }))
                 }
-            })
+            }))
         })
         .collect();
     json!({

@@ -416,9 +416,14 @@ pub struct ScoredFinding {
     pub path: String,
     pub line_start: usize,
     pub line_end: usize,
-    pub priority: Priority,
+    /// The policy's verdict, when the run scored its findings. `None` means the
+    /// run did not score — an exploration records *what was seen*, not how it
+    /// ranks, so no priority (and no rule that produced one) appears on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
     #[serde(default = "default_new")]
     pub baseline_status: BaselineStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_rule: Option<String>,
     /// The rule the finding claimed, when the run applied a rule file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,9 +432,12 @@ pub struct ScoredFinding {
     /// had no rules, and the historical priority gate applies unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified: bool,
     pub facts: Facts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facts_used: Vec<String>,
     pub message: String,
     pub suggestion: Option<String>,
@@ -443,6 +451,35 @@ pub struct ScoredFinding {
 }
 
 impl ScoredFinding {
+    /// A finding as it was reported, with the policy's verdict left off: no
+    /// priority, no matched rule, no reason. This is what an unscored run — an
+    /// exploration — carries, and what its artefacts record. The facts ride
+    /// along because the model supplied them, not the policy.
+    pub fn unscored(finding: &Finding) -> Self {
+        Self {
+            fingerprint: finding.fingerprint(),
+            pattern_id: finding.pattern_id,
+            path: finding.path.clone(),
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+            priority: None,
+            baseline_status: BaselineStatus::New,
+            matched_rule: None,
+            rule_id: finding.rule_id.clone(),
+            gate: None,
+            reason: String::new(),
+            unverified: false,
+            facts: finding.facts.clone(),
+            facts_used: Vec::new(),
+            message: finding.message.clone(),
+            suggestion: finding.suggestion.clone(),
+            evidence: finding.evidence.clone(),
+            confidence: finding.confidence,
+            agreement: None,
+            refutation: None,
+        }
+    }
+
     /// Whether this single finding blocks under the given gate. A finding with
     /// no agreement record (single run, `score`, `gym`) blocks on priority and
     /// baseline alone, as before the agreement gate existed; a refuted finding
@@ -471,8 +508,9 @@ impl ScoredFinding {
             // authored in the file and the literal anchor. A finding the rules
             // did not route does not block.
             Some(gate) => gate.blocks(),
-            // No rule file: the historical priority gate, unchanged.
-            None => fail_on.contains(&self.priority),
+            // No rule file: the historical priority gate, unchanged. An
+            // unscored finding has no priority and so never blocks.
+            None => self.priority.is_some_and(|p| fail_on.contains(&p)),
         }
     }
 }
@@ -511,14 +549,37 @@ pub struct ScoredReport {
 }
 
 impl ScoredReport {
+    /// A report whose findings were never scored: each one is carried as it was
+    /// reported, with no priority and nothing the policy would have added. This
+    /// is what an exploration produces — a record of what was seen, not a
+    /// ranking. Findings are ordered by position, the way a reader expects.
+    pub fn unscored(policy: &str, policy_version: &str, findings: &[Finding]) -> Self {
+        let mut findings: Vec<ScoredFinding> =
+            findings.iter().map(ScoredFinding::unscored).collect();
+        findings.sort_by(|a, b| {
+            (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
+                &b.path,
+                b.line_start,
+                b.line_end,
+                b.pattern_id,
+            ))
+        });
+        Self {
+            policy: policy.to_string(),
+            policy_version: policy_version.to_string(),
+            findings,
+        }
+    }
+
     pub fn counts(&self) -> [usize; 4] {
         let mut counts = [0; 4];
         for finding in &self.findings {
             match finding.priority {
-                Priority::P0 => counts[0] += 1,
-                Priority::P1 => counts[1] += 1,
-                Priority::P2 => counts[2] += 1,
-                Priority::P3 => counts[3] += 1,
+                Some(Priority::P0) => counts[0] += 1,
+                Some(Priority::P1) => counts[1] += 1,
+                Some(Priority::P2) => counts[2] += 1,
+                Some(Priority::P3) => counts[3] += 1,
+                None => {}
             }
         }
         counts
@@ -575,5 +636,57 @@ impl ProviderKind {
             Self::Openai => "openai",
             Self::Openrouter => "openrouter",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding() -> Finding {
+        serde_json::from_value(serde_json::json!({
+            "pattern_id": "EH02",
+            "rule_id": null,
+            "path": "payment.py",
+            "line_start": 17,
+            "line_end": 19,
+            "facts": {
+                "failure_point": "persistence",
+                "failure_effect": "silent_wrong_persisted",
+                "data_class": "money",
+                "blast_radius": "request",
+                "exposure": "unknown",
+                "test_covers_path": "unknown",
+                "observability": "neither",
+                "recoverability": "unknown"
+            },
+            "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+            "message": "commit failure is swallowed",
+            "suggestion": null,
+            "confidence": 0.9
+        }))
+        .unwrap()
+    }
+
+    /// The exploration's finding: carried as reported, with nothing the policy
+    /// would have added — and so nothing that could later be read as a verdict.
+    #[test]
+    fn an_unscored_finding_carries_no_priority_or_verdict() {
+        let report = ScoredReport::unscored("error-handling", "0.2.0", &[finding()]);
+        let scored = &report.findings[0];
+        assert!(scored.priority.is_none());
+        assert!(scored.matched_rule.is_none());
+        assert!(scored.reason.is_empty());
+        assert!(scored.facts_used.is_empty());
+        // No priority, so nothing to match `fail_on`: it can never gate.
+        assert!(!scored.blocks(&[Priority::P0, Priority::P1], false));
+        // And the record is free of the words a gate would be read from.
+        let json = serde_json::to_string(scored).unwrap();
+        for banned in ["priority", "matched_rule", "reason"] {
+            assert!(!json.contains(banned), "{banned} leaked into {json}");
+        }
+        // What was reported rides along untouched.
+        assert_eq!(scored.message, "commit failure is swallowed");
+        assert_eq!(scored.evidence.len(), 1);
     }
 }

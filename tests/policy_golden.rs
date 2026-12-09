@@ -41,13 +41,13 @@ fn unknown_decisive_fact_downgrades_instead_of_upgrading() {
     value["findings"][0]["facts"]["recoverability"] = "recoverable_by_retry".into();
     let known: ReviewInput = serde_json::from_value(value.clone()).unwrap();
     let report = Policy::from_yaml(BUILTIN_POLICY).unwrap().score(&known);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r04"));
 
     value["findings"][0]["facts"]["recoverability"] = "unknown".into();
     let unknown: ReviewInput = serde_json::from_value(value).unwrap();
     let report = Policy::from_yaml(BUILTIN_POLICY).unwrap().score(&unknown);
-    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].priority, Some(Priority::P2));
     assert!(report.findings[0].unverified);
     assert!(report.findings[0].reason.contains("recoverability"));
 }
@@ -60,7 +60,7 @@ fn unknown_exposure_never_becomes_external() {
     value["findings"][0]["facts"]["exposure"] = "unknown".into();
     let input: ReviewInput = serde_json::from_value(value).unwrap();
     let report = Policy::from_yaml(BUILTIN_POLICY).unwrap().score(&input);
-    assert_ne!(report.findings[0].priority, Priority::P0);
+    assert_ne!(report.findings[0].priority, Some(Priority::P0));
     assert_ne!(report.findings[0].matched_rule.as_deref(), Some("eh-r01"));
 }
 
@@ -76,7 +76,7 @@ fn silent_default_is_p1_and_stable() {
     assert_eq!(first, second);
     let finding = &first.findings[0];
     assert_eq!(finding.pattern_id, PatternId::EH03);
-    assert_eq!(finding.priority, Priority::P1);
+    assert_eq!(finding.priority, Some(Priority::P1));
     assert_eq!(finding.matched_rule.as_deref(), Some("eh-r11"));
     assert!(!finding.unverified);
 }
@@ -102,9 +102,9 @@ fn the_middle_band_grades_concrete_defects_p1() {
         let finding = &report.findings[0];
         assert_eq!(
             finding.priority,
-            Priority::P1,
+            Some(Priority::P1),
             "{effect} should be P1, got {} via {:?}",
-            finding.priority.as_str(),
+            finding.priority.unwrap().as_str(),
             finding.matched_rule
         );
         assert_eq!(finding.matched_rule.as_deref(), Some("eh-r11"));
@@ -125,7 +125,7 @@ fn the_middle_band_excludes_the_weak_and_the_unknown_effect() {
     // path P3 for it, so the middle band must not promote it to blocking P1.
     let degraded = middle_band_input("EH01", "degraded_only", "neither", "unknown");
     let report = policy.score(&degraded);
-    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].priority, Some(Priority::P2));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
 
     // `unknown` is not evidence: it is not in the rule's effect list, so the
@@ -134,7 +134,7 @@ fn the_middle_band_excludes_the_weak_and_the_unknown_effect() {
     let unknown = middle_band_input("EH01", "unknown", "neither", "unknown");
     let report = policy.score(&unknown);
     let finding = &report.findings[0];
-    assert_eq!(finding.priority, Priority::P2);
+    assert_eq!(finding.priority, Some(Priority::P2));
     assert_eq!(finding.matched_rule.as_deref(), Some("eh-r99"));
     assert!(!report.blocks(&[Priority::P0, Priority::P1], false));
 }
@@ -150,14 +150,14 @@ fn the_middle_band_never_preempts_a_more_specific_rule() {
     value["findings"][0]["facts"]["exposure"] = "external_untrusted".into();
     let input: ReviewInput = serde_json::from_value(value).unwrap();
     let report = policy.score(&input);
-    assert_eq!(report.findings[0].priority, Priority::P0);
+    assert_eq!(report.findings[0].priority, Some(Priority::P0));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r01"));
 
     // A tested, observed path still downgrades (eh-r05) even though its effect
     // is one the middle band would otherwise claim.
     let observed = middle_band_input("EH01", "crash", "propagated", "true");
     let report = policy.score(&observed);
-    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].priority, Some(Priority::P2));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r05"));
 }
 
@@ -198,7 +198,7 @@ fn the_reliability_policy_carries_only_its_own_middle_band() {
     );
     let report = policy.score(&input);
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r12"));
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert!(report.blocks(&[Priority::P0, Priority::P1], false));
 
     // The weakest effect still stays with the catch-all.
@@ -208,7 +208,7 @@ fn the_reliability_policy_carries_only_its_own_middle_band() {
     );
     let report = policy.score(&degraded);
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
-    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].priority, Some(Priority::P2));
 }
 
 #[test]
@@ -304,7 +304,7 @@ fn the_combined_policy_carries_both_middle_bands_and_a_new_version() {
     );
     let report = policy.score(&re);
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r12"));
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
 }
 
 /// A finding whose facts satisfy no P0 rule and no downgrade rule, so only the
@@ -346,7 +346,7 @@ fn priority_map(report: &ScoredReport) -> Vec<(&str, Priority)> {
     let mut values: Vec<(&str, Priority)> = report
         .findings
         .iter()
-        .map(|finding| (finding.fingerprint.as_str(), finding.priority))
+        .map(|finding| (finding.fingerprint.as_str(), finding.priority.unwrap()))
         .collect();
     values.sort();
     values
@@ -369,7 +369,7 @@ fn evidence_must_match_the_real_source() {
 fn report_contains_rule_policy_and_facts() {
     let report = score("tests/fixtures/valid/swallowed-commit.json");
     let finding = &report.findings[0];
-    assert_eq!(finding.priority, Priority::P1);
+    assert_eq!(finding.priority, Some(Priority::P1));
     assert_eq!(finding.matched_rule.as_deref(), Some("eh-r03"));
     assert_eq!(report.policy, "error-handling");
     assert_eq!(report.policy_version, "0.2.0");
@@ -439,7 +439,7 @@ fn reliability_rules_are_fact_bounded_and_default_to_p2() {
         serde_json::json!({"data_class": "money", "failure_effect": "silent_wrong_persisted"}),
     );
     let report = policy.score(&charge);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r07"));
 
     let read_retry = reliability_input(
@@ -447,7 +447,7 @@ fn reliability_rules_are_fact_bounded_and_default_to_p2() {
         serde_json::json!({"data_class": "none", "failure_effect": "degraded_only"}),
     );
     let report = policy.score(&read_retry);
-    assert_eq!(report.findings[0].priority, Priority::P2);
+    assert_eq!(report.findings[0].priority, Some(Priority::P2));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r99"));
 
     let deadline = reliability_input(
@@ -455,7 +455,7 @@ fn reliability_rules_are_fact_bounded_and_default_to_p2() {
         serde_json::json!({"failure_point": "network", "blast_radius": "service"}),
     );
     let report = policy.score(&deadline);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r08"));
 
     let unbounded = reliability_input(
@@ -463,7 +463,7 @@ fn reliability_rules_are_fact_bounded_and_default_to_p2() {
         serde_json::json!({"failure_point": "none_observable", "blast_radius": "service", "failure_effect": "degraded_only"}),
     );
     let report = policy.score(&unbounded);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r09"));
 
     let race = reliability_input(
@@ -471,7 +471,7 @@ fn reliability_rules_are_fact_bounded_and_default_to_p2() {
         serde_json::json!({"failure_effect": "data_loss", "data_class": "business_critical"}),
     );
     let report = policy.score(&race);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r10"));
 }
 
@@ -520,7 +520,7 @@ fn all_policy_keeps_reliability_rules_behind_eh_boundaries() {
         }),
     );
     let report = policy.score(&input);
-    assert_eq!(report.findings[0].priority, Priority::P1);
+    assert_eq!(report.findings[0].priority, Some(Priority::P1));
     assert_eq!(report.findings[0].matched_rule.as_deref(), Some("eh-r08"));
 }
 

@@ -473,7 +473,7 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         }
         println!(
             "{} {} {}:{}-{} {} [{}]{} {}",
-            finding.priority,
+            finding.priority.map(|p| p.as_str()).unwrap_or("-"),
             finding.pattern_id,
             finding.path,
             finding.line_start,
@@ -550,6 +550,7 @@ fn pipeline_options(
         policy_path: common.policy.clone(),
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
+        score: true,
         rules: None,
         baseline_path,
         include: common.include.clone(),
@@ -817,6 +818,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 sampling,
             );
             options.artefacts = errwise::review::ArtefactMode::Diagnosis;
+            // An exploration does not score: its findings are recorded as they
+            // were reported, with no priority and nothing the policy would add.
+            options.score = false;
 
             let refute_provider = match &args.common.refute_model {
                 Some(model) if args.common.refute != errwise::review::RefuteMode::Off => {

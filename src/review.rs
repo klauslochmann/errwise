@@ -125,6 +125,11 @@ pub struct ReviewOptions {
     pub output_dir: PathBuf,
     /// What this run writes. `Gate` unless the caller says otherwise.
     pub artefacts: ArtefactMode,
+    /// Whether the run scores its findings against the policy. `true` for every
+    /// review: that is what turns a reported finding into a ranked, gate-able
+    /// one. The exploration turns it off — it records *what was seen*, so its
+    /// findings carry no priority and nothing the policy would have added.
+    pub score: bool,
     /// The rule file this run applies, when the caller gave one. `None` means
     /// the run reviews with the built-in prompt and the built-in policy only.
     pub rules: Option<crate::rules::LoadedRules>,
@@ -513,6 +518,7 @@ impl<'a> Reviewer<'a> {
             "findings.raw.json",
             "findings.raw.partial.json",
             "findings.scored.json",
+            "findings.reported.json",
             "findings.jsonl",
             "refutation.jsonl",
             "review.md",
@@ -940,7 +946,11 @@ impl<'a> Reviewer<'a> {
             ))
         });
 
-        let mut report = policy.score(&raw);
+        let mut report = if options.score {
+            policy.score(&raw)
+        } else {
+            ScoredReport::unscored(&policy.policy, &policy.version, &raw.findings)
+        };
         // A run that applies rules gates by them: every finding gets the gate
         // decision here, where both the rules and the source are in reach.
         if let Some(rules) = &options.rules {
@@ -1662,7 +1672,15 @@ fn write_run_report(
 ) -> Result<()> {
     let dir = &options.output_dir;
     write_json(&dir.join("findings.raw.json"), raw)?;
-    write_json(&dir.join("findings.scored.json"), report)?;
+    // A scored run ranks its findings, so the file says so; an unscored one
+    // (an exploration) writes the same findings under a name that does not
+    // claim they were scored.
+    let report_file = if options.score {
+        "findings.scored.json"
+    } else {
+        "findings.reported.json"
+    };
+    write_json(&dir.join(report_file), report)?;
     write_findings_jsonl(&dir.join("findings.jsonl"), report, origins)?;
     std::fs::write(
         dir.join("review.md"),
@@ -1721,18 +1739,25 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         "line_start": finding.line_start,
         "line_end": finding.line_end,
         "pattern_id": finding.pattern_id,
-        "priority": finding.priority,
-        "matched_rule": finding.matched_rule,
-        "reason": finding.reason,
-        "unverified": finding.unverified,
         "facts": finding.facts,
-        "facts_used": finding.facts_used,
         "confidence": finding.confidence,
         "message": finding.message,
         "message_sha256": crate::hash::sha256_hex(finding.message.as_bytes()),
         "suggestion": finding.suggestion,
         "evidence": finding.evidence,
     });
+    // The policy's verdict is present only when the run scored its findings. An
+    // exploration carries each one as it was reported: no priority, and nothing
+    // the policy would have added.
+    if finding.priority.is_some() {
+        if let Some(object) = record.as_object_mut() {
+            object.insert("priority".into(), json!(finding.priority));
+            object.insert("matched_rule".into(), json!(finding.matched_rule));
+            object.insert("reason".into(), json!(finding.reason));
+            object.insert("unverified".into(), json!(finding.unverified));
+            object.insert("facts_used".into(), json!(finding.facts_used));
+        }
+    }
     // The counter-check fields are only present when the pass ran, so a report
     // from `--refute off` is byte-identical to one from before the pass existed.
     if let Some(refutation) = &finding.refutation {
@@ -1829,6 +1854,7 @@ mod tests {
             policy_path: None,
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
+            score: true,
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],
@@ -2326,6 +2352,7 @@ mod tests {
             policy_path: None,
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
+            score: true,
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],
