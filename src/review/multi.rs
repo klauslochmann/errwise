@@ -228,6 +228,20 @@ impl<'a> MultiReviewer<'a> {
     }
 
     pub async fn run(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
+        self.run_with(options, true).await
+    }
+
+    /// The same union without the policy: no priority, no gate. The
+    /// exploration's entry point on the shared driver.
+    pub async fn run_unscored(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
+        self.run_with(options, false).await
+    }
+
+    async fn run_with(
+        &self,
+        options: &MultiReviewOptions,
+        score: bool,
+    ) -> Result<MultiReviewOutcome> {
         let started = Instant::now();
         let output = options.review.output_dir.clone();
         std::fs::create_dir_all(&output)
@@ -340,7 +354,7 @@ impl<'a> MultiReviewer<'a> {
         )
         .await?;
 
-        let mut report = if options.review.score {
+        let mut report = if score {
             policy.score(&union_input)
         } else {
             ScoredReport::unscored(&policy.policy, &policy.version, &union_input.findings)
@@ -502,7 +516,7 @@ impl<'a> MultiReviewer<'a> {
             baseline_diff.as_ref(),
             &run_runs,
             options.review.artefacts,
-            options.review.score,
+            score,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -2455,7 +2469,6 @@ mod tests {
                 policy_path: None,
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
-                score: true,
                 rules: None,
                 baseline_path: None,
                 include: vec!["**".into()],

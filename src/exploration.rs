@@ -95,7 +95,6 @@ pub async fn run(
         policy_path: options.policy_path.clone(),
         output_dir: options.output_dir.join("diagnosis"),
         artefacts: ArtefactMode::Diagnosis,
-        score: false,
         rules: None,
         baseline_path: None,
         include: options.include.clone(),
@@ -121,7 +120,7 @@ pub async fn run(
     if let Some(refute_provider) = refute_provider {
         reviewer = reviewer.with_refute_provider(refute_provider);
     }
-    let outcome = reviewer.run(&multi_options).await?;
+    let outcome = reviewer.run_unscored(&multi_options).await?;
 
     let document = ExplorationDocument::from_outcome(&outcome.report, &outcome.runs, &outcome.run);
     let path = document.write(&options.output_dir)?;

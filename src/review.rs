@@ -125,11 +125,6 @@ pub struct ReviewOptions {
     pub output_dir: PathBuf,
     /// What this run writes. `Gate` unless the caller says otherwise.
     pub artefacts: ArtefactMode,
-    /// Whether the run scores its findings against the policy. `true` for every
-    /// review: that is what turns a reported finding into a ranked, gate-able
-    /// one. The exploration turns it off — it records *what was seen*, so its
-    /// findings carry no priority and nothing the policy would have added.
-    pub score: bool,
     /// The rule file this run applies, when the caller gave one. `None` means
     /// the run reviews with the built-in prompt and the built-in policy only.
     pub rules: Option<crate::rules::LoadedRules>,
@@ -700,6 +695,17 @@ impl<'a> Reviewer<'a> {
     }
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
+        self.run_with(options, true).await
+    }
+
+    /// The same run without the policy: the findings are recorded as they were
+    /// reported — no priority, no gate, nothing the policy would have added.
+    /// The exploration's entry point on the shared driver.
+    pub async fn run_unscored(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
+        self.run_with(options, false).await
+    }
+
+    async fn run_with(&self, options: &ReviewOptions, score: bool) -> Result<ReviewOutcome> {
         let started = Instant::now();
         let started_wall = std::time::SystemTime::now();
         std::fs::create_dir_all(&options.output_dir)
@@ -727,7 +733,7 @@ impl<'a> Reviewer<'a> {
             }
         }
 
-        let result = self.run_inner(options, started, started_wall).await;
+        let result = self.run_inner(options, score, started, started_wall).await;
         if let Err(error) = &result {
             let error_path = options.output_dir.join("error.json");
             if !error_path.exists() {
@@ -1019,6 +1025,7 @@ impl<'a> Reviewer<'a> {
     async fn run_inner(
         &self,
         options: &ReviewOptions,
+        score: bool,
         started: Instant,
         started_wall: std::time::SystemTime,
     ) -> Result<ReviewOutcome> {
@@ -1076,7 +1083,7 @@ impl<'a> Reviewer<'a> {
             protocol_retries,
         } = turn;
 
-        let mut report = if options.score {
+        let mut report = if score {
             policy.score(&raw)
         } else {
             ScoredReport::unscored(&policy.policy, &policy.version, &raw.findings)
@@ -1239,6 +1246,7 @@ impl<'a> Reviewer<'a> {
         )?;
         write_run_report(
             options,
+            score,
             &raw,
             &report,
             &run,
@@ -1779,8 +1787,10 @@ fn dedupe_findings(findings: &mut Vec<Finding>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_run_report(
     options: &ReviewOptions,
+    score: bool,
     raw: &ReviewInput,
     report: &ScoredReport,
     run: &RunReport,
@@ -1793,7 +1803,7 @@ fn write_run_report(
     // A scored run ranks its findings, so the file says so; an unscored one
     // (an exploration) writes the same findings under a name that does not
     // claim they were scored.
-    let report_file = if options.score {
+    let report_file = if score {
         "findings.scored.json"
     } else {
         "findings.reported.json"
@@ -1972,7 +1982,6 @@ mod tests {
             policy_path: None,
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
-            score: true,
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],
@@ -2470,7 +2479,6 @@ mod tests {
             policy_path: None,
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
-            score: true,
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],

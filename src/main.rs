@@ -550,7 +550,6 @@ fn pipeline_options(
         policy_path: common.policy.clone(),
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
-        score: true,
         rules: None,
         baseline_path,
         include: common.include.clone(),

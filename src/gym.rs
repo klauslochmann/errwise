@@ -587,7 +587,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         // The gym measures quality against an answer key; it reads the run's
         // own artefacts, so it keeps the gate set.
         artefacts: crate::review::ArtefactMode::Gate,
-        score: true,
         rules: None,
         baseline_path: None,
         // Review the seeded source only. The cases file is the answer key and
