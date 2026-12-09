@@ -989,7 +989,7 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     // The review itself is not the point here, and it can exit 1 on a blocking
     // finding: what matters is the two requests it put on the wire.
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unit 1/1 complete"), "{stderr}");
+    assert!(stderr.contains("review complete"), "{stderr}");
 
     let first = body_of(
         &requests

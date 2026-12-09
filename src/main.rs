@@ -155,15 +155,9 @@ struct GymRunArgs {
     /// Independent reviews to union. Default 1; more cost more money.
     #[arg(long, default_value_t = 1)]
     runs: usize,
-    /// Largest review unit in characters of source.
-    #[arg(long, default_value_t = 60_000)]
-    max_unit_chars: usize,
     /// Largest source file to review.
     #[arg(long, default_value_t = 200_000)]
     max_file_bytes: usize,
-    /// Hard cap on units.
-    #[arg(long, default_value_t = 100)]
-    max_units: usize,
 }
 
 #[derive(Debug, Args)]
@@ -268,17 +262,9 @@ struct ReviewCommon {
     /// Largest source file to review.
     #[arg(long, default_value_t = 200_000)]
     max_file_bytes: usize,
-    /// Largest review unit in characters of source. Only groups files into
-    /// units; no source text is sent, so an oversized file is reviewed rather
-    /// than refused.
-    #[arg(long, default_value_t = 60_000)]
-    max_unit_chars: usize,
     /// Context lines around changed lines in diff mode.
     #[arg(long, default_value_t = 30)]
     context_lines: usize,
-    /// Hard cap on LLM calls/units.
-    #[arg(long, default_value_t = 100)]
-    max_units: usize,
     /// Number of independent reviews to run and merge. 1 disables the union.
     #[arg(long, env = "ERRWISE_RUNS", default_value_t = errwise::review::multi::DEFAULT_RUNS)]
     runs: usize,
@@ -560,9 +546,7 @@ fn pipeline_options(
         include: common.include.clone(),
         exclude,
         max_file_bytes: common.max_file_bytes,
-        max_unit_chars: common.max_unit_chars,
         context_lines: common.context_lines,
-        max_units: common.max_units,
         fail_on,
         baseline_aware,
         sampling,
@@ -1119,9 +1103,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     no_reasoning: args.no_reasoning,
                     max_steps: args.max_steps,
                     runs: args.runs,
-                    max_unit_chars: args.max_unit_chars,
                     max_file_bytes: args.max_file_bytes,
-                    max_units: args.max_units,
                 })
                 .await?;
                 std::fs::create_dir_all(&args.output)?;

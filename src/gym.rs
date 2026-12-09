@@ -556,9 +556,7 @@ pub struct GymRunOptions {
     pub no_reasoning: bool,
     pub max_steps: usize,
     pub runs: usize,
-    pub max_unit_chars: usize,
     pub max_file_bytes: usize,
-    pub max_units: usize,
 }
 
 pub async fn run(options: GymRunOptions) -> Result<GymReport> {
@@ -590,9 +588,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         include: vec!["src/**".into()],
         exclude: default_excludes(),
         max_file_bytes: options.max_file_bytes,
-        max_unit_chars: options.max_unit_chars,
         context_lines: 30,
-        max_units: options.max_units,
         fail_on: parse_fail_on("P0,P1")?,
         baseline_aware: false,
         sampling,

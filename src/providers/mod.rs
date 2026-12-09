@@ -570,7 +570,7 @@ pub fn read_file_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: profile.prompt,
         tool_name: READ_FILE_TOOL_NAME,
-        description: "Read a line range of one file: a file of the current review unit, or a \
+        description: "Read a line range of one file: a file of the current review, or a \
                       file of the review read as caller context.",
         parameters: schema_parameters(READ_FILE_SCHEMA)?,
     })
@@ -580,7 +580,7 @@ pub fn list_files_contract_for(profile: &ReviewProfile) -> Result<ToolContract> 
     Ok(ToolContract {
         system_prompt: profile.prompt,
         tool_name: LIST_FILES_TOOL_NAME,
-        description: "List the files of the current review unit that match a glob.",
+        description: "List the files of the current review that match a glob.",
         parameters: schema_parameters(LIST_FILES_SCHEMA)?,
     })
 }
@@ -591,8 +591,8 @@ pub fn search_contract_for(profile: &ReviewProfile) -> Result<ToolContract> {
         tool_name: SEARCH_TOOL_NAME,
         description: "Search for one literal substring (not a regex: `|`, `.*`, `\\d` and `()` \
                       match as ordinary characters, so search for one name per call) and get the \
-                      matching lines with their numbers. The default scope is the current review \
-                      unit; scope \"repo\" searches every file of the review, which is how you \
+                      matching lines with their numbers. The default scope is the reviewed tree; scope \"repo\" searches every file \
+                      of the review, which is how you \
                       find the callers of a function.",
         parameters: schema_parameters(SEARCH_SCHEMA)?,
     })
@@ -1530,7 +1530,7 @@ mod tests {
             "gpt-test",
             &[
                 serde_json::json!({"role": "system", "content": REVIEW_SYSTEM_PROMPT}),
-                serde_json::json!({"role": "user", "content": "unit"}),
+                serde_json::json!({"role": "user", "content": "review"}),
             ],
             None,
         )
