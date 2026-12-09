@@ -31,12 +31,6 @@ use crate::validate::{evidence_errors, refutation_schema_errors};
 pub const DEFAULT_REFUTE_MAX: usize = 10;
 /// Rounds one refutation may spend before it gives up and keeps the block.
 pub const DEFAULT_REFUTE_STEPS: usize = 8;
-/// Total bytes one refutation may pull out of the source. Smaller than the
-/// review loop's context budget: a counter-check reads the finding's file and a
-/// caller, not the whole repository. A hard stop, not a hint.
-/// How often the identical read/list/search call may be repeated before the
-/// counter-check gives up. One repeat is tolerated; a third is a stall.
-
 /// Whether the counter-check runs, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -360,9 +354,9 @@ async fn refute_one(
         let check_source = WorktreeSource::new(repo_root.to_path_buf());
         let tool_name = contract.tool_name;
         Arc::new(move |arguments: &Value| match parse_refutation(arguments, &check_source) {
-            Ok(_) => Ok(format!(
-                "accepted: the verdict is recorded. Reply with one short line and stop."
-            )),
+            Ok(_) => Ok(
+                "accepted: the verdict is recorded. Reply with one short line and stop.".to_string(),
+            ),
             Err(message) => Err(format!(
                 "rejected: {message}. Fix it and call {tool_name} again."
             )),

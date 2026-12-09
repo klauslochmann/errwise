@@ -113,7 +113,7 @@ fn looks_truncated(body: &str) -> bool {
         return true;
     }
     let balanced_braces = trimmed.matches('{').count() == trimmed.matches('}').count();
-    let odd_quotes = trimmed.matches('"').count() % 2 != 0;
+    let odd_quotes = !trimmed.matches('"').count().is_multiple_of(2);
     !balanced_braces || odd_quotes
 }
 
@@ -139,13 +139,6 @@ fn transport_error(endpoint: &str, error: SendError) -> ProviderError {
             error
         }
     }
-}
-
-/// Test-only re-export so the truncation heuristic can be exercised from the
-/// review module without widening the public surface.
-#[cfg(test)]
-pub(crate) fn looks_truncated_for_test(body: &str) -> bool {
-    looks_truncated(body)
 }
 
 pub struct OpenAiCompatible {

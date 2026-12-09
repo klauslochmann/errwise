@@ -88,6 +88,7 @@ pub(super) struct Turn {
 /// included, so the model can neither write nor run a command. The submission
 /// is validated by `submit`, on the tool thread; what it refuses comes back to
 /// the model as the tool's result.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_turn(
     provider: &dyn ReviewProvider,
     system_prompt: &str,

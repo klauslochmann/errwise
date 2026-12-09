@@ -2245,6 +2245,21 @@ mod tests {
             )))
         }
 
+        async fn submit_contract(
+            &self,
+            _contract: &ToolContract,
+            user_prompt: &str,
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.dedup_prompts.lock().unwrap().push(user_prompt.into());
+            let payload = self
+                .verdicts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted dedup provider ran out of responses");
+            Ok(verdict_completion(payload))
+        }
+
         fn name(&self) -> &'static str {
             "openrouter"
         }
@@ -2298,29 +2313,6 @@ mod tests {
             }
             let payload = self.review.lock().unwrap().pop_front().unwrap();
             Ok(completion(payload))
-        }
-
-        async fn submit_contract(
-            &self,
-            _contract: &ToolContract,
-            user_prompt: &str,
-        ) -> std::result::Result<Completion, ProviderError> {
-            self.dedup_prompts.lock().unwrap().push(user_prompt.into());
-            let payload = self
-                .verdicts
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("scripted dedup provider ran out of responses");
-            Ok(verdict_completion(payload))
-        }
-
-        fn name(&self) -> &'static str {
-            "openrouter"
-        }
-
-        fn model(&self) -> &str {
-            "deepseek/deepseek-v4.1-flash"
         }
     }
 
@@ -2606,9 +2598,10 @@ mod tests {
     async fn a_failing_run_is_recorded_and_the_rest_still_merge() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct FlakyProvider {
             inner: ScriptedProvider,
-            calls: std::sync::Mutex<usize>,
+            calls: std::sync::Arc<std::sync::Mutex<usize>>,
         }
         #[async_trait::async_trait]
         impl ReviewProvider for FlakyProvider {
@@ -2641,6 +2634,72 @@ mod tests {
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
             }
+
+            /// The review runs on Thegan's loop, so the failure is injected
+            /// there: the wrapper is the transport, and it counts the calls.
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                Some(thegan::agent::Provider::with_transport(std::sync::Arc::new(
+                    self.clone(),
+                )))
+            }
+        }
+
+        impl thegan::agent::Transport for FlakyProvider {
+            fn label(&self) -> &'static str {
+                "scripted"
+            }
+
+            fn model(&self) -> &str {
+                "deepseek/deepseek-v4.1-flash"
+            }
+
+            fn complete<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                _tools: &'a [Value],
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move { self.round(messages) })
+            }
+
+            fn stream<'a>(
+                &'a self,
+                messages: &'a [thegan::agent::Message],
+                _tools: &'a [Value],
+                on_text: &'a mut (dyn FnMut(&str) + Send),
+            ) -> thegan::agent::TurnFuture<'a> {
+                Box::pin(async move {
+                    let (message, usage) = self.round(messages)?;
+                    let text = message.text_content();
+                    if !text.is_empty() {
+                        on_text(&text);
+                    }
+                    Ok((message, usage))
+                })
+            }
+        }
+
+        impl FlakyProvider {
+            fn round(
+                &self,
+                incoming: &[thegan::agent::Message],
+            ) -> std::result::Result<
+                (thegan::agent::Message, thegan::agent::Usage),
+                String,
+            > {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                // The third call is the second run's first: one read and one
+                // submission per run, so this kills run 2. Thegan retries a
+                // transport failure once, so the fourth call fails too.
+                if (3..=4).contains(&call) {
+                    // The shape a provider reports an HTTP failure in.
+                    return Err("openrouter 500: upstream exploded".into());
+                }
+                self.inner.round(incoming)
+            }
         }
         let provider = FlakyProvider {
             inner: ScriptedProvider::new(
@@ -2649,7 +2708,7 @@ mod tests {
                     {"pair_id": "p000", "verdict": "same", "reason": "same"}
                 ]})],
             ),
-            calls: std::sync::Mutex::new(0),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
         };
         let outcome = MultiReviewer::new(&provider)
             .run(&multi_options(
@@ -2668,7 +2727,7 @@ mod tests {
             .error
             .as_deref()
             .unwrap()
-            .contains("HTTP 500"));
+            .contains("upstream exploded"));
         // The union still merged the two survivors.
         assert_eq!(outcome.report.findings.len(), 1);
         // The failed run is not in the denominator, and the summary says so:
@@ -2694,6 +2753,7 @@ mod tests {
     async fn a_dedup_failure_falls_back_to_exact_keys_and_says_so() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct NoDedupProvider {
             inner: ScriptedProvider,
         }
@@ -2717,6 +2777,10 @@ mod tests {
             }
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
+            }
+
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                self.inner.thegan_provider()
             }
         }
         let provider = NoDedupProvider {
@@ -2853,9 +2917,10 @@ mod tests {
     async fn a_failed_adjudication_keeps_the_usage_it_already_paid_for() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
+        #[derive(Clone)]
         struct OneAnswerThenFailure {
             inner: ScriptedProvider,
-            calls: std::sync::Mutex<usize>,
+            calls: std::sync::Arc<std::sync::Mutex<usize>>,
         }
         #[async_trait::async_trait]
         impl ReviewProvider for OneAnswerThenFailure {
@@ -2886,13 +2951,17 @@ mod tests {
             fn model(&self) -> &str {
                 "deepseek/deepseek-v4.1-flash"
             }
+
+            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+                self.inner.thegan_provider()
+            }
         }
         let provider = OneAnswerThenFailure {
             inner: ScriptedProvider::new(
                 vec![payload(17, 19, "a"), payload(18, 19, "b")],
                 vec![json!({"verdicts": []})],
             ),
-            calls: std::sync::Mutex::new(0),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
         };
         let outcome = MultiReviewer::new(&provider)
             .run(&multi_options(

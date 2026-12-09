@@ -1959,19 +1959,6 @@ mod tests {
         repo
     }
 
-    /// The same finding as `valid_payload`, moved to another file and line with
-    /// a verbatim quote. Used to build a submission that cites a file of the
-    /// test repo other than payment.py.
-    fn payload_for(path: &str, line: usize, quote: &str) -> Value {
-        let mut payload = valid_payload();
-        let finding = &mut payload["findings"][0];
-        finding["path"] = json!(path);
-        finding["line_start"] = json!(line);
-        finding["line_end"] = json!(line);
-        finding["evidence"] = json!([{"path": path, "line": line, "quote": quote}]);
-        payload
-    }
-
     fn valid_payload() -> Value {
         json!({
             "findings": [{
@@ -2613,21 +2600,6 @@ mod tests {
         )
     }
 
-    /// One round that answers with prose and no tool call.
-    fn prose_round(text: &str) -> crate::providers::Completion {
-        crate::providers::Completion {
-            payload: Value::Null,
-            usage: Some(json!({"total_tokens": 3})),
-            model: "deepseek/deepseek-v4.1-flash".into(),
-            metadata: Default::default(),
-            raw_response: json!({
-                "id": "gen-prose",
-                "model": "deepseek/deepseek-v4.1-flash",
-                "choices": [{"message": {"content": text}}]
-            }),
-        }
-    }
-
     #[test]
     fn round_summary_counts_each_round_kind() {
         let mut next = 0usize;
@@ -2750,7 +2722,7 @@ mod tests {
             .is_some_and(|result| result.starts_with("accepted")));
         // The submission attempt keeps its own usage and transport facts.
         assert_eq!(status["attempts"][0]["outcome"], "ok");
-        assert_eq!(status["attempts"][0]["purpose"], "agentic");
+        assert_eq!(status["attempts"][0]["purpose"], "review");
 
         // The mode is part of the run record, and the round budget is visible.
         let run: RunReport =
@@ -2761,17 +2733,6 @@ mod tests {
         // The run records the digest of the prompt it actually sent, because the
         // prompt is part of the experiment.
         assert!(run.environment.agentic_prompt_sha256.starts_with("sha256:"));
-    }
-
-    /// Options that split the fixture in two units: `ledger.py` is unit 1,
-    /// `payment.py` unit 2. While unit 1 reviews its own file, the other file is
-    /// reachable only as caller context — which is exactly the shape of the new
-    /// contract.
-    fn caller_context_options(repo: &Path, output: &Path) -> ReviewOptions {
-        ReviewOptions {
-            max_unit_chars: 300,
-            ..test_options(repo, output)
-        }
     }
 
     #[tokio::test]
