@@ -798,11 +798,11 @@ async fn run(cli: Cli) -> Result<i32> {
                 sampling.clone(),
             )?;
 
-            // `fail_on` does not gate anything here: it selects which findings
-            // the counter-check looks at, and a counter-check verdict is a label
-            // curation reads, not a build decision. It stays P0/P1 while the
-            // pipeline still speaks in priorities, and disappears with the
-            // two-level gate.
+            // An exploration carries no priority: it never gates, so it passes
+            // an empty band and nothing blocks. The run record then reads
+            // `blocking false` / `exit_code 0`, and the counter-check (default
+            // `all`) does not consult a priority either. There is no `--fail-on`
+            // on this command, and no historical P0/P1 band behind it.
             // The pipeline's own artefacts go to a subdirectory of the output:
             // an exploration's primary artefact is `exploration.json`, and the
             // rest is the record of the runs for diagnosis. `Diagnosis` also
@@ -811,7 +811,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 &args.common,
                 args.output.join("diagnosis"),
                 review_mode,
-                parse_fail_on(LEGACY_PRIORITY_GATE)?,
+                Vec::new(),
                 None,
                 false,
                 sampling,
