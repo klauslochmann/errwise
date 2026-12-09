@@ -1,10 +1,10 @@
 # Errwise
 
-**LLM observations. Tools that establish facts. Rules that gate.**
+**LLM observations. Rules that gate.**
 
 Errwise is an AI review agent for error-handling and reliability defects. It runs in three stages —
 **exploration, curation, review** — and one division runs through all of them: *the model reports
-sites, deterministic code establishes facts, and a rule file decides what blocks a build.*
+sites, and a rule file decides what blocks a build.*
 
 ## The approach
 
@@ -33,7 +33,7 @@ artefact and its own verb:
    rule says `blocking` **and** that rule's idiom occurs literally on the lines the finding points at,
    so a mis-picked rule cannot block on a label alone. This is the only stage a CI job runs.
 
-In one line: **the model reports sites, the tool establishes facts, and the rules decide what blocks.**
+In one line: **the model reports sites, and the rules decide what blocks.**
 
 ## The refutation
 
@@ -65,7 +65,7 @@ It runs in both directions, and it matters in both:
 - in **review**, on every finding by default (`--refute all`), so a block is the opinion that survived
   an attempt to disprove it.
 
-It is fail-safe: a refuted finding keeps its priority (the policy stays deterministic) but is reported
+It is fail-safe: a refuted finding keeps its rule but is reported
 as **not blocking** — `review.md` marks it, SARIF raises it as a `warning`, the exit code ignores it. A
 refutation whose evidence does not validate, a provider error, or an exhausted budget leaves the
 finding blocking.
@@ -73,17 +73,16 @@ finding blocking.
 ## Where we are
 
 Implemented on this branch: `exploration` with its own pipeline, `curate`, and `review --rules` with
-the anchor rule above. `--fail-on` is gone from `review`; a run given no rule file keeps the historical
-P0/P1 band and says so on stderr.
+the anchor rule above. A run given no rule file cannot block anything and says so on stderr.
 
 `exploration` and `review` share a decision-free kernel — the file selection, the agent turn and the
 union of the runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`) — and differ only
-above it: the exploration applies no policy and writes `exploration.json`, the review scores, gates and
+above it: the exploration writes `exploration.json`, the review gates and
 writes the SARIF a scanner reads. `--strict` confines the read-only tools to the reviewed files.
 
-Still a design: the analysers that establish the facts a rule can be softened by, the gym as the
-instrument that would authorise a rule, and the promotion threshold that decides how much evidence a
-rule needs. Curation measures nothing yet — a human reads the candidate.
+Still a design: the gym as the instrument that would authorise a rule, and the promotion threshold
+that decides how much evidence a rule needs. Curation measures nothing yet — a human reads the
+candidate.
 
 The design, and that list kept up to date, is [docs/rule-lifecycle.md](docs/rule-lifecycle.md).
 
@@ -114,10 +113,9 @@ errwise review repo --rules rules/error-handling.next.yaml \
 | `src/exploration.rs` | the exploration's own pipeline and its artefact: what was seen, and how uncertain the runs were |
 | `src/curate.rs` | the curation call and the checks the harness applies to what the model proposes |
 | `src/rules.rs` | the rule file: the contract `review` refuses to run without |
-| `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that scores, gates and writes SARIF on top of it |
-| `src/policy.rs` | the P0–P3 policy the released design used, until the rules replace it |
-| `rules/` | rule files; the ones here are derived mechanically from `policies/` and carry no anchors |
-| `policies/`, `prompts/`, `schemas/` | the released design's policies, prompts and tool schemas |
+| `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that gates and writes SARIF on top of it |
+| `rules/` | the project's rule files |
+| `prompts/`, `schemas/` | the prompts and tool schemas, one per phase and scope (`<phase>-<scope>`) |
 | `tests/fixtures/gym/` | a synthetic repository with a known answer key |
 | `docs/` | the design (`rule-lifecycle.md`) and everything measured so far |
 
@@ -125,7 +123,7 @@ errwise review repo --rules rules/error-handling.next.yaml \
 
 - [docs/rule-lifecycle.md](docs/rule-lifecycle.md) — the design this branch implements.
 - [docs/released-cli.md](docs/released-cli.md) — the manual for the released tool: every command,
-  flag, artefact and measurement behind the P0–P3 design.
+  flag, artefact and measurement behind the released design.
 - [docs/gym.md](docs/gym.md), [docs/agreement-gate.md](docs/agreement-gate.md),
   [docs/refutation-pass.md](docs/refutation-pass.md) — what was measured and why those passes exist.
 

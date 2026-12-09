@@ -1,6 +1,11 @@
 # Working modes: exploration, review, curation
 
-Status: proposal, partly implemented on `feat/rule-lifecycle`.
+Status: the policy layer and the submission's `facts` block are **gone** (removed from the
+submission, the prompts, the gate and the reports). The submission is the rule id, the location, the
+evidence, the message and a suggestion; the rule file is the only thing that can block. Priorities,
+`--fail-on`, `--policy`, `policies/*.yaml` and the `score`/`policy` subcommands no longer exist, and
+the report artefact is `findings.json`. Parts of this document below still describe the policy layer
+as if it were present; read them as the history of how the rules replaced it.
 
 - `errwise exploration` exists (`src/exploration.rs`) and writes the artefact described below.
 - `errwise review --rules <file>` exists and gates by the rules (`src/rules.rs`). The file is
