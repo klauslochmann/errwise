@@ -139,9 +139,10 @@ question:
   scope). The model does not budget: it never counts bytes and never has to
   respect a ceiling.
 - **The packer turns groups into units.** [`units::plan`](repo-units.md) packs each
-  group to the budget — splitting a group too large for one unit, merging groups
-  small enough to share — so the budget, the partition and the oversized flag are
-  enforced by code, not by the model.
+  group to the budget — splitting a group too large for one unit, never merging
+  two groups — so the budget, the partition and the oversized flag are enforced
+  by code, not by the model. The grouping is the coherence boundary: a unit never
+  spans two groups.
 - **What is validated is the grouping**: every path either grouped or explicitly
   dropped, no invented path, and the dropped set is what the caller asked for
   (an `--include`d file is not silently skipped). A refusal is returned as the

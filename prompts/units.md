@@ -24,5 +24,5 @@ Two rules the harness enforces, so a plan that breaks them is refused:
 - never invent a path — copy the paths exactly as they appear in the tree.
 
 Do not count bytes and do not aim for a size: the harness splits a group that is
-too large and merges groups that are too small, so your job is coherence, not
-budget.
+too large, and it never merges two groups — every group you submit is reviewed on
+its own. Coherence is the whole job.
