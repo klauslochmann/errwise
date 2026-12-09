@@ -1005,7 +1005,11 @@ fn a_filtered_openrouter_request_is_retried_without_the_parameter_filter() {
     assert!(second.contains("\"require_parameters\":false"), "{second}");
     // The retry is a configuration change and says so — once, not once per
     // round, or a fifty-round run buries its own progress lines.
-    assert_eq!(stderr.matches("refused the parameter filter").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("refused the parameter filter").count(),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1512,12 +1516,14 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
     );
 
     let run_json = output_dir.path().join("run.json");
-    let record: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&run_json).unwrap_or_else(|e| {
-            panic!("no run.json ({e}):\n{}", String::from_utf8_lossy(&output.stderr))
-        }),
-    )
-    .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_json).unwrap_or_else(|e| {
+            panic!(
+                "no run.json ({e}):\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        }))
+        .unwrap();
     assert_eq!(
         record["provider_endpoint"]["insecure_tls"], true,
         "{record:#}"
