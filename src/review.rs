@@ -82,7 +82,7 @@ pub async fn one_shot(
 }
 
 /// Model rounds per review when the caller does not ask for another cap.
-pub const DEFAULT_MAX_STEPS: usize = 50;
+pub const DEFAULT_MAX_STEPS: usize = 1000;
 
 pub use multi::{
     DedupMode, DedupOptions, MultiReviewOptions, MultiReviewOutcome, MultiReviewer, MultiRunReport,

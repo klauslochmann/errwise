@@ -765,7 +765,7 @@ and cost are bounded, but a unit is not sealed: an error-handling verdict often
 depends on the caller, so `read` and `grep` are pointed at the repository root
 and reach the other files of the run. The reviewed unit stays the *reportable*
 scope — a finding has to sit on a line under review, a caller line can only be
-cited as further evidence. The round budget defaults to 50 (`--max-steps`) and is
+cited as further evidence. The round budget defaults to 1000 (`--max-steps`) and is
 the primary cost control, and every tool call is recorded per unit. When a
 submission validates, the turn ends.
 
