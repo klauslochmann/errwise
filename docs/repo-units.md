@@ -152,6 +152,24 @@ question:
   path either way. It is what makes the planner measurable: the floor is the
   baseline a planner has to beat.
 
+The planner exists: `src/planner.rs` renders the tree (`input`), checks a
+submission (`check`) and packs a checked grouping per group (`plan`);
+`prompts/units.md` is its system prompt (the one prompt without a scope suffix —
+grouping does not vary with the vocabulary), `schemas/units.schema.json` is its
+submit shape, and `providers::units_contract()` frames the call.
+`review::one_shot_checked` returns a refused submit as the tool's own result, so
+the model repairs a grouping the check cannot use in the same call. Run it
+without touching the CLI:
+
+```sh
+cargo run --quiet --example units_plan -- \
+  --repo <repo> --provider openrouter --model <id> --budget 65536 --files 8
+```
+Against a 68-file repository it planned 27 units, dropped 8 files (a lock file,
+two licence texts, two search-engine stubs, generated demo assets, a packaged
+archive) and flagged three files oversized; its first submit was refused and
+repaired, which is the check doing its job.
+
 The floor exists: `src/units.rs` is `plan(files, options) -> Vec<Unit>`, a pure
 partition of a file list (`path` + `bytes`) into budget-sized subsets, with no
 contents and no language. It never splits a file — one larger than the budget

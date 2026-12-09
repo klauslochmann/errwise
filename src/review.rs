@@ -45,6 +45,37 @@ pub async fn one_shot(
     parameters: serde_json::Value,
     max_steps: usize,
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    one_shot_checked(
+        provider,
+        system_prompt,
+        user_prompt,
+        tool_name,
+        description,
+        parameters,
+        |_arguments: &Value| Vec::new(),
+        max_steps,
+    )
+    .await
+}
+
+/// One call with one tool, whose submission the harness checks.
+///
+/// The difference from [`one_shot`] is the `check`: a submit it refuses is
+/// returned to the model as the tool's own result, so the model repairs it in
+/// the next round of the same call rather than the harness rejecting a
+/// payload the model never saw feedback on. A submission the check accepts is
+/// taken as the answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn one_shot_checked(
+    provider: &dyn crate::providers::ReviewProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    tool_name: &'static str,
+    description: &str,
+    parameters: serde_json::Value,
+    check: impl Fn(&Value) -> Vec<String> + Send + Sync + 'static,
+    max_steps: usize,
+) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
     let spec = json!({
         "type": "function",
         "function": {
@@ -53,8 +84,17 @@ pub async fn one_shot(
             "parameters": parameters,
         }
     });
-    let submit: agent::Submit = std::sync::Arc::new(|_arguments: &Value| {
-        Ok("accepted: the answer is recorded. Reply with one short line and stop.".to_string())
+    let submit: agent::Submit = std::sync::Arc::new(move |arguments: &Value| {
+        let errors = check(arguments);
+        if errors.is_empty() {
+            return Ok(format!(
+                "accepted: {tool_name} is recorded. Reply with one short line and stop."
+            ));
+        }
+        Err(format!(
+            "rejected. Fix exactly these problems and call {tool_name} again:\n{}",
+            errors.join("\n")
+        ))
     });
     let turn = agent::run_turn(agent::TurnRequest {
         provider,

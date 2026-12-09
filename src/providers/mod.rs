@@ -28,6 +28,10 @@ pub const CURATION_SCHEMA: &str = include_str!("../../schemas/rules.schema.json"
 pub const REFUTE_TOOL_NAME: &str = "submit_refutation";
 pub const REFUTE_SYSTEM_PROMPT: &str = include_str!("../../prompts/refute.md");
 pub const REFUTE_SCHEMA: &str = include_str!("../../schemas/refutation.schema.json");
+
+// The one prompt without a scope suffix: grouping a repository's files does not
+// vary with the error-handling/reliability vocabulary.
+pub const UNITS_SCHEMA: &str = include_str!("../../schemas/units.schema.json");
 /// The read-only tools of a review round. They are deliberately three separate
 /// tools with flat, required arguments: a model that
 /// has to fill a line range can be validated against a schema, while a free
@@ -554,6 +558,19 @@ pub fn dedup_contract() -> Result<ToolContract> {
         tool_name: DEDUP_TOOL_NAME,
         description: "Report one identity verdict per finding pair. Never assign severity.",
         parameters: schema_parameters(DEDUP_SCHEMA)?,
+    })
+}
+
+/// The contract of a unit-planning call: the model groups the files and names
+/// what to drop; the packer turns the groups into units.
+pub fn units_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: crate::planner::SYSTEM_PROMPT,
+        tool_name: crate::planner::TOOL_NAME,
+        description: "Submit the repository's files grouped into units, plus the files to leave \
+                      out. Every path exactly once, no invented path, a reason per drop. Never \
+                      assign severity.",
+        parameters: schema_parameters(UNITS_SCHEMA)?,
     })
 }
 
