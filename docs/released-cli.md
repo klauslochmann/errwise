@@ -592,7 +592,9 @@ unrefuted finding is one nobody tried to disprove:
 - `--refute off` disables it,
 - `--refute-model` uses a different (usually cheaper) model,
 - `--refute-max` caps the findings checked per run (default 50),
-- `--refute-steps` caps the rounds per finding.
+- `--refute-steps` caps the rounds per finding,
+- `--refute-parallel` sets how many counter-checks run at once (default 5; `1`
+  is sequential, which keeps a scripted provider in step).
 
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source
 revision, the prompt, the schema and the model: a verdict never survives a code

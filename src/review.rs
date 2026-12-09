@@ -1278,7 +1278,7 @@ impl<'a> Reviewer<'a> {
             if !dropped.is_empty() {
                 let mut kept = Vec::new();
                 for file in selected.drain(..) {
-                    if dropped.iter().any(|path| *path == file.path) {
+                    if dropped.contains(&file.path) {
                         skipped.push(SkippedFile {
                             path: file.path,
                             reason: "dropped by the unit planner".into(),

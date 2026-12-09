@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -31,6 +32,10 @@ use crate::validate::{evidence_errors, refutation_schema_errors};
 pub const DEFAULT_REFUTE_MAX: usize = 50;
 /// Rounds one refutation may spend before it gives up and keeps the block.
 pub const DEFAULT_REFUTE_STEPS: usize = 8;
+/// Counter-checks in flight at once. Each one is a bounded conversation of its
+/// own and none depends on another, so a report of many findings would
+/// otherwise spend the whole pass on round-trips it could overlap.
+pub const DEFAULT_REFUTE_PARALLEL: usize = 5;
 /// Whether the counter-check runs, and on what.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +56,7 @@ pub struct RefuteOptions {
     pub mode: RefuteMode,
     pub max: usize,
     pub steps: usize,
+    pub parallel: usize,
     pub cache_path: Option<PathBuf>,
 }
 
@@ -60,6 +66,7 @@ impl Default for RefuteOptions {
             mode: RefuteMode::Off,
             max: DEFAULT_REFUTE_MAX,
             steps: DEFAULT_REFUTE_STEPS,
+            parallel: DEFAULT_REFUTE_PARALLEL,
             cache_path: None,
         }
     }
@@ -192,11 +199,37 @@ pub async fn refute_findings(
     }))?;
 
     let total = summary.candidates;
+
+    // A candidate's verdict comes either from the cache (no model call, decided
+    // here and in order) or from a conversation of its own. The conversations
+    // are independent of each other, so up to `parallel` of them are in flight
+    // at once, the same way the units are; the fold below then runs in candidate
+    // order, so the report and the log do not depend on which one answered
+    // first.
+    struct Candidate {
+        position: usize,
+        index: usize,
+        finding: ScoredFinding,
+        key: String,
+        cached: Option<RefuteOutcome>,
+    }
+
+    let mut items: Vec<Candidate> = Vec::new();
     for (position, index) in candidates.into_iter().enumerate() {
         let finding = report.findings[index].clone();
         let finding_key = finding_key(&finding);
         let key = cache_key(&finding_key, revision, &prompt_sha, &schema_sha, &model);
-        let candidate = json!({
+        let cached = cache.get(&key).map(|hit| RefuteOutcome {
+            verdict: hit.verdict.clone(),
+            reason: hit.reason.clone(),
+            evidence: hit.evidence.clone(),
+            calls: 0,
+            usage: Vec::new(),
+            cacheable: true,
+            invalid_evidence: false,
+            from_cache: true,
+        });
+        log.append(&json!({
             "record": "candidate",
             "phase": "start",
             "index": position + 1,
@@ -206,30 +239,57 @@ pub async fn refute_findings(
             "line_start": finding.line_start,
             "line_end": finding.line_end,
             "elapsed_ms": started.elapsed().as_millis(),
+        }))?;
+        items.push(Candidate {
+            position,
+            index,
+            finding,
+            key,
+            cached,
         });
-        log.append(&candidate)?;
-        let candidate_started = Instant::now();
-        let outcome = if let Some(hit) = cache.get(&key) {
-            summary.cache_hits += 1;
-            RefuteOutcome {
-                verdict: hit.verdict.clone(),
-                reason: hit.reason.clone(),
-                evidence: hit.evidence.clone(),
-                calls: 0,
-                usage: Vec::new(),
-                cacheable: true,
-                invalid_evidence: false,
-                from_cache: true,
-            }
-        } else {
-            // In strict mode the counter-check sees exactly the files under
-            // review, the same scope the review itself had.
-            let scope = strict.then_some(files);
-            refute_one(&finding, repo_root, source, provider, scope, options.steps).await
-        };
+    }
+
+    let parallel = options.parallel.max(1);
+    let mut outcomes: Vec<(usize, RefuteOutcome, u128)> =
+        futures_util::stream::iter(items.iter().enumerate())
+            .map(|(slot, item)| async move {
+                let candidate_started = Instant::now();
+                let outcome = match &item.cached {
+                    Some(hit) => hit.clone(),
+                    None => {
+                        // In strict mode the counter-check sees exactly the files
+                        // under review, the same scope the review itself had.
+                        let scope = strict.then_some(files);
+                        refute_one(
+                            &item.finding,
+                            repo_root,
+                            source,
+                            provider,
+                            scope,
+                            options.steps,
+                        )
+                        .await
+                    }
+                };
+                (slot, outcome, candidate_started.elapsed().as_millis())
+            })
+            .buffer_unordered(parallel)
+            .collect()
+            .await;
+    outcomes.sort_by_key(|(slot, _, _)| *slot);
+
+    for (slot, outcome, duration_ms) in outcomes {
+        let item = &items[slot];
+        let position = item.position;
+        let index = item.index;
+        let finding = item.finding.clone();
+        let key = item.key.clone();
 
         summary.calls += outcome.calls;
         summary.usage.extend(outcome.usage.iter().cloned());
+        if outcome.from_cache {
+            summary.cache_hits += 1;
+        }
         if outcome.invalid_evidence {
             summary.invalid_evidence += 1;
         }
@@ -280,7 +340,7 @@ pub async fn refute_findings(
             "invalid_evidence": outcome.invalid_evidence,
             "cache": outcome.from_cache,
             "calls": outcome.calls,
-            "duration_ms": candidate_started.elapsed().as_millis(),
+            "duration_ms": duration_ms,
             "elapsed_ms": started.elapsed().as_millis(),
             "usage": outcome.usage,
             "model": model,
@@ -305,6 +365,7 @@ pub async fn refute_findings(
     Ok(summary)
 }
 
+#[derive(Clone)]
 struct RefuteOutcome {
     verdict: String,
     reason: String,
@@ -317,7 +378,6 @@ struct RefuteOutcome {
     /// The verdict came from the cache; no model call was made for it.
     from_cache: bool,
 }
-
 impl RefuteOutcome {
     fn unsure(reason: String, calls: usize, usage: Vec<Value>) -> Self {
         Self {
@@ -802,6 +862,81 @@ mod tests {
         )
     }
 
+    /// Two findings on the same file, both candidates for the counter-check.
+    fn two_findings_report() -> ScoredReport {
+        let input: ReviewInput = serde_json::from_value(json!({"findings": [
+            {
+                "rule_id": "er-r01",
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "confidence": 0.9
+            },
+            {
+                "rule_id": "er-r02",
+                "path": "payment.py",
+                "line_start": 18,
+                "line_end": 19,
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "message": "the same failure is swallowed again",
+                "suggestion": null,
+                "confidence": 0.8
+            }
+        ]}))
+        .unwrap();
+        ScoredReport::unscored(&input.findings)
+    }
+
+    /// Two candidates with two counter-checks in flight, and every verdict
+    /// recorded: the fold runs in candidate order, whatever order the two
+    /// conversations happened to finish in.
+    #[tokio::test]
+    async fn two_candidates_are_checked_at_once() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(verdict_round(
+                "stands",
+                json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
+            )),
+            Ok(read_round()),
+            Ok(verdict_round(
+                "stands",
+                json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
+            )),
+        ]);
+        let mut report = two_findings_report();
+        let repo = repo_with_payment();
+        let source = crate::source::WorktreeSource::new(repo.path());
+        let profile = crate::scope::ReviewScope::default().profile();
+        let output = tempfile::tempdir().unwrap();
+        let summary = refute_findings(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::All,
+                parallel: 2,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            repo.path(),
+            &source,
+            &["payment.py".to_string()],
+            false,
+            "rev",
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.candidates, 2);
+        // Both were checked, and both verdicts landed on a finding.
+        assert!(report.findings.iter().all(|f| f.refutation.is_some()));
+        assert_eq!(summary.stands + summary.refuted + summary.unsure, 2);
+    }
+
     fn verdict_round(verdict: &str, evidence: Value) -> Completion {
         refute_completion(
             "submit_refutation",
@@ -823,6 +958,9 @@ mod tests {
             report,
             &RefuteOptions {
                 mode,
+                // One at a time: the scripted provider answers a fixed sequence
+                // of rounds, so concurrent counter-checks would interleave them.
+                parallel: 1,
                 ..RefuteOptions::default()
             },
             &profile,
@@ -946,6 +1084,7 @@ mod tests {
             &mut report,
             &RefuteOptions {
                 mode: RefuteMode::All,
+                parallel: 1,
                 ..RefuteOptions::default()
             },
             &profile,
@@ -985,6 +1124,7 @@ mod tests {
             &mut report,
             &RefuteOptions {
                 mode: RefuteMode::Blocking,
+                parallel: 1,
                 ..RefuteOptions::default()
             },
             &profile,
@@ -1077,6 +1217,7 @@ mod tests {
         let source = crate::source::WorktreeSource::new(repo.path());
         let options = RefuteOptions {
             mode: RefuteMode::Blocking,
+            parallel: 1,
             cache_path: Some(cache.clone()),
             ..RefuteOptions::default()
         };

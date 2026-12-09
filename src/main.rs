@@ -297,6 +297,10 @@ struct ReviewCommon {
     /// Model rounds one counter-check may use.
     #[arg(long, default_value_t = errwise::review::refute::DEFAULT_REFUTE_STEPS)]
     refute_steps: usize,
+    /// Counter-checks in flight at once. `1` runs them one after the other,
+    /// which keeps the log and any scripted provider in step.
+    #[arg(long, default_value_t = errwise::review::refute::DEFAULT_REFUTE_PARALLEL)]
+    refute_parallel: usize,
     /// Verdict cache reused across invocations. Defaults to <output>/refute-cache.jsonl.
     #[arg(long)]
     refute_cache: Option<PathBuf>,
@@ -522,6 +526,7 @@ fn pipeline_options(
             mode: common.refute,
             max: common.refute_max,
             steps: common.refute_steps,
+            parallel: common.refute_parallel,
             cache_path: common.refute_cache.clone(),
         },
         units: unit_plan(common),
@@ -807,6 +812,7 @@ async fn run(cli: Cli) -> Result<i32> {
                         mode: args.common.refute,
                         max: args.common.refute_max,
                         steps: args.common.refute_steps,
+                        parallel: args.common.refute_parallel,
                         cache_path: args.common.refute_cache.clone(),
                     },
                     units: unit_plan(&args.common),
