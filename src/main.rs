@@ -821,31 +821,33 @@ async fn run(cli: Cli) -> Result<i32> {
             // an exploration is raw material for curation, never a build
             // decision, so nothing here builds a gate.
             let options = errwise::exploration::ExploreOptions {
-                repo: args.common.repo.clone(),
-                mode: review_mode,
-                scope: Some(args.common.scope),
-                extend_prompt: args.common.extend_prompt.clone(),
-                policy_path: args.common.policy.clone(),
-                output_dir: args.output.clone(),
-                include: args.common.include.clone(),
-                exclude: args.common.exclude.clone(),
-                max_file_bytes: args.common.max_file_bytes,
-                context_lines: args.common.context_lines,
-                max_steps: args.common.max_steps,
-                strict: args.common.strict,
-                sampling,
+                kernel: errwise::review::KernelOptions {
+                    repo: args.common.repo.clone(),
+                    mode: review_mode,
+                    scope: Some(args.common.scope),
+                    extend_prompt: args.common.extend_prompt.clone(),
+                    policy_path: args.common.policy.clone(),
+                    output_dir: args.output.clone(),
+                    include: args.common.include.clone(),
+                    exclude: args.common.exclude.clone(),
+                    max_file_bytes: args.common.max_file_bytes,
+                    context_lines: args.common.context_lines,
+                    strict: args.common.strict,
+                    sampling,
+                    max_steps: args.common.max_steps,
+                    refute: errwise::review::RefuteOptions {
+                        mode: args.common.refute,
+                        max: args.common.refute_max,
+                        steps: args.common.refute_steps,
+                        cache_path: args.common.refute_cache.clone(),
+                    },
+                },
                 runs: args.common.runs,
                 dedup: DedupOptions {
                     mode: args.common.dedup,
                     window: args.common.dedup_window,
                     batch: args.common.dedup_batch,
                     cache_path: args.common.dedup_cache.clone(),
-                },
-                refute: errwise::review::RefuteOptions {
-                    mode: args.common.refute,
-                    max: args.common.refute_max,
-                    steps: args.common.refute_steps,
-                    cache_path: args.common.refute_cache.clone(),
                 },
             };
             let outcome = errwise::exploration::run(

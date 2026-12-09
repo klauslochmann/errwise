@@ -17,15 +17,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ScoredFinding, ScoredReport};
-use crate::providers::{ReviewProvider, SamplingOptions};
-use crate::review::multi::DedupOptions;
-use crate::review::multi::MultiRunReport;
+use crate::providers::ReviewProvider;
+use crate::review::multi::{DedupOptions, MultiRunReport};
 use crate::review::ReviewOutcome;
-use crate::review::{
-    default_excludes, ArtefactMode, MultiReviewOptions, MultiReviewer, RefuteOptions, ReviewMode,
-    ReviewOptions,
-};
-use crate::scope::ReviewScope;
+use crate::review::{default_excludes, KernelOptions, MultiReviewer};
 
 /// Version of the `exploration.json` schema.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -35,24 +30,12 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// instead of carrying fields it would always leave empty.
 #[derive(Debug, Clone)]
 pub struct ExploreOptions {
-    pub repo: PathBuf,
-    pub mode: ReviewMode,
-    pub scope: Option<ReviewScope>,
-    pub extend_prompt: Option<PathBuf>,
-    pub policy_path: Option<PathBuf>,
-    /// Where `exploration.json` goes. The pipeline's own record goes under
+    /// What the shared kernel needs. Its `output_dir` is where
+    /// `exploration.json` goes; the pipeline's own record goes under
     /// `<output_dir>/diagnosis`.
-    pub output_dir: PathBuf,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub max_file_bytes: usize,
-    pub context_lines: usize,
-    pub max_steps: usize,
-    pub strict: bool,
-    pub sampling: SamplingOptions,
+    pub kernel: KernelOptions,
     pub runs: usize,
     pub dedup: DedupOptions,
-    pub refute: RefuteOptions,
 }
 
 /// What an exploration run produced: where the artefact is, and the counts a
@@ -79,40 +62,14 @@ pub async fn run(
     refute_provider: Option<&dyn ReviewProvider>,
     options: &ExploreOptions,
 ) -> Result<ExploreOutcome> {
-    let exclude = if options.exclude.is_empty() {
-        default_excludes()
-    } else {
-        options.exclude.clone()
-    };
-    // The review's options are the pipeline's own record here: no rules, no
-    // gate, no baseline, and no scoring. The diagnosis artefacts land under
-    // `<output_dir>/diagnosis` so `exploration.json` stands alone next to them.
-    let review = ReviewOptions {
-        repo: options.repo.clone(),
-        mode: options.mode.clone(),
-        scope: options.scope,
-        extend_prompt: options.extend_prompt.clone(),
-        policy_path: options.policy_path.clone(),
-        output_dir: options.output_dir.join("diagnosis"),
-        artefacts: ArtefactMode::Diagnosis,
-        rules: None,
-        baseline_path: None,
-        include: options.include.clone(),
-        exclude,
-        max_file_bytes: options.max_file_bytes,
-        context_lines: options.context_lines,
-        fail_on: Vec::new(),
-        baseline_aware: false,
-        strict: options.strict,
-        sampling: options.sampling.clone(),
-        max_steps: options.max_steps,
-        refute: options.refute.clone(),
-    };
-    let multi_options = MultiReviewOptions {
-        review,
-        runs: options.runs.max(1),
-        dedup: options.dedup.clone(),
-    };
+    // The pipeline's own record goes to a subdirectory, so `exploration.json`
+    // stands alone next to it.
+    let mut kernel = options.kernel.clone();
+    if kernel.exclude.is_empty() {
+        kernel.exclude = default_excludes();
+    }
+    kernel.output_dir = options.kernel.output_dir.join("diagnosis");
+
     let mut reviewer = MultiReviewer::new(provider);
     if let Some(dedup_provider) = dedup_provider {
         reviewer = reviewer.with_dedup_provider(dedup_provider);
@@ -120,10 +77,12 @@ pub async fn run(
     if let Some(refute_provider) = refute_provider {
         reviewer = reviewer.with_refute_provider(refute_provider);
     }
-    let outcome = reviewer.run_unscored(&multi_options).await?;
+    let outcome = reviewer
+        .run_unscored(&kernel, &options.dedup, options.runs.max(1))
+        .await?;
 
     let document = ExplorationDocument::from_outcome(&outcome.report, &outcome.runs, &outcome.run);
-    let path = document.write(&options.output_dir)?;
+    let path = document.write(&options.kernel.output_dir)?;
 
     Ok(ExploreOutcome {
         path,

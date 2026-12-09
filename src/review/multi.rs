@@ -233,8 +233,18 @@ impl<'a> MultiReviewer<'a> {
 
     /// The same union without the policy: no priority, no gate. The
     /// exploration's entry point on the shared driver.
-    pub async fn run_unscored(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
-        self.run_with(options, false).await
+    pub async fn run_unscored(
+        &self,
+        kernel: &crate::review::KernelOptions,
+        dedup: &DedupOptions,
+        runs: usize,
+    ) -> Result<MultiReviewOutcome> {
+        let options = MultiReviewOptions {
+            review: kernel.without_gate(),
+            runs,
+            dedup: dedup.clone(),
+        };
+        self.run_with(&options, false).await
     }
 
     async fn run_with(
@@ -266,13 +276,9 @@ impl<'a> MultiReviewer<'a> {
                 started,
             )?;
             eprintln!("errwise: run {index}/{runs} started");
-            let run = if score {
-                Reviewer::new(self.provider).run(&run_options).await
-            } else {
-                Reviewer::new(self.provider)
-                    .run_unscored(&run_options)
-                    .await
-            };
+            let run = Reviewer::new(self.provider)
+                .run_with(&run_options, score)
+                .await;
             match run {
                 Ok(outcome) => {
                     let counts = outcome.report.counts();

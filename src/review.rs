@@ -111,6 +111,61 @@ impl ArtefactMode {
     }
 }
 
+/// The configuration the shared kernel needs: where the tree is, what to
+/// select, how to run a turn, and where to write. No decision — no rules, no
+/// gate, no baseline, no artefact mode. The exploration passes one of these to
+/// the driver; the review keeps the same settings and adds the gate beside them.
+#[derive(Debug, Clone)]
+pub struct KernelOptions {
+    pub repo: PathBuf,
+    pub mode: ReviewMode,
+    /// Which prompt/schema/policy profile this run uses. `None` means the
+    /// stable default (`error-handling`); `Some` is an explicit user choice.
+    pub scope: Option<ReviewScope>,
+    pub extend_prompt: Option<PathBuf>,
+    pub policy_path: Option<PathBuf>,
+    pub output_dir: PathBuf,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub max_file_bytes: usize,
+    pub context_lines: usize,
+    /// Confine the read-only tools to the files under review. Off by default;
+    /// on, a `read` outside the listed files is refused.
+    pub strict: bool,
+    pub sampling: SamplingOptions,
+    pub max_steps: usize,
+    /// The adversarial counter-check the run applies to its findings.
+    pub refute: RefuteOptions,
+}
+
+impl KernelOptions {
+    /// These settings as the driver's `ReviewOptions`, with no decision
+    /// attached: no rules, no gate, no baseline, and the diagnosis artefact.
+    pub fn without_gate(&self) -> ReviewOptions {
+        ReviewOptions {
+            repo: self.repo.clone(),
+            mode: self.mode.clone(),
+            scope: self.scope,
+            extend_prompt: self.extend_prompt.clone(),
+            policy_path: self.policy_path.clone(),
+            output_dir: self.output_dir.clone(),
+            include: self.include.clone(),
+            exclude: self.exclude.clone(),
+            max_file_bytes: self.max_file_bytes,
+            context_lines: self.context_lines,
+            strict: self.strict,
+            sampling: self.sampling.clone(),
+            max_steps: self.max_steps,
+            refute: self.refute.clone(),
+            artefacts: ArtefactMode::Diagnosis,
+            rules: None,
+            baseline_path: None,
+            fail_on: Vec::new(),
+            baseline_aware: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub repo: PathBuf,
@@ -701,11 +756,15 @@ impl<'a> Reviewer<'a> {
     /// The same run without the policy: the findings are recorded as they were
     /// reported — no priority, no gate, nothing the policy would have added.
     /// The exploration's entry point on the shared driver.
-    pub async fn run_unscored(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
-        self.run_with(options, false).await
+    pub async fn run_unscored(&self, kernel: &KernelOptions) -> Result<ReviewOutcome> {
+        self.run_with(&kernel.without_gate(), false).await
     }
 
-    async fn run_with(&self, options: &ReviewOptions, score: bool) -> Result<ReviewOutcome> {
+    pub(crate) async fn run_with(
+        &self,
+        options: &ReviewOptions,
+        score: bool,
+    ) -> Result<ReviewOutcome> {
         let started = Instant::now();
         let started_wall = std::time::SystemTime::now();
         std::fs::create_dir_all(&options.output_dir)
