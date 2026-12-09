@@ -589,6 +589,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         exclude: default_excludes(),
         max_file_bytes: options.max_file_bytes,
         context_lines: 30,
+        strict: false,
         fail_on: parse_fail_on("P0,P1")?,
         baseline_aware: false,
         sampling,

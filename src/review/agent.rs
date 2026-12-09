@@ -102,6 +102,11 @@ pub(super) struct TurnRequest<'a> {
     /// at all: a one-shot call — an adjudication, a curation — has nothing to
     /// look at, and the prompt carries everything it needs.
     pub root: Option<&'a Path>,
+    /// The exact files the read-only tools may look at, relative to `root`. A
+    /// non-empty list turns the run strict: a `read` of anything else is
+    /// refused, `grep` searches only these files, and `list` shows only them.
+    /// `None` (or an empty list) leaves the whole root reachable.
+    pub files: Option<&'a [String]>,
     pub tool_name: &'static str,
     pub spec: Value,
     pub submit: Submit,
@@ -112,8 +117,9 @@ pub(super) struct TurnRequest<'a> {
     pub trace: Option<&'a Path>,
 }
 
-/// Run one agent turn: Thegan's loop, Thegan's read-only `read` and `grep` when
-/// a root is given, and one submission tool the caller owns.
+/// Run one agent turn: Thegan's loop, Thegan's read-only `read`, `grep` and
+/// `list` when a root is given, and one submission tool the caller owns. A
+/// `files` list confines those three to exactly the named files.
 ///
 /// Everything else in Thegan's registry is switched off by the filter, `bash`
 /// included, so the model can neither write nor run a command. The submission
@@ -126,6 +132,7 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
         system_prompt,
         user_prompt,
         root,
+        files,
         tool_name,
         spec,
         submit,
@@ -162,13 +169,20 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     let handler_inspected = inspected.clone();
     let handler_rejections = rejections.clone();
     let handler_errors = last_errors.clone();
-    // With a root the model gets Thegan's read-only registry: `read` and `grep`,
-    // both confined to that root — an absolute path, a `..` climb or a symlink
-    // that leaves it is refused. Without a root there is nothing to inspect, so
-    // the model is offered the submission tool and nothing else.
+    // With a root the model gets Thegan's read-only registry: `read`, `grep`
+    // and `list`, all confined to that root — an absolute path, a `..` climb or
+    // a symlink that leaves it is refused — and, when a file list is given, to
+    // exactly those files. Without a root there is nothing to inspect, so the
+    // model is offered the submission tool and nothing else.
     let registry = match root {
         Some(root) => ToolRegistry::read_only(root.to_path_buf()),
         None => ToolRegistry::new(std::env::temp_dir()),
+    };
+    // A file list narrows the read-only tools to exactly those files. An empty
+    // list is no list: it would leave nothing to read.
+    let registry = match files {
+        Some(files) if !files.is_empty() => registry.with_files(files.iter()),
+        _ => registry,
     };
     let allowed: Vec<String> = match root {
         Some(_) => ALLOWED_TOOLS
@@ -322,11 +336,13 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
 }
 
 /// One review, one turn, on Thegan's loop.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn submit_inventory(
     provider: &dyn ReviewProvider,
     inventory: &Inventory,
     repo_root: &Path,
     diff_scope: Option<&DiffScope>,
+    files: Option<&[String]>,
     max_steps: usize,
     trace: Option<&Path>,
     prompt: &ReviewPrompt,
@@ -390,6 +406,7 @@ pub(super) async fn submit_inventory(
         system_prompt: &prompt.text,
         user_prompt: &inventory.inventory,
         root: Some(repo_root),
+        files,
         tool_name: TOOL_NAME,
         spec,
         submit,

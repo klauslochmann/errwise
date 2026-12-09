@@ -119,7 +119,8 @@ pub async fn refute_blocking(
     _profile: &ReviewProfile,
     repo_root: &Path,
     source: &dyn Source,
-    _files: &[String],
+    files: &[String],
+    strict: bool,
     revision: &str,
     fail_on: &[Priority],
     baseline_aware: bool,
@@ -207,7 +208,10 @@ pub async fn refute_blocking(
                 from_cache: true,
             }
         } else {
-            refute_one(&finding, repo_root, source, provider, options.steps).await
+            // In strict mode the counter-check sees exactly the files under
+            // review, the same scope the review itself had.
+            let scope = strict.then_some(files);
+            refute_one(&finding, repo_root, source, provider, scope, options.steps).await
         };
 
         summary.calls += outcome.calls;
@@ -329,6 +333,7 @@ async fn refute_one(
     repo_root: &Path,
     source: &dyn Source,
     provider: &dyn ReviewProvider,
+    files: Option<&[String]>,
     steps: usize,
 ) -> RefuteOutcome {
     let contract = match crate::providers::refutation_contract() {
@@ -371,6 +376,7 @@ async fn refute_one(
         system_prompt: contract.system_prompt,
         user_prompt: &refutation_prompt(finding),
         root: Some(repo_root),
+        files,
         tool_name: contract.tool_name,
         spec,
         submit,
@@ -817,6 +823,7 @@ mod tests {
             repo.path(),
             &source,
             &["payment.py".to_string()],
+            false,
             revision,
             &[Priority::P0, Priority::P1],
             false,
@@ -995,6 +1002,7 @@ mod tests {
             repo.path(),
             &source,
             &["payment.py".to_string()],
+            false,
             "rev-1",
             &[Priority::P0, Priority::P1],
             false,
@@ -1017,6 +1025,7 @@ mod tests {
             repo.path(),
             &source,
             &["payment.py".to_string()],
+            false,
             "rev-1",
             &[Priority::P0, Priority::P1],
             false,
@@ -1042,6 +1051,7 @@ mod tests {
             repo.path(),
             &source,
             &["payment.py".to_string()],
+            false,
             "rev-2",
             &[Priority::P0, Priority::P1],
             false,

@@ -303,6 +303,13 @@ struct ReviewCommon {
     /// submits; this is the primary cost control.
     #[arg(long, env = "ERRWISE_MAX_STEPS", default_value_t = errwise::review::DEFAULT_MAX_STEPS)]
     max_steps: usize,
+    /// Confine the review's read-only tools to the files under review. Without
+    /// it the model may `read`, `grep` and `list` anything under the repo root —
+    /// which is how it finds the callers of a function. With it the file list is
+    /// the whole scope: a `read` of anything else is refused, `grep` searches
+    /// only the listed files, and `list` shows only them.
+    #[arg(long, default_value_t = false)]
+    strict: bool,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -547,6 +554,7 @@ fn pipeline_options(
         exclude,
         max_file_bytes: common.max_file_bytes,
         context_lines: common.context_lines,
+        strict: common.strict,
         fail_on,
         baseline_aware,
         sampling,

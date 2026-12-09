@@ -62,6 +62,7 @@ pub async fn one_shot(
         system_prompt,
         user_prompt,
         root: None,
+        files: None,
         tool_name,
         spec,
         submit,
@@ -132,6 +133,12 @@ pub struct ReviewOptions {
     pub exclude: Vec<String>,
     pub max_file_bytes: usize,
     pub context_lines: usize,
+    /// Confine the review's read-only tools to the files under review. Off by
+    /// default: the model may `read`/`grep`/`list` anything under the repo root,
+    /// which is how it finds the callers of a function. On, the file list is the
+    /// scope: a `read` of anything else is refused, `grep` searches only the
+    /// listed files, and `list` shows only them.
+    pub strict: bool,
     pub fail_on: Vec<Priority>,
     pub baseline_aware: bool,
     /// Sampling and routing controls; recorded so a run can be repeated exactly.
@@ -764,6 +771,7 @@ impl<'a> Reviewer<'a> {
                     &inventory,
                     workspace.root(),
                     diff_scope.as_ref(),
+                    options.strict.then_some(readable_paths.as_slice()),
                     options,
                     &prompt,
                 )
@@ -996,6 +1004,7 @@ impl<'a> Reviewer<'a> {
             workspace.root(),
             source.as_ref(),
             &readable_paths,
+            options.strict,
             &revision,
             &options.fail_on,
             options.baseline_aware,
@@ -1127,6 +1136,7 @@ impl<'a> Reviewer<'a> {
         inventory: &Inventory,
         repo_root: &Path,
         diff_scope: Option<&DiffScope>,
+        files: Option<&[String]>,
         options: &ReviewOptions,
         prompt: &ReviewPrompt,
     ) -> std::result::Result<ReviewSuccess, Box<ReviewFailure>> {
@@ -1136,6 +1146,7 @@ impl<'a> Reviewer<'a> {
             inventory,
             repo_root,
             diff_scope,
+            files,
             options.max_steps,
             Some(&trace),
             prompt,
@@ -1824,6 +1835,7 @@ mod tests {
             exclude: default_excludes(),
             max_file_bytes: 200_000,
             context_lines: 30,
+            strict: false,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
@@ -2320,6 +2332,7 @@ mod tests {
             exclude: default_excludes(),
             max_file_bytes: 200_000,
             context_lines: 30,
+            strict: false,
             fail_on: vec![Priority::P0, Priority::P1],
             baseline_aware: false,
             sampling: SamplingOptions::default(),
