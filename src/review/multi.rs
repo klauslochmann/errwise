@@ -288,6 +288,11 @@ impl<'a> MultiReviewer<'a> {
             let run_dir = output.join(format!("run-{index}"));
             let mut run_options = options.review.clone();
             run_options.output_dir = run_dir.clone();
+            // The counter-check runs once, on the union, after the agreement
+            // gate. An inner run must not run it too: its verdicts are not the
+            // ones the gate reads, and the union pass would redo the whole check
+            // (the caches are keyed per output directory, so nothing is reused).
+            run_options.refute.mode = super::refute::RefuteMode::Off;
             write_progress(
                 options,
                 &output,
@@ -1770,6 +1775,12 @@ mod tests {
     struct ScriptedProvider {
         review: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
         verdicts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        /// Verdicts for the counter-check, one per finding. Empty unless a test
+        /// asked for them: the pass is off by default in the library.
+        refutations: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+        /// Whether the counter-check's reading round has been answered. The pass
+        /// reads before its verdict is accepted.
+        refutation_read: std::sync::Arc<std::sync::Mutex<bool>>,
         prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         dedup_prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -1779,9 +1790,19 @@ mod tests {
             Self {
                 review: std::sync::Arc::new(std::sync::Mutex::new(review.into())),
                 verdicts: std::sync::Arc::new(std::sync::Mutex::new(verdicts.into())),
+                refutations: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                refutation_read: std::sync::Arc::new(std::sync::Mutex::new(false)),
                 prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 dedup_prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
+        }
+
+        /// Script the counter-check's verdicts, one per finding.
+        fn with_refutations(mut self, refutations: Vec<Value>) -> Self {
+            self.refutations = std::sync::Arc::new(std::sync::Mutex::new(refutations.into()));
+            self
         }
     }
 
@@ -1852,6 +1873,19 @@ mod tests {
         }
     }
 
+    /// One counter-check verdict, in the shape the refutation tool expects.
+    fn refutation_completion(payload: Value) -> Completion {
+        Completion {
+            payload: payload.clone(),
+            usage: Some(json!({"total_tokens": 5})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [
+                {"id": "call_refute", "type": "function", "function": {"name": "submit_refutation", "arguments": payload.to_string()}}
+            ]}}]}),
+        }
+    }
+
     /// The scripted provider as Thegan's transport.
     impl thegan::agent::Transport for ScriptedProvider {
         fn label(&self) -> &'static str {
@@ -1898,6 +1932,9 @@ mod tests {
             let adjudication = tools
                 .iter()
                 .any(|tool| tool["function"]["name"].as_str() == Some("submit_verdicts"));
+            let refutation = tools
+                .iter()
+                .any(|tool| tool["function"]["name"].as_str() == Some("submit_refutation"));
             let completion = if adjudication {
                 self.dedup_prompts.lock().unwrap().push(String::new());
                 let payload = self
@@ -1907,6 +1944,22 @@ mod tests {
                     .pop_front()
                     .expect("scripted dedup provider ran out of responses");
                 verdict_completion(payload)
+            } else if refutation {
+                // A counter-check reads before its verdict is accepted, so the
+                // first round of the turn is a read.
+                let mut read = self.refutation_read.lock().unwrap();
+                if !*read {
+                    *read = true;
+                    read_round("payment.py", 1, 100_000)
+                } else {
+                    let payload = self
+                        .refutations
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("scripted refutation provider ran out of responses");
+                    refutation_completion(payload)
+                }
             } else {
                 let as_values: Vec<Value> = incoming
                     .iter()
@@ -2150,6 +2203,51 @@ mod tests {
             outcome.run.environment.max_steps,
             crate::review::DEFAULT_MAX_STEPS
         );
+    }
+
+    /// The counter-check is the union's, once. An inner run must not run it: its
+    /// verdicts are not the ones the gate reads, and the union pass would redo
+    /// the whole check.
+    #[tokio::test]
+    async fn an_inner_run_does_not_run_the_counter_check() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(17, 19, "commit failure is swallowed"),
+            ],
+            vec![],
+        )
+        .with_refutations(vec![
+            json!({"verdict": "stands", "reason": "the caller checks it"}),
+        ]);
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        options.review.refute.mode = crate::review::RefuteMode::All;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        // Neither inner run carries a counter-check, in memory or on disk.
+        for (index, run) in outcome.runs.iter().enumerate() {
+            assert!(
+                run.run.refutation.is_off(),
+                "run {} must not run the counter-check",
+                index + 1
+            );
+            let record: Value = serde_json::from_str(
+                &std::fs::read_to_string(output.path().join(format!("run-{}/run.json", index + 1)))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                record.get("refutation").is_none(),
+                "run-{} must not record a counter-check",
+                index + 1
+            );
+        }
+        // The union runs it, once, on the merged finding.
+        assert_eq!(outcome.run.refutation.mode, "all");
+        assert_eq!(outcome.run.refutation.candidates, 1);
+        assert_eq!(outcome.run.refutation.errors, 0);
     }
 
     #[tokio::test]
