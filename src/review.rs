@@ -527,6 +527,9 @@ struct ReviewSuccess {
     payload: Value,
     repaired: bool,
     protocol_retries: usize,
+    /// How many times the model was nudged to submit because it ended its turn
+    /// without calling the submission tool.
+    nudges: usize,
     attempts: Vec<ModelAttempt>,
     usage: Vec<Value>,
     models: Vec<String>,
@@ -1002,6 +1005,13 @@ impl<'a> Reviewer<'a> {
                 Ok(success) => {
                     if success.repaired {
                         repair_attempts += 1;
+                    }
+                    if success.nudges > 0 {
+                        warnings.push(format!(
+                            "nudged the model {} time(s) to submit: it ended its turn without \
+                             calling the submission tool",
+                            success.nudges
+                        ));
                     }
                     protocol_retries += success.protocol_retries;
                     write_artifacts(&artifact_dir, inventory, "ok", &mut attempts, None, &[])?;

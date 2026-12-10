@@ -2356,3 +2356,70 @@ fn curate_refuses_a_run_record() {
     assert!(stderr.contains("run record"), "{stderr}");
     assert!(stderr.contains("findings.json"), "{stderr}");
 }
+
+/// A round where the model answers with prose and calls no tool: the turn ends
+/// without a submission, which is exactly the case a nudge exists for.
+fn text_round() -> String {
+    serde_json::json!({
+        "id": "gen-test",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "I have read the payment code."}
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })
+    .to_string()
+}
+
+#[test]
+fn a_turn_that_stops_without_submitting_is_nudged() {
+    // Round 1 is prose with no tool call, so the turn would end without a
+    // submission. The nudge follows; the model then reads and submits. Without
+    // it the run would fail with "the model never called submit_findings".
+    let (url, _requests, _handle) = mock_server(vec![text_round(), read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--runs",
+            "1",
+            "--refute",
+            "off",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // One finding and no rules, so every finding blocks: exit 1.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("nudging it"), "stderr:\n{stderr}");
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    let warnings = run["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("nudged the model")),
+        "warnings: {warnings:?}"
+    );
+}
