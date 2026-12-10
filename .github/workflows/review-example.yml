@@ -3,7 +3,7 @@ name: Errwise review
 # An example: run the Errwise action and gate on its exit code.
 #
 # Copy this into your own repository and pin `uses:` to a tag, for example
-# `klauslochmann/errwise@v0.4.2`; this repository tracks `master` so the
+# `klauslochmann/errwise@v0.4.3`; this repository tracks `master` so the
 # workflow always exercises the action as it is on the default branch.
 #
 # It is not wired to pull requests on purpose: this repository has no provider

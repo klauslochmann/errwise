@@ -1883,6 +1883,54 @@ fn the_counter_check_can_clear_a_blocking_finding() {
     assert!(output_dir.path().join("refutation.jsonl").is_file());
 }
 
+/// A filter that matches nothing is a configuration outcome, not a failure: the
+/// run says so and exits 0 without spending a model call.
+#[test]
+fn a_filter_that_matches_nothing_warns_and_exits_0() {
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "*.does-not-match",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+            "--runs",
+            "1",
+        ])
+        // A dead endpoint: any model call would fail, so exit 0 proves none ran.
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("nothing to review"), "{stderr}");
+
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(run["reviewed_files"], 0, "{run:#}");
+    assert_eq!(run["exit_code"], 0);
+    assert!(
+        run["warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("nothing to review")),
+        "{run:#}"
+    );
+}
+
 /// A counter-check that never answers is a technical failure: the run exits 2,
 /// not 0 (the finding would otherwise stop blocking) and not 1 (nothing was
 /// refuted). The failure has to be visible rather than silently drop the block.
