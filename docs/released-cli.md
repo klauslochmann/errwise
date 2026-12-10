@@ -8,12 +8,12 @@ This is the manual for the released tool: `errwise review`, `validate`,
 > policy, a submission that carried eight `facts`, and a `score` subcommand that
 > re-ran that policy offline. All of them were removed: the model now reports a
 > rule id, a location, evidence and a message, and the project's rule file decides
-> what blocks. A run given no `--rules` can block nothing. Where this manual still
+> what blocks. A run given no `--rules` blocks every finding it reports. Where this manual still
 > narrates the policy era — the priority example, the fact list, the `P0`/`P1`
 > rule tables — read it as history.
 
 The direction this repository is moving in — three commands, a rule file, and a
-gate that needs a literal anchor — is in [rule-lifecycle.md](rule-lifecycle.md),
+gate whose default is blocking — is in [rule-lifecycle.md](rule-lifecycle.md),
 summarised at the top of the [README](../README.md). Where the two disagree, this
 file describes what the released binary does.
 
@@ -51,16 +51,16 @@ R1 · payment.py:17–19
 A failed ledger commit is swallowed; the caller receives success and a missing
 transaction goes unnoticed.
 
-- Rule: `R1` · blocking · anchor matched
+- Rule: `R1` · blocking
 - Evidence: `payment.py:19` — `pass`
 - Suggestion: Roll back and return a failure, or propagate the commit exception.
 ```
 
 The model's job is the rule the finding is an instance of, the location, the
 verbatim evidence and the message — never a severity. The finding blocks because
-the project's rule file marks `R1` blocking and its idiom `pass` occurs literally
-on the cited line; the exit code is `1`. A run given no rule file reports the same
-finding and exits `0`.
+the project's rule file marks `R1` blocking; the exit code is `1`. Blocking is the
+default, so a run given no rule file reports the same finding and also exits `1` —
+only a rule marked `advisory` opens the gate.
 
 ## Install
 
@@ -487,9 +487,9 @@ The model returns only:
 - a confidence value for the observation.
 
 The schema has **no severity, priority, risk, critical or facts field**. A project
-rule file then decides what blocks: a finding of a blocking rule blocks only when
-the rule's idiom occurs literally on the lines it cites, and a finding of an
-advisory rule, of no rule, or of an unknown id is reported and does not block.
+rule file then decides what blocks: blocking is the default, and a finding does
+not block only when its rule is marked `advisory`. A finding of no rule, of an
+unknown id, or from a run with no rule file at all blocks too.
 Nothing ranks findings; the report groups the ones that block from the ones that
 do not.
 
@@ -588,9 +588,9 @@ read the same one:
 - **likely false positive** — the counter-check refuted it: probably not a defect.
   `review.md` groups it last, SARIF raises it as a `note`.
 - **non-blocking** — reported, but not worth a gate: the counter-check could not settle it
-  (`unsure`), a rule put it below blocking, its anchor did not match, or the run had no rules at all.
-  SARIF raises it as a `warning`.
-- **blocking** — it stops the gate. SARIF raises it as an `error`, and the exit code is `1`.
+  (`unsure`), or a rule marked it `advisory`. SARIF raises it as a `warning`.
+- **blocking** — it stops the gate. This is the default for a finding no rule pulled to advisory.
+  SARIF raises it as an `error`, and the exit code is `1`.
 
 `run.json` counts the three under `categories`. Only a `stands` verdict leaves the gate to the rules:
 the counter-check can only ever *remove* a block, and an `unsure` finding is one nobody could settle,
@@ -944,7 +944,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-Tests cover the rule gate and its anchors, severity-leak rejection, evidence
+Tests cover the rule gate, severity-leak rejection, evidence
 verification, baseline transitions, CLI exit codes, provider request shape and
 multi-run merging.
 

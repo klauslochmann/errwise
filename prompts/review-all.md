@@ -99,9 +99,8 @@ The rule file and the gate:
 When this phase is given a rule file, it is appended after this prompt. A rule
 is a written statement about code, so apply it as a reviewer would and not as a
 pattern match. Name the rule's `id` as the finding's `rule_id` when the finding
-belongs to it, and leave `rule_id` null when it belongs to no rule. A rule
-marked blocking stops a build only when one of its literal anchors occurs on the
-lines the finding points at, so point at the line that shows the defect. You
+belongs to it, and leave `rule_id` null when it belongs to no rule. Blocking is
+the default: a finding stops a build unless its rule is marked `advisory`. You
 still never emit severity or priority: the rule's own disposition, not you,
 decides what blocks.
 

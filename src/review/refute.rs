@@ -799,12 +799,6 @@ mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition: crate::rules::Disposition::Blocking,
-            anchor: crate::model::Anchor {
-                hint: Some("pass".into()),
-                line: Some(19),
-                matched: true,
-                reason: None,
-            },
         });
         assert!(report.blocks(false));
         report
@@ -1060,12 +1054,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocking_mode_skips_a_finding_that_would_not_block() {
+    async fn blocking_mode_skips_a_finding_an_advisory_rule_pulls_down() {
         // An empty provider would panic if the pass called the model at all.
         let provider = MockProvider::new(vec![]);
         let mut report = blocking_report();
-        // Nothing routes this finding to a blocking rule, so it cannot block.
-        report.findings[0].gate = None;
+        // A rule pulls this finding to advisory, so it does not block.
+        report.findings[0].gate = Some(crate::model::Gate {
+            rule_id: Some("er-advisory".into()),
+            disposition: crate::rules::Disposition::Advisory,
+        });
         let output = tempfile::tempdir().unwrap();
         let repo = repo_with_payment();
         let profile = crate::scope::ReviewScope::default().profile();
@@ -1088,7 +1085,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(summary.mode, "blocking");
-        assert_eq!(summary.candidates, 0, "nothing blocks without a rule");
+        assert_eq!(summary.candidates, 0, "an advisory finding does not block");
         assert_eq!(summary.calls, 0);
     }
 

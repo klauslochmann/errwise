@@ -91,20 +91,12 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                 Some(gate) => {
                     let _ = writeln!(
                         out,
-                        "- Rule: `{}` · {} · anchor {}{}",
+                        "- Rule: `{}` · {}{}",
                         gate.rule_id.as_deref().unwrap_or("none"),
                         if gate.blocks() {
                             "blocking"
                         } else {
-                            "advisory"
-                        },
-                        if gate.anchor.matched {
-                            "matched".to_string()
-                        } else {
-                            format!(
-                                "not matched — {}",
-                                gate.anchor.reason.as_deref().unwrap_or("no reason")
-                            )
+                            "advisory, not blocking"
                         },
                         if finding.rule_id.is_none() {
                             " · the finding named no rule"
@@ -114,7 +106,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                     );
                 }
                 None => {
-                    let _ = writeln!(out, "- No rule file: this finding cannot block.");
+                    let _ = writeln!(out, "- No rule file: this finding blocks by default.");
                 }
             }
             if let Some(agreement) = &finding.agreement {

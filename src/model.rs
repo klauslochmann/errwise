@@ -156,8 +156,8 @@ pub struct Agreement {
 
 /// The adversarial counter-check of one finding.
 ///
-/// The priority gate and the agreement gate can block a finding; this is a
-/// third, evidence-bound gate that can only ever *remove* a block. A `refuted`
+/// The rule gate and the agreement gate can block a finding; this is a third,
+/// evidence-bound gate that can only ever *remove* a block. A `refuted`
 /// verdict is a claim about the code, made after the check read it; the quoted
 /// lines it offers ride along in the record but are not held to the source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,43 +188,26 @@ impl Refutation {
 
 /// The gate decision of one finding, when the run applied a rule file.
 ///
-/// Two things decide it, and both are written down: the rule's own disposition,
-/// authored in the file, and whether the rule's literal idiom occurs on the
-/// lines the finding points at. A finding the rules did not route decides
-/// nothing — it is reported and it does not block.
+/// One thing decides it: the rule's own disposition, authored in the file.
+/// Blocking is the default, and a rule moves a finding to advisory only by
+/// saying so. A finding the rules did not route, or one from a run with no rule
+/// file at all, blocks too — nothing has pulled it to advisory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
     /// The rule the finding was routed to. `None` when it named none, or named
-    /// one the file does not contain.
+    /// one the file does not contain — and it blocks either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
     pub disposition: Disposition,
-    pub anchor: Anchor,
 }
 
 impl Gate {
-    /// Whether this finding stops the gate. The literal anchor is not optional:
-    /// a blocking rule whose idiom is not on those lines does not block, because
-    /// nothing but the model's own labelling would support it.
+    /// Whether this finding stops the gate. The rule's disposition is the only
+    /// thing that can open it: a finding blocks unless a rule pulls it to
+    /// advisory.
     pub fn blocks(&self) -> bool {
-        self.disposition == Disposition::Blocking && self.anchor.matched
+        self.disposition == Disposition::Blocking
     }
-}
-
-/// Where a rule's idiom occurs on the lines a finding points at.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Anchor {
-    /// The hint that matched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-    /// The line it was found on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    pub matched: bool,
-    /// Why it did not match. Recorded because "does not block" is a decision a
-    /// reader has to be able to check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 /// What a finding turned out to be once the gate and the counter-check have had
@@ -306,9 +289,10 @@ impl ScoredFinding {
         }
     }
 
-    /// Whether this single finding blocks. Only a rule decides: a finding the
-    /// rules did not route — no rule file, or no rule claimed — does not block.
-    /// A finding below its agreement quorum does not block either.
+    /// Whether this single finding blocks. The default is blocking, and a rule
+    /// moves a finding to advisory only by saying so: a finding from a run with
+    /// no rule file, or one no rule claimed, blocks too. A finding below its
+    /// agreement quorum does not block either.
     /// `baseline_aware` keeps a finding the baseline already knows from
     /// blocking.
     ///
@@ -335,11 +319,12 @@ impl ScoredFinding {
             return false;
         }
         match &self.gate {
-            // The run applies a rule file, so the rules decide: the disposition
-            // authored in the file and the literal anchor.
+            // The run applies a rule file, so the rule's disposition decides:
+            // blocking unless the rule says advisory.
             Some(gate) => gate.blocks(),
-            // No rule file: nothing routes the finding, so nothing blocks.
-            None => false,
+            // No rule file: nothing has pulled the finding to advisory, so it
+            // blocks. Blocking is the default.
+            None => true,
         }
     }
 
@@ -476,19 +461,20 @@ mod tests {
         .unwrap()
     }
 
-    /// The exploration's finding: carried as reported, with nothing that could
-    /// later be read as a verdict.
+    /// A finding nothing routed: no rule file, so nothing pulled it to advisory.
+    /// Blocking is the default, and the record still carries no words a verdict
+    /// would be read from.
     #[test]
-    fn an_unscored_finding_carries_no_verdict() {
+    fn an_unscored_finding_blocks_by_default_and_carries_no_verdict() {
         let report = ScoredReport::unscored(&[finding()]);
         let scored = &report.findings[0];
-        // No rule routes it, so it can never gate.
+        // No rule routes it, and nothing pulls it to advisory: it blocks.
         assert!(scored.gate.is_none());
-        assert!(!scored.blocks(false));
-        assert_eq!(scored.category(false), Category::NonBlocking);
+        assert!(scored.blocks(false));
+        assert_eq!(scored.category(false), Category::Blocking);
         // And the record is free of the words a verdict would be read from.
         let json = serde_json::to_string(scored).unwrap();
-        for banned in ["priority", "matched_rule", "reason", "facts"] {
+        for banned in ["priority", "matched_rule", "reason", "anchor", "facts"] {
             assert!(!json.contains(banned), "{banned} leaked into {json}");
         }
         // What was reported rides along untouched.
@@ -496,20 +482,13 @@ mod tests {
         assert_eq!(scored.evidence.len(), 1);
     }
 
-    /// A finding routed to a blocking rule whose idiom is on the lines it points
-    /// at: the one case that gates, and the three things the counter-check can do
-    /// to it.
+    /// A finding routed to a blocking rule: the default case, and the three
+    /// things the counter-check can do to it.
     fn blocking_finding() -> ScoredFinding {
         let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
         scored.gate = Some(Gate {
             rule_id: Some("er-r01".into()),
             disposition: Disposition::Blocking,
-            anchor: Anchor {
-                hint: Some("pass".into()),
-                line: Some(19),
-                matched: true,
-                reason: None,
-            },
         });
         scored
     }
@@ -551,14 +530,15 @@ mod tests {
         assert_eq!(unsure.category(false), Category::NonBlocking);
         assert!(!unsure.blocks(false));
 
-        // A rule that does not block, with no counter-check: non-blocking.
+        // A rule that pulls the finding to advisory: non-blocking.
         let mut advisory = blocking_finding();
         advisory.gate.as_mut().unwrap().disposition = Disposition::Advisory;
         assert_eq!(advisory.category(false), Category::NonBlocking);
 
-        // And a blocking rule whose anchor is not on the lines: non-blocking.
-        let mut unanchored = blocking_finding();
-        unanchored.gate.as_mut().unwrap().anchor.matched = false;
-        assert_eq!(unanchored.category(false), Category::NonBlocking);
+        // A run with no rule file: nothing pulled it to advisory, so it blocks.
+        let mut no_rules = blocking_finding();
+        no_rules.gate = None;
+        assert_eq!(no_rules.category(false), Category::Blocking);
+        assert!(no_rules.blocks(false));
     }
 }

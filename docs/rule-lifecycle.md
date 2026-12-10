@@ -11,16 +11,13 @@ as if it were present; read them as the history of how the rules replaced it.
 - `errwise review --rules <file>` exists and gates by the rules (`src/rules.rs`). The file is
   validated, its rules are appended to the review prompt, `run.json` records its path, digest,
   version and how many rules can block, and every finding gets a gate decision: the rule's
-  disposition, and whether the rule's idiom occurs literally on the lines the finding points at.
+  disposition.
 
-  A finding blocks only when both hold. A finding the rules did not route — no `rule_id`, an id the
-  file does not contain, or a blocking rule whose idiom is not on those lines — is reported and does
-  not block. Every rule derived from a policy arrives in that state, because a policy never named an
-  idiom.
+  Blocking is the default: a finding blocks unless its rule is marked `advisory`. A finding the rules
+  did not route — no `rule_id`, or an id the file does not contain — blocks too.
 
   `--fail-on` is gone from `review`: with two levels there is nothing to choose. A run given no rule
-  file keeps the historical P0/P1 band and says so on stderr, so an existing pipeline does not go
-  silent on the day the flag disappears.
+  file blocks every finding it reports and says so on stderr.
 - `errwise curate` exists (`src/curate.rs`), primitive by design. It follows thegan's memory
   principle: one model call, capped material, and the model rewrites the rule file *whole* rather
   than proposing a diff. It reads one or more `exploration.json` plus the current rule file and
@@ -28,9 +25,8 @@ as if it were present; read them as the history of how the rules replaced it.
 
   What the model proposes, the harness checks, and every check is reported rather than applied
   silently. A rule must cite the observations it was learned from and they must exist; a rule whose
-  observations were all refuted is dropped; a rule that asks to block without naming an idiom is
-  demoted to `advisory`; ids must be unique and statements non-empty. Evidence is assembled from the
-  cited observations, not written by the model.
+  observations were all refuted is dropped; ids must be unique and statements non-empty. Evidence is
+  assembled from the cited observations, not written by the model.
 
   Deliberately out of scope for this first version: the gym, the analysers, and the promotion
   threshold. Nothing here measures a rule — a human reads the candidate.
@@ -235,10 +231,6 @@ rules:
       collapsed into a default hides a wrong value behind a normal-looking one.
     gym_labels: [EH02, EH03]           # measurement and reporting only; never read by the gate
     default: blocking                  # blocking | advisory — the gate decision
-    idiom_hints:                       # literal text, not a pattern
-      - '.parse().ok()'
-      - '.unwrap_or('
-      - 'let _ = '
     evidence:
       - repo: thegan
         commit: 18494dd
@@ -259,12 +251,9 @@ proposal, not an input to a run.
 report. It is attached to the rule, so the same defect always lands under the same name — which is
 exactly what the model-chosen `pattern_id` failed to guarantee.
 
-`idiom_hints` is the fix for the one miss we observed. In the single-pass run, `web.rs:48-53`
-(`timeout_secs`) matched rule R1, but `web.rs:517-522` (`THEGAN_WEB_MAX_CHARS`) — the same shape in
-the same file — was missed. After a rule fires, the applier searches its `idiom_hints` literally
-within the unit and hands every other occurrence to the model as a candidate. The search is
-deterministic; whether the candidate is a finding stays the model's call, because the rules are
-prose. That recovers most of the recall the three runs were buying, without two extra passes.
+Blocking is the default, and the rule is the one thing that can open the gate: a `default: advisory`
+rule reports its findings without stopping a build. There is no anchor to match — the disposition
+authored in the file is the whole decision, and a finding that names no rule blocks too.
 
 ### Two levels, and facts may only soften
 
@@ -295,9 +284,9 @@ errwise review repo --rules rules/rust-error-handling.yaml --repo . --include 's
   choose, so `--fail-on` is gone.
 - every finding carries the `rule.id` that produced it, so a build failure points at a rule, not at
   a model opinion.
-- a `blocking` finding blocks only if an `idiom_hint` of its rule occurs literally in the unit. If it
-  does not, the finding is still reported, as non-blocking. So a mis-picked rule id cannot block:
-  the anchor has to be there, and it is the same kind of check as the quote.
+- a finding blocks unless its rule is marked `advisory`. A finding that names no rule, or an id the
+  file does not contain, blocks too — blocking is the default, and only an authored `advisory`
+  disposition opens the gate.
 
 ## `errwise curate`
 
@@ -314,7 +303,7 @@ written rationale.
 
 Algorithm (in order):
 
-1. **Cluster** observations across all `--from` files by (idiom shape, quoted text, normalised
+1. **Cluster** observations across all `--from` files by (shape, quoted text, normalised
    location). A cluster keeps every supporting site and its `support`/`refutation` labels.
 2. **Classify** each cluster:
    - covered by an existing rule and not refuted → `keep`; extend the rule's `evidence` with the
@@ -329,9 +318,7 @@ Algorithm (in order):
    the model: quorum and refutation can propose a rule, they cannot accept one.
    Hard rules: **no candidate rule may rest on a refuted observation** — a cluster whose evidence is
    entirely refuted is discarded, and a cluster with a refuted site and surviving sites may become a
-   rule only with the refuted site carried as a `benign_twin`. And **a `default: blocking` proposal
-   must carry at least one `idiom_hint`**: curation may not propose a blocking rule it cannot
-   anchor.
+   rule only with the refuted site carried as a `benign_twin`.
 4. **Emit**: `rules/<scope>.next.yaml`, `curate-report.json` (one entry per rule: `keep` |
    `extend` | `narrow` | `propose` | `hold` | `retire`, with evidence and metrics), and a unified
    diff. Accepting the diff is a human or CI action.
@@ -381,8 +368,8 @@ All from a real Rust codebase, 2026-12-08, model `deepseek/deepseek-v4.1-flash`,
 | C | 1 run, + rule file | 8 | 147 s |
 
 - A single applied pass (C) covered every independent site of the three-run baseline (A): 4 → 8.
-- B and C cover the same sites; C misses exactly one, the second instance of one idiom
-  (`web.rs:517-522`). That is the case the `idiom_hints` search is designed to recover.
+- B and C cover the same sites; C misses exactly one, the second instance of one shape
+  (`web.rs:517-522`). That is the case a second site for the rule is designed to recover.
 - A rule file derived from A closed three blind spots a second reviewer had found and errwise had
   not (`config.rs:694-697` empty `XDG_DATA_HOME`, `web.rs:325-331` credential in the URL,
   `web.rs:587` charset ignored) without a false positive on the deliberate reporting paths in the
@@ -397,12 +384,10 @@ All from a real Rust codebase, 2026-12-08, model `deepseek/deepseek-v4.1-flash`,
   pinned: these are reasoning models and the provider default is used deliberately. The expectation
   is that a precise rule set carries precision and recall on its own; whether it does is what the
   gym experiment measures. The one hard check that survives is the literal quote: a finding whose
-  quote does not exist at the stated line is not a finding. `idiom_hints` broadens what the model is
-  shown; it does not decide.
+  quote does not exist at the stated line is not a finding.
 - **Two levels only: blocking and non-blocking.** `P0`–`P3` is retired.
-- **A `blocking` finding needs a literal anchor.** The gate blocks only when an `idiom_hint` of the
-  matched rule occurs literally in the unit; without that anchor the finding is reported but as
-  non-blocking. It follows that a rule with no `idiom_hints` can never block — only advise.
+- **Blocking is the default; only an `advisory` rule opens the gate.** A finding blocks unless its
+  rule is marked `advisory`, and a finding that names no rule blocks too.
 - **Refutation stays, with a new job: keep false positives out of the rule file.** A refuted
   observation may never become a rule, only a benign twin. This is the guard that holds while the
   gym is not yet usable for authorisation.
@@ -459,7 +444,7 @@ Sketch:
    | `n_repos` | number of distinct repositories |
    | `support_fraction` | supporting runs / total runs at those sites |
    | `refutation_verdict` | stands / inconclusive / refuted |
-   | `met_in_corpus` | further occurrences the literal `idiom_hints` search finds |
+   | `met_in_corpus` | further occurrences a literal search on the rule's evidence finds |
 
    | Outcome | Values |
    | --- | --- |

@@ -1994,9 +1994,13 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    // No rule file, so nothing pulls a finding to advisory and every finding
+    // blocks: the run reports and exits 1. The test is about the unit split, not
+    // the gate.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
     // One artefact directory per unit, so the per-unit turns left their trail.
@@ -2122,9 +2126,12 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    // No rule file, so every finding blocks: the run reports and exits 1. The
+    // test is about cutting an oversized file, not the gate.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
     let run: serde_json::Value =

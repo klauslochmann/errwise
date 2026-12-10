@@ -402,7 +402,7 @@ impl<'a> MultiReviewer<'a> {
         // readable file set of the review, which the individual runs did not
         // keep.
         let workspace = Workspace::discover(&options.review.repo)?;
-        let source: Box<dyn Source + '_> = match &options.review.mode {
+        let _source: Box<dyn Source + '_> = match &options.review.mode {
             ReviewMode::Diff { head, .. } => {
                 let repo = workspace
                     .git()
@@ -420,17 +420,11 @@ impl<'a> MultiReviewer<'a> {
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
         // The rules gate the union exactly as they gate a single run: the union
-        // finding carries the rule the model named, and the anchor is looked for
-        // in the source the runs read.
+        // finding carries the rule the model named, and the rule's disposition
+        // decides.
         if let Some(rules) = &options.review.rules {
             for finding in &mut report.findings {
-                finding.gate = Some(rules.gate_for(
-                    finding.rule_id.as_deref(),
-                    &finding.path,
-                    finding.line_start,
-                    finding.line_end,
-                    source.as_ref(),
-                ));
+                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref()));
             }
         }
         if gate_enabled {
@@ -2875,12 +2869,6 @@ mod tests {
         crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition: crate::rules::Disposition::Blocking,
-            anchor: crate::model::Anchor {
-                hint: Some("pass".into()),
-                line: Some(19),
-                matched: true,
-                reason: None,
-            },
         }
     }
 

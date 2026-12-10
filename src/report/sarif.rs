@@ -114,10 +114,10 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Anchor, ReviewInput, ScoredReport};
+    use crate::model::{ReviewInput, ScoredReport};
     use crate::rules::Disposition;
 
-    fn report_with(disposition: Disposition, anchor_matched: bool) -> ScoredReport {
+    fn report_with(disposition: Disposition) -> ScoredReport {
         let input: ReviewInput = serde_json::from_str(
             r#"{"findings":[{"pattern_id":"EH10","path":"src/a.java","line_start":1,"line_end":2,"evidence":[{"path":"src/a.java","line":1,"quote":"x"}],"message":"m","suggestion":null,"confidence":0.9}]}"#,
         )
@@ -126,12 +126,6 @@ mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition,
-            anchor: Anchor {
-                hint: Some("pass".into()),
-                line: Some(1),
-                matched: anchor_matched,
-                reason: (!anchor_matched).then(|| "the idiom is not on the line".into()),
-            },
         });
         report
     }
@@ -148,12 +142,12 @@ mod tests {
             usage: None,
         };
         let level = |verdict: Option<&str>| {
-            let mut report = report_with(Disposition::Blocking, true);
+            let mut report = report_with(Disposition::Blocking);
             report.findings[0].refutation = verdict.map(refutation);
             let sarif = render_sarif(&report);
             sarif["runs"][0]["results"][0]["level"].clone()
         };
-        // A blocking rule with a matching anchor is the only hard failure.
+        // A blocking rule is the only hard failure.
         assert_eq!(level(None), "error");
         assert_eq!(level(Some("stands")), "error");
         // A finding nobody could settle is reported, not failed.
@@ -165,7 +159,7 @@ mod tests {
 
     #[test]
     fn sarif_names_the_rule_and_the_fingerprint() {
-        let report = report_with(Disposition::Blocking, true);
+        let report = report_with(Disposition::Blocking);
         let sarif = render_sarif(&report);
         assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "er-r01");
         assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
@@ -178,10 +172,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unanchored_or_advisory_finding_is_only_a_warning() {
-        let unanchored = render_sarif(&report_with(Disposition::Blocking, false));
-        assert_eq!(unanchored["runs"][0]["results"][0]["level"], "warning");
-        let advisory = render_sarif(&report_with(Disposition::Advisory, true));
+    fn an_advisory_finding_is_only_a_warning() {
+        let advisory = render_sarif(&report_with(Disposition::Advisory));
         assert_eq!(advisory["runs"][0]["results"][0]["level"], "warning");
     }
 }

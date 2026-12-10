@@ -386,9 +386,8 @@ pub struct PromptExtensionRecord {
 /// The rule file a run applied, as recorded in `run.json`.
 ///
 /// A build failure has to point at the rules that were in force. The count of
-/// rules that can block is part of it: a file that asks for blocking but names
-/// no idiom to anchor on is a rule file that cannot block anything yet, and the
-/// run record should say so rather than leave it to be discovered.
+/// rules that can block is part of it: with blocking the default, every rule
+/// with a `blocking` disposition is one a finding can gate on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RulesRecord {
     pub path: String,
@@ -590,7 +589,7 @@ struct SelectedFile {
 /// the diff scope, the reach set, the source to read from, and the revision the
 /// counter-check keys its cache on. Shared by the review and the exploration,
 /// which differ only in what they do with the findings a run produces.
-struct UnitSelection<'a> {
+struct UnitSelection {
     selected: Vec<SelectedFile>,
     skipped: Vec<SkippedFile>,
     readable_paths: Vec<String>,
@@ -598,14 +597,13 @@ struct UnitSelection<'a> {
     base: Option<String>,
     head: Option<String>,
     diff_scope: Option<DiffScope>,
-    source: Box<dyn Source + 'a>,
     repo_head: Option<String>,
     repo_tree: Option<String>,
     revision: String,
     inventory: Inventory,
 }
 
-fn select_unit<'a>(workspace: &'a Workspace, options: &ReviewOptions) -> Result<UnitSelection<'a>> {
+fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSelection> {
     let include = build_globs(&options.include)?;
     let exclude = build_globs(&options.exclude)?;
 
@@ -756,7 +754,6 @@ fn select_unit<'a>(workspace: &'a Workspace, options: &ReviewOptions) -> Result<
         base,
         head,
         diff_scope,
-        source,
         repo_head,
         repo_tree,
         revision,
@@ -1249,7 +1246,6 @@ impl<'a> Reviewer<'a> {
             base,
             head,
             diff_scope,
-            source,
             repo_head,
             repo_tree,
             revision,
@@ -1438,13 +1434,7 @@ impl<'a> Reviewer<'a> {
         // decision here, where both the rules and the source are in reach.
         if let Some(rules) = &options.rules {
             for finding in &mut report.findings {
-                finding.gate = Some(rules.gate_for(
-                    finding.rule_id.as_deref(),
-                    &finding.path,
-                    finding.line_start,
-                    finding.line_end,
-                    source.as_ref(),
-                ));
+                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref()));
             }
         }
         let reviewed_files = selected.len();

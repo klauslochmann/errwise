@@ -635,15 +635,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     rules.path.display(),
                     rules.summary()
                 );
-                if !rules.file.unanchored_blocking().is_empty() {
-                    eprintln!(
-                        "errwise: warning: {} rule(s) ask to block but name no idiom; a finding can only block on a literal anchor, so they advise until anchored (see docs/rule-lifecycle.md)",
-                        rules.file.unanchored_blocking().len()
-                    );
-                }
             } else {
                 eprintln!(
-                    "errwise: warning: no --rules given; nothing the run finds can block (see docs/rule-lifecycle.md)"
+                    "errwise: warning: no --rules given; every finding this run reports blocks (see docs/rule-lifecycle.md)"
                 );
             }
             if args.runs <= 1 {
