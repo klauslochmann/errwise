@@ -301,6 +301,11 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
 Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
 (default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).
 
+`--refute-max` spends its checks on the findings that would block first: a check only ever removes a
+block, so one spent on a non-blocking finding cannot change the exit code. A finding past the cap keeps
+its decision without a check, so one that would block, blocks; stderr warns, and `run.json` counts
+them under `refutation.skipped`.
+
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source revision, the prompt,
 the schema and the model: a verdict never survives a code change. `refutation.jsonl` is an
 append-only progress log, flushed line by line. `run.json` carries a `refutation` summary.

@@ -457,6 +457,12 @@ fn print_refutation(summary: &errwise::review::RefutationSummary) {
             summary.candidates, summary.refuted, summary.stands, summary.unsure, summary.calls
         );
     }
+    if summary.skipped > 0 {
+        println!(
+            "errwise: refute skipped {} finding(s) past --refute-max",
+            summary.skipped
+        );
+    }
 }
 
 /// One line about what the dedup step cost. Tokens and cost are summed when the
