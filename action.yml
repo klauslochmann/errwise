@@ -89,7 +89,7 @@ inputs:
     required: false
     default: "30"
   errwise-version:
-    description: Release tag to install, for example v0.4.1
+    description: Release tag to install, for example v0.4.2
     required: false
     default: latest
   upload-sarif:
@@ -213,4 +213,7 @@ runs:
       with:
         name: errwise-results
         path: ${{ inputs.output }}
+        # The default output directory is `.errwise`, and a hidden root is
+        # skipped unless this is set, which left the upload with nothing.
+        include-hidden-files: true
         if-no-files-found: warn
