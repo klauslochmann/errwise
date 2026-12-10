@@ -180,10 +180,31 @@ baselines, SARIF output, the GitHub Action and the gym.
 Not built: any measured threshold a rule must meet before it may block. The gym measures, it does
 not decide; curation relies on a human reading the candidate.
 
+## A first case study: thegan
+
+errwise reviewed [thegan](https://github.com/klauslochmann/thegan), a Rust LLM agent of about 22,800
+lines, with `amazon/ergo-1.0` (`--runs 1`, the refutation pass on every finding), and every one of the
+60 findings was then checked by hand against the source:
+
+- **55 real, 1 debatable, 4 false positives.** The refutation pass rejected exactly those 4 and no
+  real finding.
+- **13 real findings of medium severity or higher**, among them a curation that overwrites an
+  unreadable memory profile, an `edit` tool that truncates the file when the write fails, and an MCP
+  SSE reader that misses a reply already in its buffer. 22 of the findings are reproduced by failing
+  tests.
+- **The noise is in importance, not in truth:** 19 real findings are theoretical or nits. Without a
+  rule file they block like the rest, which is what curating rules is for.
+- 95 minutes and $8.61 for 30 files. Recall was not measured.
+
+The full report, with method, all 60 verdicts and observations about errwise itself, is
+[docs/case-study-thegan.md](docs/case-study-thegan.md).
+
 ## Documentation
 
 - [docs/documentation.md](docs/documentation.md): the reference for every command and flag, the rule
   file, the gate, the quorum, the refutation pass, the artefacts and the exit codes.
+- [docs/case-study-thegan.md](docs/case-study-thegan.md): the first full review of a real project,
+  with every finding verified by hand.
 - [docs/Legacy/](docs/Legacy/): earlier design notes and measurement campaigns. They describe how
   the design came about and may not match the current behaviour.
 
