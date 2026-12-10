@@ -108,8 +108,8 @@ errwise review repo --rules errwise-rules.yaml \
 ```
 
 A run given no rule file blocks every finding it reports and says so on stderr. Exit codes: `0` no
-blocking finding, `1` at least one, `2` a technical or validation failure. A failed review is never
-reported as a clean pass.
+blocking finding, `1` at least one, `2` a technical failure: an error, a run that failed, or a
+counter-check that returned no verdict. A failed review is never reported as a clean pass.
 
 ## How it works
 

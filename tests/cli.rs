@@ -1508,6 +1508,8 @@ fn the_debug_dump_records_the_request_and_never_the_key() {
             "payment.py",
             "--runs",
             "1",
+            "--refute",
+            "off",
             "--output",
             output_dir.path().to_str().unwrap(),
         ])
@@ -1575,6 +1577,8 @@ fn the_debug_dump_is_silent_when_the_variable_is_unset() {
             "payment.py",
             "--runs",
             "1",
+            "--refute",
+            "off",
             "--output",
             output_dir.path().to_str().unwrap(),
         ])
@@ -1877,6 +1881,55 @@ fn the_counter_check_can_clear_a_blocking_finding() {
     assert_eq!(run["categories"]["blocking"], 0);
     assert_eq!(run["categories"]["non_blocking"], 0);
     assert!(output_dir.path().join("refutation.jsonl").is_file());
+}
+
+/// A counter-check that never answers is a technical failure: the run exits 2,
+/// not 0 (the finding would otherwise stop blocking) and not 1 (nothing was
+/// refuted). The failure has to be visible rather than silently drop the block.
+#[test]
+fn a_failed_counter_check_exits_2() {
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![
+        (200, read_body()),
+        (200, submission_body_named("R1")),
+        (500, "{\"error\":\"upstream gone\"}".to_string()),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+            "--rules",
+            fixture("tests/fixtures/rules/error-handling.yaml")
+                .to_str()
+                .unwrap(),
+            "--runs",
+            "1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+
+    // The review itself succeeded (it wrote `run.json`); only the counter-check
+    // failed, and `run.json` records it.
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
+            .unwrap();
+    assert_eq!(run["refutation"]["errors"], 1, "{run:#}");
+    assert_eq!(run["exit_code"], 2);
 }
 
 /// With the counter-check off, the same finding keeps blocking.

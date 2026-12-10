@@ -1478,7 +1478,22 @@ impl<'a> Reviewer<'a> {
         )
         .await?;
         let blocking = report.blocks(options.baseline_aware);
-        let exit_code = if blocking { 1 } else { 0 };
+        // A counter-check that never returned a verdict is a technical failure,
+        // not a considered `unsure`, and it must be visible: exit 2 rather than
+        // let it hide behind a clean run or a block it removed.
+        if refutation.errors > 0 {
+            eprintln!(
+                "errwise: error: {} counter-check(s) returned no verdict; exiting 2",
+                refutation.errors
+            );
+        }
+        let exit_code = if refutation.errors > 0 {
+            crate::EXIT_ERROR
+        } else if blocking {
+            1
+        } else {
+            0
+        };
         let coverage = (mode == "repo").then_some(CoverageReport {
             complete: true,
             reviewed_files: reviewed_paths,

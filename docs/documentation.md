@@ -91,7 +91,8 @@ Exit codes:
 
 - `0` — completed, no blocking finding.
 - `1` — at least one blocking finding.
-- `2` — a technical or validation failure. A failed review is never reported as a clean pass.
+- `2` — a technical failure: an error, a run that failed, or a counter-check that returned no
+  verdict. A failed review is never reported as a clean pass.
 
 ### `errwise exploration repo|diff`
 
@@ -255,7 +256,8 @@ there is no quorum, and a finding blocks on its rule alone. `--dedup off` disabl
 no union to confirm against), and `run.json` says so.
 
 A failed run carries no findings and is not in the denominator, so a failure lowers the bar; `run.json`
-and stderr warn when it happens.
+and stderr warn when it happens. It is still a technical failure: a run that failed makes the whole
+review exit `2`, whatever the surviving runs reported.
 
 ## The counter-check (refutation)
 
@@ -268,7 +270,9 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
 - It runs on **every finding** by default (`--refute all`); `--refute blocking` checks only the ones
   that would gate, `--refute off` skips it.
 - It can only ever **remove** a block. A `refuted` finding becomes a likely false positive; an
-  `unsure` finding is reported and does not gate.
+  `unsure` finding is reported and does not gate. A counter-check that ends without a validated
+  verdict (a provider error, no submission, a rejected answer) is a technical failure: it counts
+  under `refutation.errors` in `run.json`, and the run exits `2`.
 
 Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
 (default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).

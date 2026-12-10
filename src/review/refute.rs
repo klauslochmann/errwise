@@ -29,13 +29,13 @@ use crate::validate::refutation_schema_errors;
 
 /// Candidates checked per run unless the caller asks for a different count.
 pub const DEFAULT_REFUTE_MAX: usize = 50;
-/// Rounds one refutation may spend before it gives up and keeps the block.
+/// Rounds one refutation may spend before it gives up.
 ///
 /// Generous on purpose: a counter-check that runs out of rounds returns
-/// `unsure`, which keeps the finding blocking — so a low ceiling turns "I could
-/// not disprove it" into "I gave up", and the block stays either way. The cap
-/// is a runaway guard, not a cost control; `--refute-max` and the parallel
-/// fan-out are what bound the pass.
+/// `unsure`, which removes the block but also makes the run a technical failure
+/// (exit 2). A low ceiling turns "I could not disprove it" into "I gave up", and
+/// the exit code says so. The cap is a runaway guard, not a cost control;
+/// `--refute-max` and the parallel fan-out are what bound the pass.
 pub const DEFAULT_REFUTE_STEPS: usize = 100;
 /// Counter-checks in flight at once. Each one is a bounded conversation of its
 /// own and none depends on another, so a report of many findings would
@@ -86,6 +86,11 @@ pub struct RefutationSummary {
     pub refuted: usize,
     pub stands: usize,
     pub unsure: usize,
+    /// Counter-checks that ended without a validated verdict: a provider error,
+    /// no submission, or an answer the schema rejected. The verdict is `unsure`,
+    /// but it is a technical failure rather than a considered one, and the run
+    /// reports exit 2 for it.
+    pub errors: usize,
     pub cache_hits: usize,
     pub calls: usize,
     pub usage: Vec<Value>,
@@ -102,6 +107,7 @@ impl RefutationSummary {
             refuted: 0,
             stands: 0,
             unsure: 0,
+            errors: 0,
             cache_hits: 0,
             calls: 0,
             usage: Vec::new(),
@@ -178,6 +184,7 @@ pub async fn refute_findings(
         refuted: 0,
         stands: 0,
         unsure: 0,
+        errors: 0,
         cache_hits: 0,
         calls: 0,
         usage: Vec::new(),
@@ -227,6 +234,7 @@ pub async fn refute_findings(
             usage: Vec::new(),
             cacheable: true,
             from_cache: true,
+            failed: false,
         });
         log.append(&json!({
             "record": "candidate",
@@ -286,6 +294,9 @@ pub async fn refute_findings(
             "stands" => summary.stands += 1,
             _ => summary.unsure += 1,
         }
+        if outcome.failed {
+            summary.errors += 1;
+        }
 
         if outcome.cacheable {
             cache.insert(
@@ -344,6 +355,7 @@ pub async fn refute_findings(
         "refuted": summary.refuted,
         "stands": summary.stands,
         "unsure": summary.unsure,
+        "errors": summary.errors,
         "cache_hits": summary.cache_hits,
         "calls": summary.calls,
         "duration_ms": started.elapsed().as_millis(),
@@ -362,6 +374,9 @@ struct RefuteOutcome {
     cacheable: bool,
     /// The verdict came from the cache; no model call was made for it.
     from_cache: bool,
+    /// The turn ended without a validated verdict, so the `unsure` above is a
+    /// technical failure, not a considered one.
+    failed: bool,
 }
 impl RefuteOutcome {
     fn unsure(reason: String, calls: usize, usage: Vec<Value>) -> Self {
@@ -373,12 +388,14 @@ impl RefuteOutcome {
             usage,
             cacheable: false,
             from_cache: false,
+            failed: true,
         }
     }
 }
 
 /// One bounded conversation per finding, on Thegan's loop. Every exit that is
-/// not a validated verdict returns `unsure`, which keeps the finding blocking.
+/// not a validated verdict returns `unsure`: the block is removed, and the run
+/// reports the pass as a technical failure (exit 2).
 ///
 /// The tools are Thegan's `read` and `grep` — both read-only — plus
 /// `submit_refutation`; `bash`, `write` and `edit` are switched off by the
@@ -516,6 +533,7 @@ fn parse_refutation(arguments: &Value) -> std::result::Result<RefuteOutcome, Str
         usage: Vec::new(),
         cacheable: true,
         from_cache: false,
+        failed: false,
     })
 }
 
@@ -1117,6 +1135,9 @@ mod tests {
         assert_eq!(report.findings[0].category(false), Category::NonBlocking);
         assert!(!report.blocks(false));
         assert_eq!(summary.unsure, 1);
+        // A provider error is not a considered `unsure`: the pass counts it as a
+        // technical failure, and the run turns that into exit 2.
+        assert_eq!(summary.errors, 1);
     }
 
     #[tokio::test]
