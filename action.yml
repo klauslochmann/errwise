@@ -11,9 +11,9 @@ inputs:
     required: false
     default: diff
   base:
-    description: Base ref for diff mode
+    description: Base ref for diff mode; defaults to the repository's default branch
     required: false
-    default: origin/master
+    default: origin/${{ github.event.repository.default_branch || 'main' }}
   head:
     description: Head ref for diff mode
     required: false

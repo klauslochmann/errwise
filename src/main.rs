@@ -18,8 +18,8 @@ use errwise::{EXIT_ERROR, EXIT_OK};
 #[command(
     name = "errwise",
     version,
-    about = "Evidence-backed error-handling and reliability review with deterministic priorities",
-    long_about = "Errwise extracts error-handling and reliability findings with an LLM and assigns P0-P3 in deterministic code.\nThe model never chooses severity. Invalid submissions never pass silently."
+    about = "Error-handling and reliability review: an LLM observes, your rule file decides what blocks",
+    long_about = "Errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and gates on a rule file a human accepted.\nThe model names the rule a finding belongs to; the rule's disposition decides whether it blocks. There is no severity and no confidence gate.\nExit codes: 0 no blocking finding, 1 at least one, 2 a technical failure. Invalid submissions never pass silently."
 )]
 struct Cli {
     #[command(subcommand)]

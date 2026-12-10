@@ -403,6 +403,10 @@ fn default_scope_name() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverageReport {
+    /// Whether every file the filters selected was reviewed. A file the
+    /// filters or the size and type guards skipped is configuration and does
+    /// not count against it; a file the unit planner dropped, or a review that
+    /// failed, does.
     pub complete: bool,
     pub reviewed_files: Vec<String>,
     pub skipped: Vec<SkippedFile>,
@@ -1320,12 +1324,15 @@ impl<'a> Reviewer<'a> {
         // Units: a repo-wide run can be one turn per unit instead of one turn over
         // everything, which is what stops a large tree from compacting mid-turn
         // and re-reading itself. A diff run stays one turn — the diff is already
-        // the partition — and so does `--units off`, the default.
+        // the partition — and so does `--units off`. (The CLI default is
+        // `plan`.)
         let single = options.units.mode == UnitMode::Off || mode != "repo";
         // A filter that matches nothing is a configuration outcome, not a
         // failure: say so, skip the turn, and exit 0. No model call is made for
         // an empty selection.
         let nothing_selected = selected.is_empty();
+        // Files the unit planner left out. Coverage is incomplete if any are.
+        let mut planner_dropped = 0usize;
         if nothing_selected {
             eprintln!(
                 "errwise: warning: no files matched the include and exclude filters; nothing to review"
@@ -1348,6 +1355,7 @@ impl<'a> Reviewer<'a> {
             let (units, dropped) = self.plan_units(&entries, options).await;
             // A file the planner dropped is not reviewed, and the coverage has
             // to say so rather than count it as read.
+            planner_dropped = dropped.len();
             if !dropped.is_empty() {
                 let mut kept = Vec::new();
                 for file in selected.drain(..) {
@@ -1574,7 +1582,7 @@ impl<'a> Reviewer<'a> {
             0
         };
         let coverage = (mode == "repo").then_some(CoverageReport {
-            complete: true,
+            complete: planner_dropped == 0,
             reviewed_files: reviewed_paths,
             skipped,
             review: infos.clone(),
