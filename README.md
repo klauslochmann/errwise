@@ -173,10 +173,31 @@ decide. Curation measures nothing yet; a human reads the candidate.
 
 The design, and that list kept up to date, is [docs/Legacy/rule-lifecycle.md](docs/Legacy/rule-lifecycle.md).
 
+## A first case study: thegan
+
+errwise reviewed [thegan](https://github.com/klauslochmann/thegan), a Rust LLM agent of about 22,800
+lines, with `amazon/ergo-1.0` (`--runs 1`, the counter-check on every finding), and every one of the
+60 findings was then checked by hand against the source:
+
+- **55 real, 1 debatable, 4 false positives.** The counter-check rejected exactly those 4 and no real
+  finding.
+- **13 real findings of medium severity or higher**, among them a curation that overwrites an
+  unreadable memory profile, an `edit` tool that truncates the file when the write fails, and an MCP
+  SSE reader that misses a reply already in its buffer. 22 of the findings are reproduced by failing
+  tests.
+- **The noise is in importance, not in truth:** 19 real findings are theoretical or nits. Without a
+  rule file they block like the rest, which is what curating rules is for.
+- 95 minutes and $8.61 for 30 files. Recall was not measured.
+
+The full report, with method, all 60 verdicts and observations about errwise itself, is
+[docs/case-study-thegan.md](docs/case-study-thegan.md).
+
 ## Documentation
 
 - [docs/documentation.md](docs/documentation.md): the reference: every command and flag, the rule
   file, the gate, the agreement quorum, the counter-check, the artefacts and the exit codes.
+- [docs/case-study-thegan.md](docs/case-study-thegan.md): the first full review of a real project,
+  with every finding verified by hand.
 - [docs/Legacy/](docs/Legacy/): the design notes and the measurement campaigns this branch grew out
   of: `rule-lifecycle.md`, `repo-units.md`, `released-cli.md`, `gym.md`, `agreement-gate.md`,
   `refutation-pass.md` and the rest.
