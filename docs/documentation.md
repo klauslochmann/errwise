@@ -292,7 +292,8 @@ append-only progress log, flushed line by line. `run.json` carries a `refutation
 ## Repeated runs and deduplication
 
 `--runs N` runs the review N times and merges the findings by the union; each inner review is kept in
-`run-1/`, `run-2/`, … The merged output adds `runs.json`, `findings.union.json`, `dedup-report.json`,
+`run-1/`, `run-2/`, … The counter-check is not one of them: it runs on the union, so an inner run
+records none. The merged output adds `runs.json`, `findings.union.json`, `dedup-report.json`,
 `dedup.jsonl` and the verdict cache `dedup-cache.jsonl`. Dedup modes: `llm` (default, the model
 adjudicates candidate pairs), `exact` (identical fingerprints only), `off` (keep every run's findings
 separate; disables the gate). If LLM adjudication cannot finish, it falls back to `exact`.
