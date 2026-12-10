@@ -388,11 +388,17 @@ impl<'a> MultiReviewer<'a> {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
             }
             Some(path) => {
+                // As in a single run: every finding is new, and the baseline
+                // diff says so rather than being left out.
                 eprintln!(
-                    "errwise: baseline {} does not exist; all findings are new",
+                    "errwise: warning: baseline {} does not exist; all findings are new",
                     path.display()
                 );
-                None
+                let empty = crate::baseline::Baseline {
+                    version: 1,
+                    entries: Vec::new(),
+                };
+                Some(empty.apply(&mut report))
             }
             None => None,
         };
@@ -1221,7 +1227,10 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            advisory: finding.gate.as_ref().is_some_and(|gate| gate.blocks())
+            // No gate means a run without rules, where every finding blocks
+            // by default; missing the quorum is then what keeps it from
+            // blocking, and the reader has to be told.
+            advisory: finding.gate.as_ref().is_none_or(|gate| gate.blocks())
                 && baseline_blocks
                 && !quorum,
         });
@@ -3192,6 +3201,36 @@ mod tests {
             assert_eq!(gate.blocks(), blocks, "both advisory: {both_advisory}");
             assert_eq!(outcome.run.blocking, blocks);
         }
+    }
+
+    #[test]
+    fn a_finding_without_rules_that_misses_the_quorum_is_a_hint() {
+        let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        assert!(report.findings[0].gate.is_none());
+        let fingerprint = report.findings[0].fingerprint.clone();
+        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1]))]);
+        annotate_agreement(&mut report, &runs, 3, false);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert!(!agreement.quorum);
+        assert!(agreement.advisory);
+        assert!(!report.blocks(false));
+    }
+
+    #[tokio::test]
+    async fn a_missing_baseline_in_a_multi_run_marks_every_finding_new() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "swallowed"), payload(17, 19, "swallowed")],
+            vec![],
+        );
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        options.review.baseline_path = Some(output.path().join("no-such-baseline.json"));
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.report.findings.len(), 1);
+        let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
+        assert!(markdown.contains("Baseline: new: 1"), "{markdown}");
     }
 
     #[tokio::test]
