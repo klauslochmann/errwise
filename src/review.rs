@@ -1258,9 +1258,20 @@ impl<'a> Reviewer<'a> {
         // and re-reading itself. A diff run stays one turn — the diff is already
         // the partition — and so does `--units off`, the default.
         let single = options.units.mode == UnitMode::Off || mode != "repo";
+        // A filter that matches nothing is a configuration outcome, not a
+        // failure: say so, skip the turn, and exit 0. No model call is made for
+        // an empty selection.
+        let nothing_selected = selected.is_empty();
+        if nothing_selected {
+            eprintln!(
+                "errwise: warning: no files matched the include and exclude filters; nothing to review"
+            );
+        }
         // One plan entry is one turn: a unit, or one block of a file too large
         // for a single unit. The scope is the entry's reportable lines.
-        let plans: Vec<(Option<PathBuf>, Inventory, Option<DiffScope>)> = if single {
+        let plans: Vec<(Option<PathBuf>, Inventory, Option<DiffScope>)> = if nothing_selected {
+            Vec::new()
+        } else if single {
             vec![(None, inventory, diff_scope.clone())]
         } else {
             let entries: Vec<FileEntry> = selected
@@ -1428,6 +1439,10 @@ impl<'a> Reviewer<'a> {
             repair_attempts,
             protocol_retries,
         } = merged;
+        if nothing_selected {
+            warnings
+                .push("no files matched the include and exclude filters; nothing to review".into());
+        }
 
         let mut report = ScoredReport::unscored(&raw.findings);
         // A run that applies rules gates by them: every finding gets the gate
