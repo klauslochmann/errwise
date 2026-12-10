@@ -321,6 +321,11 @@ of the unit's files and reviewed lines — and no source text — and calls `rea
 submits. Reach and cost are bounded, but a unit is not sealed: a defect often depends on its caller, so
 the read tools reach the repository root while the reviewed unit stays the *reportable* scope.
 
+A model that ends its turn without calling the submission tool is nudged, up to three times, before
+the unit is reported as failed: the files it read are still in its history, so a short "you have not
+called the tool yet" usually lands the submission. A hard failure — a transport error, an exhausted
+round budget — is not nudged. The run record says when a nudge was needed.
+
 ## Scopes
 
 `--scope` selects the vocabulary and, with it, the system prompt and the submission schema together:

@@ -59,6 +59,34 @@ const TRACE_RESULT_BYTES: usize = 2000;
 /// by the filter.
 const ALLOWED_TOOLS: &[&str] = &["read", "grep", "list", TOOL_NAME];
 
+/// How many times a turn that ended without a submission is nudged before it is
+/// reported as failed.
+///
+/// A model that stops after reading, without ever calling the submission tool,
+/// is a protocol slip rather than a missing answer: the files it read are still
+/// in its history, so a short nudge usually lands the submission. Three is the
+/// point where the model has been given every chance and the failure is real.
+const MAX_SUBMIT_NUDGES: usize = 3;
+
+/// The message a nudged turn carries: the tool was never called.
+fn nudge_prompt(tool_name: &str, require_inspection: bool) -> String {
+    let mut text = format!(
+        "You have not called {tool_name} yet, and this turn is not finished until you do. \
+         Call it now with what you have found."
+    );
+    if require_inspection {
+        text.push_str(
+            " If you have not read the code yet, read the files you are judging first, then \
+             call it.",
+        );
+    }
+    text.push_str(
+        " If you found nothing to report, call it with an empty result. Do not answer with \
+         prose.",
+    );
+    text
+}
+
 /// Context budget for a review, in tokens. A review reads source files, which
 /// are far larger than a chat message, so it runs with a wider window than the
 /// chat default; the compaction trigger sits one reserve below it, leaving room
@@ -91,6 +119,9 @@ pub(super) struct Turn {
     pub models: Vec<String>,
     /// The loop's own error, when the turn failed.
     pub error: Option<String>,
+    /// How many times the model was nudged to submit, when it ended its turn
+    /// without calling the submission tool.
+    pub nudges: usize,
 }
 
 /// One turn to run.
@@ -236,42 +267,65 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     };
     let mut agent = Agent::with_provider(cfg, registry, thegan_provider, system_prompt.to_string());
     let inspected_by_tool = inspected.clone();
-    let error = agent
-        .run_turn_stream_observed(
-            thegan::agent::Message::user(user_prompt),
-            |_| {},
-            |label| {
-                let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
-                let step = steps.len() + 1;
-                let (tool, arguments) = label.split_once(' ').unwrap_or((label, ""));
-                if tool == "read" || tool == "grep" {
-                    inspected_by_tool.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                steps.push(AgenticStep {
-                    step,
-                    tool: tool.to_string(),
-                    arguments: json!({ "label": arguments }),
-                    result: String::new(),
-                    model: None,
-                    metadata: None,
-                    rejected: None,
-                    context: false,
-                });
-            },
-            |result| {
-                let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
-                results.push(result.to_string());
-            },
-            &cancel,
-        )
-        .await
-        .err();
-    // A turn that ended because the submission was accepted did not fail; the
-    // loop's "stopped" message would be the wrong thing to report.
-    let error = if done.load(std::sync::atomic::Ordering::Relaxed) {
-        None
-    } else {
-        error
+    // A turn the model ends without submitting is nudged, up to
+    // [`MAX_SUBMIT_NUDGES`] times. The files it read are still in its history,
+    // so a short "you have not called the tool yet" usually lands the
+    // submission. A hard failure is not nudged: another turn cannot fix a
+    // transport error, and nudging past an exhausted round budget would make
+    // the budget meaningless.
+    let mut nudges = 0usize;
+    let error = loop {
+        let message = if nudges == 0 {
+            user_prompt.to_string()
+        } else {
+            nudge_prompt(tool_name, require_inspection)
+        };
+        let error = agent
+            .run_turn_stream_observed(
+                thegan::agent::Message::user(&message),
+                |_| {},
+                |label| {
+                    let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
+                    let step = steps.len() + 1;
+                    let (tool, arguments) = label.split_once(' ').unwrap_or((label, ""));
+                    if tool == "read" || tool == "grep" {
+                        inspected_by_tool.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    steps.push(AgenticStep {
+                        step,
+                        tool: tool.to_string(),
+                        arguments: json!({ "label": arguments }),
+                        result: String::new(),
+                        model: None,
+                        metadata: None,
+                        rejected: None,
+                        context: false,
+                    });
+                },
+                |result| {
+                    let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                    results.push(result.to_string());
+                },
+                &cancel,
+            )
+            .await
+            .err();
+        // A turn that ended because the submission was accepted did not fail;
+        // the loop's "stopped" message would be the wrong thing to report.
+        if done.load(std::sync::atomic::Ordering::Relaxed) {
+            break None;
+        }
+        if error.is_some() {
+            break error;
+        }
+        if nudges >= MAX_SUBMIT_NUDGES {
+            break None;
+        }
+        nudges += 1;
+        eprintln!(
+            "errwise: the model stopped without calling {tool_name}; nudging it \
+             ({nudges}/{MAX_SUBMIT_NUDGES})"
+        );
     };
 
     let stats = agent.last_stats().cloned();
@@ -337,6 +391,7 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
         usage,
         models,
         error,
+        nudges,
     })
 }
 
@@ -465,6 +520,7 @@ pub(super) async fn submit_inventory(
             // Thegan retries the transport itself, so there is no separate
             // protocol-retry count to report.
             protocol_retries: 0,
+            nudges: turn.nudges,
             attempts: vec![attempt],
             usage: turn.usage,
             models: turn.models,
@@ -478,7 +534,12 @@ pub(super) async fn submit_inventory(
                     "the model never submitted findings that validate; last refusal: {error}"
                 ),
                 (Some(error), None) => format!("the agent loop failed: {error}"),
-                (None, None) => "the model never called submit_findings".to_string(),
+                (None, None) => match turn.nudges {
+                    0 => "the model never called submit_findings".to_string(),
+                    nudges => format!(
+                        "the model never called submit_findings, even after {nudges} nudge(s)"
+                    ),
+                },
             };
             Err(Box::new(ReviewFailure {
                 message,
