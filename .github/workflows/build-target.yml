@@ -1,0 +1,70 @@
+name: build target
+
+# One release target, built by `release.yml`. Factored out so the macOS targets
+# can be built a second time in the retry job: a reclaimed macOS runner cancels
+# the job before it runs a step, and a job cannot retry itself.
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      os:
+        required: true
+        type: string
+      musl:
+        required: false
+        type: boolean
+        default: false
+      cross:
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: musl tools
+        if: inputs.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: toolchain
+        run: rustup toolchain install stable --profile minimal --target ${{ inputs.target }} && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with: { key: "${{ inputs.target }}" }
+      - name: install cross
+        if: inputs.cross
+        run: cargo install cross --locked --git https://github.com/cross-rs/cross
+      - name: track Thegan main
+        run: cargo update -p thegan
+      - name: build (cross)
+        if: inputs.cross
+        run: cross build --release --locked --target ${{ inputs.target }}
+      - name: build
+        if: ${{ !inputs.cross }}
+        run: cargo build --release --locked --target ${{ inputs.target }}
+      - name: package
+        run: |
+          set -euo pipefail
+          name="errwise-${{ inputs.target }}"
+          mkdir "$name"
+          bin="target/${{ inputs.target }}/release/errwise"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" README.md LICENSE "$name"/
+          tar czf "$name.tar.gz" "$name"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      # `overwrite` lets the retry in `release.yml` replace an artifact whose
+      # target had already succeeded, instead of failing on a duplicate name.
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ inputs.target }}", path: "errwise-*.tar.gz*", overwrite: true }
