@@ -62,10 +62,24 @@ accepted, not a model's confidence.
 `runs` is the knob behind the first point: three independent reviews and a union by default, one for a
 cheap first pass.
 
+## Install
+
+Linux and macOS, no root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/install.sh | sh
+```
+
+The installer picks the binary for your machine from the latest release, verifies its SHA-256 and
+drops it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.4.0`);
+`ERRWISE_INSTALL_DIR` changes the directory.
+
+Pre-built binaries: Linux x86_64, aarch64 and armv7 (static musl), macOS x86_64 and aarch64, and
+Windows x86_64. From source needs Rust 1.96 or newer: `cargo install --path .`
+
 ## Quick start
 
 ```sh
-cargo build --release
 export OPENROUTER_API_KEY=...            # or OPENAI_API_KEY
 
 # Learn: look at code and write down what was seen. Never gates.

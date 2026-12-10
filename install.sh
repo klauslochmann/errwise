@@ -1,6 +1,6 @@
 #!/bin/sh
 # Errwise installer — https://github.com/klauslochmann/errwise
-#   curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/install.sh | sh
 #
 # Downloads the static (musl) binary for this machine from the latest GitHub
 # release, verifies its SHA-256 and installs it. No root, no system libraries.
