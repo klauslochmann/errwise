@@ -1,0 +1,58 @@
+name: errwise review
+
+# Example: run `errwise review` on a pull request and gate on its exit code.
+#
+# Copy this file into `.github/workflows/` of your own repository and pin
+# `uses:` to a tag. It needs a provider key: add it under
+# Settings -> Secrets and variables -> Actions (here `OPENROUTER_API_KEY`).
+#
+# errwise reviews the lines a pull request changes (`mode: diff`); use
+# `mode: repo` for a whole-tree review on a schedule instead.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The diff starts at the merge base, which needs the full history.
+          fetch-depth: 0
+
+      - id: errwise
+        uses: klauslochmann/errwise@v0.4.1
+        with:
+          mode: diff
+          base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          provider: openrouter
+          # A stronger model reviews better: errwise's own scans use
+          # openai/gpt-5.6-terra.
+          model: deepseek/deepseek-v4.1-flash
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          # Three independent runs; a finding blocks only for a strict majority.
+          runs: "3"
+          # Pass your own rule file here once you have one. Without it every
+          # finding blocks.
+          # rules: errwise-rules.yaml
+          output: .errwise
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('.errwise/results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .errwise/results.sarif
+          category: errwise
+
+      - name: Fail on blocking findings
+        if: always() && steps.errwise.outputs.exit-code != '' && steps.errwise.outputs.exit-code != '0'
+        run: exit "${{ steps.errwise.outputs.exit-code }}"
