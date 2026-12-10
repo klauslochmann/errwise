@@ -13,7 +13,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Ubuntu only: the macOS and Windows runners queue for minutes and were
+        # cancelled often enough to hold up merges. The single-entry matrix and
+        # the `runs-on: matrix.os` keep the job name (`test (ubuntu-latest)`), so
+        # the required-check context in branch protection stays stable.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -36,6 +36,8 @@ jobs:
       - name: install cross
         if: matrix.cross
         run: cargo install cross --locked --git https://github.com/cross-rs/cross
+      - name: track Thegan main
+        run: cargo update -p thegan
       - name: build (cross)
         if: matrix.cross
         run: cross build --release --locked --target ${{ matrix.target }}
