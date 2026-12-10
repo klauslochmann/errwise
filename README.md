@@ -9,6 +9,17 @@ Independent runs collect observations, an adversarial pass tries to disprove eac
 file, authored once and accepted by a human, is what the model applies when it decides whether a
 finding stops a merge.
 
+## Not another AI reviewer
+
+- **One defect class, not a general review.** Most AI reviewers comment on bugs, style and security;
+  Errwise looks only at the failures that take systems down: swallowed errors, dropped results,
+  partial writes.
+- **The gate is a file, not a model.** The model names the rule it thinks applies; a versioned rule
+  file, authored from observations and accepted by a human, decides what breaks a build, with no
+  severity and no confidence in the finding.
+- **A finding earns the gate.** By default it blocks only when independent runs agreed on it and an
+  adversarial pass could not refute it.
+
 ## What a finding looks like
 
 A real finding from a review of a Rust codebase, lightly abridged from `review.md`:
