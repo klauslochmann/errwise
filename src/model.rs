@@ -137,7 +137,7 @@ pub struct ReviewInput {
 ///
 /// Set only in multi-run reviews. `None` means a single run or a re-scoring
 /// pass, where the agreement question does not arise and a finding blocks on
-/// its priority alone.
+/// its rule alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreement {
     /// Completed runs that reported this finding, directly or through an
@@ -354,6 +354,8 @@ fn default_new() -> BaselineStatus {
 pub enum BaselineStatus {
     New,
     Known,
+    /// No longer assigned: a reworded message at a known site is `Known`. Kept
+    /// so baselines and reports written by older versions still parse.
     Changed,
     Accepted,
     FalsePositive,

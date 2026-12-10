@@ -138,6 +138,19 @@ impl GitRepo {
         Ok(self.git_text(&["rev-parse", "HEAD"])?.trim().to_string())
     }
 
+    /// Tracked files whose work-tree content differs from `HEAD`: staged or
+    /// unstaged edits and deletions. Untracked files are not listed.
+    pub fn dirty_files(&self) -> Result<Vec<String>> {
+        let text = self.git_text(&["diff", "--no-ext-diff", "--name-only", "-z", "HEAD", "--"])?;
+        let mut files: Vec<String> = text
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
     pub fn merge_base(&self, base: &str, head: &str) -> Result<String> {
         Ok(self
             .git_text(&["merge-base", base, head])?

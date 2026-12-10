@@ -16,7 +16,8 @@ finding stops a merge.
   partial writes.
 - **The gate is a file, not a model.** The model names the rule it thinks applies; a versioned rule
   file, authored from observations and accepted by a human, decides what breaks a build, with no
-  severity and no confidence in the finding.
+  severity and no confidence in the finding. With several runs, a finding is advisory only when every
+  run named an advisory rule for it.
 - **A finding earns the gate.** By default it blocks only when independent runs agreed on it and an
   adversarial pass could not refute it.
 

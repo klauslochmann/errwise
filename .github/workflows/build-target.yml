@@ -42,8 +42,10 @@ jobs:
       - name: install cross
         if: inputs.cross
         run: cargo install cross --locked --git https://github.com/cross-rs/cross
-      - name: track Thegan main
-        run: cargo update -p thegan
+      # No `cargo update` here: every target builds the Thegan revision pinned in
+      # `Cargo.lock`, the one CI tested. Updating per job would ship a revision
+      # CI never saw, possibly a different one per target if `main` moved
+      # mid-release. Bump the lock in a pull request instead (see Cargo.toml).
       - name: build (cross)
         if: inputs.cross
         run: cross build --release --locked --target ${{ inputs.target }}

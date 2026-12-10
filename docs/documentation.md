@@ -86,7 +86,7 @@ Key flags and defaults:
 | `--max-steps` | `1000` | model rounds per review, the primary cost control |
 | `--max-file-bytes` | `200000` | largest file to review |
 | `--strict` | off | confine the read tools to the reviewed files |
-| `--baseline` / `--baseline-aware` | — | only `new`/`changed` findings block |
+| `--baseline` / `--baseline-aware` | — | only `new` findings block |
 | `--extend-prompt` | — | append project rules to the built-in prompt |
 
 Exit codes:
@@ -155,11 +155,17 @@ errwise baseline create --input .errwise/findings.raw.json \
   --output .errwise-baseline.json --scope error-handling
 ```
 
-Baseline states are `new`, `known`, `changed`, `accepted` and `false_positive`. With
-`--baseline-aware`, only `new` and `changed` findings can block. A finding that disappears from a
-later scan produces a `fixed` entry in `baseline-diff.json`. Fingerprints are
-`path:line_start-line_end`, so moved code can look new; treat baselines as a review aid, not proof of
-a fix.
+Baseline states are `new`, `known`, `accepted` and `false_positive` (`changed` is still read from
+older files but no longer assigned). With `--baseline-aware`, only `new` findings can block. A finding
+that disappears from a later scan produces a `fixed` entry in `baseline-diff.json`.
+
+A model's finding moves between runs: an edit above it shifts its lines, and the next run words the
+message differently. So a finding matches a baseline entry, one to one and nearest first, by the first
+of: the same fingerprint (`path:line_start-line_end`); the same path and a shared evidence quote,
+whitespace collapsed; the same path and overlapping lines. The last two also need the same `rule_id`
+when both name one. The message is never compared. Baselines written by older versions carry no
+quotes and match by fingerprint and overlap only; recreate them to get the quote match. Treat a
+baseline as a review aid, not proof of a fix.
 
 ### `errwise gym`
 
@@ -215,7 +221,8 @@ rules:
 ```
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
-match the run, `applies_to` non-empty, at least one rule, ids unique, statements non-empty. Unknown
+match the run, `applies_to` non-empty with valid globs, at least one rule, ids unique, statements
+non-empty. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
 
 The rules are appended to the review prompt as text; the model applies them as prose — they are
@@ -229,11 +236,20 @@ Blocking is the default.
 - A finding blocks unless the rule it names is marked `advisory`.
 - A finding that names **no** rule, or a rule id the file does not contain, blocks too — nothing
   pulled it to advisory.
+- A finding in a file outside the rule file's `applies_to` blocks: the rules do not govern it, so no
+  rule can pull it to advisory.
 - A run given **no rule file at all** blocks every finding it reports, and says so on stderr.
 
 The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
 the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
-authored disposition is the whole decision.
+authored disposition is the decision; which rule a finding belongs to is still the model's call.
+
+That call is the one place a model can open the gate: naming an advisory rule for a defect that
+belongs to a blocking one. A multi-run review guards it: a merged finding is advisory only when every
+run that reported it named an advisory rule. One run that names a blocking rule, an unknown one or
+none keeps it blocking, and the gate records the blocking rule. With `--runs 1` there is nothing to
+compare, and the run's own choice stands; keep advisory rules narrow, or use several runs, where that
+matters.
 
 Every finding falls into one of **three categories**, and `review.md`, the SARIF and the exit code all
 read the same one:
@@ -284,6 +300,11 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
 
 Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
 (default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).
+
+`--refute-max` spends its checks on the findings that would block first: a check only ever removes a
+block, so one spent on a non-blocking finding cannot change the exit code. A finding past the cap keeps
+its decision without a check, so one that would block, blocks; stderr warns, and `run.json` counts
+them under `refutation.skipped`.
 
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source revision, the prompt,
 the schema and the model: a verdict never survives a code change. `refutation.jsonl` is an

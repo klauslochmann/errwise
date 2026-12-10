@@ -25,14 +25,13 @@ use crate::model::{
     ScoredReport,
 };
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
-use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
 use crate::workspace::Workspace;
 
 use super::refute::{refute_findings, RefutationSummary};
 use super::{
-    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewMode,
-    ReviewOptions, ReviewOutcome, Reviewer, RunEnvironment,
+    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewOptions,
+    ReviewOutcome, Reviewer, RunEnvironment,
 };
 
 /// Runs per review when the caller does not ask for a specific count.
@@ -373,7 +372,7 @@ impl<'a> MultiReviewer<'a> {
 
         let profile = options.review.scope.unwrap_or_default().profile();
         let runs_total = outcomes.len();
-        let (union_input, dedup_report, run_runs, agreement_runs) = build_union(
+        let (union_input, dedup_report, run_runs, agreement_runs, rule_claims) = build_union(
             self.dedup_provider,
             self.provider,
             options,
@@ -389,11 +388,17 @@ impl<'a> MultiReviewer<'a> {
                 Some(crate::baseline::Baseline::load(path)?.apply(&mut report))
             }
             Some(path) => {
+                // As in a single run: every finding is new, and the baseline
+                // diff says so rather than being left out.
                 eprintln!(
-                    "errwise: baseline {} does not exist; all findings are new",
+                    "errwise: warning: baseline {} does not exist; all findings are new",
                     path.display()
                 );
-                None
+                let empty = crate::baseline::Baseline {
+                    version: 1,
+                    entries: Vec::new(),
+                };
+                Some(empty.apply(&mut report))
             }
             None => None,
         };
@@ -407,16 +412,6 @@ impl<'a> MultiReviewer<'a> {
         // readable file set of the review, which the individual runs did not
         // keep.
         let workspace = Workspace::discover(&options.review.repo)?;
-        let _source: Box<dyn Source + '_> = match &options.review.mode {
-            ReviewMode::Diff { head, .. } => {
-                let repo = workspace
-                    .git()
-                    .ok_or_else(|| anyhow::anyhow!("diff mode needs a git repository"))?;
-                let resolved = repo.resolve(head)?;
-                Box::new(GitSource::new(repo, resolved))
-            }
-            ReviewMode::Repo => Box::new(WorktreeSource::new(workspace.root())),
-        };
         let include = build_globs(&options.review.include)?;
         let exclude = build_globs(&options.review.exclude)?;
         let files: Vec<String> = workspace
@@ -424,12 +419,19 @@ impl<'a> MultiReviewer<'a> {
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
-        // The rules gate the union exactly as they gate a single run: the union
-        // finding carries the rule the model named, and the rule's disposition
-        // decides.
+        // The rules gate the union from the rule every run named for the
+        // finding: it is advisory only when all of them named an advisory rule.
+        // One run that names a blocking rule, or none, keeps it blocking, so a
+        // single run's choice of rule cannot open the gate.
         if let Some(rules) = &options.review.rules {
             for finding in &mut report.findings {
-                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref()));
+                let claims: Vec<Option<&str>> = match rule_claims.get(&finding.fingerprint) {
+                    Some(claims) if !claims.is_empty() => {
+                        claims.iter().map(Option::as_deref).collect()
+                    }
+                    _ => vec![finding.rule_id.as_deref()],
+                };
+                finding.gate = Some(rules.gate_for_claims(&claims, &finding.path));
             }
         }
         if gate_enabled {
@@ -595,6 +597,7 @@ pub(crate) async fn build_union(
     DedupReport,
     BTreeMap<String, BTreeSet<usize>>,
     BTreeMap<String, BTreeSet<usize>>,
+    BTreeMap<String, Vec<Option<String>>>,
 )> {
     let mut entries: Vec<UnionEntry> = Vec::new();
     for (offset, outcome) in outcomes.iter().enumerate() {
@@ -635,6 +638,7 @@ pub(crate) async fn build_union(
     } else {
         agreement_runs(&entries, &clusters, &agreement_clusters)
     };
+    let claims = merged_claims(&entries, &clusters);
     let mut merged = merge_clusters(&entries, &clusters);
     merged.sort_by(|a, b| {
         (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
@@ -655,6 +659,7 @@ pub(crate) async fn build_union(
         report,
         runs_seen,
         agreement_seen,
+        claims,
     ))
 }
 
@@ -1092,6 +1097,36 @@ fn merge_evidence(ordered: &[usize], entries: &[UnionEntry]) -> Vec<Evidence> {
     evidence
 }
 
+/// The rule each run's finding named, for every merged finding, keyed by the
+/// merged fingerprint. The gate reads all of them, not only the plurality the
+/// merged finding carries: one run that names a blocking rule keeps it blocking.
+fn merged_claims(
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+) -> BTreeMap<String, Vec<Option<String>>> {
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut result: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    for members in groups.values() {
+        let merged = if members.len() == 1 {
+            entries[members[0]].finding.clone()
+        } else {
+            merge_group(entries, members)
+        };
+        result.entry(merged.fingerprint()).or_default().extend(
+            members
+                .iter()
+                .map(|index| entries[*index].finding.rule_id.clone()),
+        );
+    }
+    result
+}
+
 /// Runs that reported each merged finding, keyed by the merged fingerprint.
 ///
 /// Keyed by the merged anchor, not by the cluster root: the union findings are
@@ -1192,7 +1227,10 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            advisory: finding.gate.as_ref().is_some_and(|gate| gate.blocks())
+            // No gate means a run without rules, where every finding blocks
+            // by default; missing the quorum is then what keeps it from
+            // blocking, and the reader has to be told.
+            advisory: finding.gate.as_ref().is_none_or(|gate| gate.blocks())
                 && baseline_blocks
                 && !quorum,
         });
@@ -3103,6 +3141,96 @@ mod tests {
         assert!(!agreement.quorum);
         assert!(!agreement.advisory);
         assert!(!report.blocks(true));
+    }
+
+    #[test]
+    fn merged_claims_keep_the_rule_of_every_run() {
+        let mut a = finding(PatternId::EH02, 17, 19, "a");
+        a.rule_id = Some("R1".into());
+        let mut b = finding(PatternId::EH02, 17, 19, "b");
+        b.rule_id = Some("R2".into());
+        let entries = vec![entry(a, 1), entry(b, 2)];
+        let claims = merged_claims(&entries, &[None, Some(0)]);
+        assert_eq!(claims.len(), 1);
+        let mut named: Vec<Option<String>> = claims.into_values().next().unwrap();
+        named.sort();
+        assert_eq!(named, vec![Some("R1".into()), Some("R2".into())]);
+    }
+
+    #[tokio::test]
+    async fn one_run_naming_a_blocking_rule_keeps_the_finding_blocking() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // R2 advisory: a run that names it alone could open the gate.
+        let fixture = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rules/error-handling.yaml"),
+        )
+        .unwrap();
+        let (head, tail) = fixture.split_once("- id: R2").unwrap();
+        let tail = tail.replacen("default: blocking", "default: advisory", 1);
+        let rules_path = output.path().join("rules.yaml");
+        std::fs::write(&rules_path, format!("{head}- id: R2{tail}")).unwrap();
+        let rules =
+            crate::rules::LoadedRules::load(&rules_path, crate::scope::ReviewScope::ErrorHandling)
+                .unwrap();
+
+        let blocking = payload(17, 19, "commit failure is swallowed");
+        let mut advisory = blocking.clone();
+        advisory["findings"][0]["rule_id"] = json!("R2");
+        let run = |both_advisory: bool| {
+            ScriptedProvider::new(
+                vec![
+                    advisory.clone(),
+                    if both_advisory {
+                        advisory.clone()
+                    } else {
+                        blocking.clone()
+                    },
+                ],
+                vec![],
+            )
+        };
+        for (both_advisory, blocks) in [(false, true), (true, false)] {
+            let provider = run(both_advisory);
+            let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+            options.review.rules = Some(rules.clone());
+            let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+            assert_eq!(outcome.report.findings.len(), 1);
+            let gate = outcome.report.findings[0].gate.as_ref().unwrap();
+            assert_eq!(gate.blocks(), blocks, "both advisory: {both_advisory}");
+            assert_eq!(outcome.run.blocking, blocks);
+        }
+    }
+
+    #[test]
+    fn a_finding_without_rules_that_misses_the_quorum_is_a_hint() {
+        let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        assert!(report.findings[0].gate.is_none());
+        let fingerprint = report.findings[0].fingerprint.clone();
+        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1]))]);
+        annotate_agreement(&mut report, &runs, 3, false);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert!(!agreement.quorum);
+        assert!(agreement.advisory);
+        assert!(!report.blocks(false));
+    }
+
+    #[tokio::test]
+    async fn a_missing_baseline_in_a_multi_run_marks_every_finding_new() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "swallowed"), payload(17, 19, "swallowed")],
+            vec![],
+        );
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        options.review.baseline_path = Some(output.path().join("no-such-baseline.json"));
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.report.findings.len(), 1);
+        let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
+        assert!(markdown.contains("Baseline: new: 1"), "{markdown}");
     }
 
     #[tokio::test]

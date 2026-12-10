@@ -93,9 +93,18 @@ pub struct RefutationSummary {
     pub errors: usize,
     pub cache_hits: usize,
     pub calls: usize,
+    /// Findings the mode selected that `--refute-max` left unchecked. They
+    /// keep the decision they had without a counter-check: one that would
+    /// block, blocks.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: usize,
     pub usage: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl RefutationSummary {
@@ -110,6 +119,7 @@ impl RefutationSummary {
             errors: 0,
             cache_hits: 0,
             calls: 0,
+            skipped: 0,
             usage: Vec::new(),
             reason: None,
         }
@@ -156,7 +166,12 @@ pub async fn refute_findings(
     // `All` checks every finding; `Blocking` only the ones the rules would let
     // block. The mode is the only difference — the pass itself and the record it
     // writes are the same.
-    let candidates: Vec<usize> = report
+    //
+    // `--refute-max` caps the calls. The findings that would block go first:
+    // a counter-check only ever removes a block, so a check spent on a finding
+    // that does not block cannot change the exit code, and a blocking finding
+    // left behind the cap would block without having been checked.
+    let (mut candidates, rest): (Vec<usize>, Vec<usize>) = report
         .findings
         .iter()
         .enumerate()
@@ -165,8 +180,19 @@ pub async fn refute_findings(
             _ => true,
         })
         .map(|(index, _)| index)
-        .take(options.max)
-        .collect();
+        .partition(|index| report.findings[*index].blocks(baseline_aware));
+    candidates.extend(rest);
+    let skipped = candidates.len().saturating_sub(options.max);
+    candidates.truncate(options.max);
+    // The fold below and the report follow the findings' own order.
+    candidates.sort_unstable();
+    if skipped > 0 {
+        eprintln!(
+            "errwise: warning: --refute-max {} left {skipped} finding(s) without a counter-check; \
+             they keep their decision, and one that would block, blocks",
+            options.max
+        );
+    }
 
     let cache_path = options
         .cache_path
@@ -187,6 +213,7 @@ pub async fn refute_findings(
         errors: 0,
         cache_hits: 0,
         calls: 0,
+        skipped,
         usage: Vec::new(),
         reason: None,
     };
@@ -900,6 +927,53 @@ mod tests {
         // Both were checked, and both verdicts landed on a finding.
         assert!(report.findings.iter().all(|f| f.refutation.is_some()));
         assert_eq!(summary.stands + summary.refuted + summary.unsure, 2);
+    }
+
+    /// The cap goes to the finding that would block, not to the first one in
+    /// the report, and what it leaves out is counted.
+    #[tokio::test]
+    async fn the_refute_cap_checks_blocking_findings_first() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(verdict_round(
+                "stands",
+                json!([{"path": "payment.py", "line": 19, "quote": "pass"}]),
+            )),
+        ]);
+        let mut report = two_findings_report();
+        // The first finding is advisory, the second would block.
+        report.findings[0].gate = Some(crate::model::Gate {
+            rule_id: Some("er-r01".into()),
+            disposition: crate::rules::Disposition::Advisory,
+        });
+        assert!(!report.findings[0].blocks(false));
+        assert!(report.findings[1].blocks(false));
+        let repo = repo_with_payment();
+        let profile = crate::scope::ReviewScope::default().profile();
+        let output = tempfile::tempdir().unwrap();
+        let summary = refute_findings(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::All,
+                parallel: 1,
+                max: 1,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            repo.path(),
+            &["payment.py".to_string()],
+            false,
+            "rev",
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.candidates, 1);
+        assert_eq!(summary.skipped, 1);
+        assert!(report.findings[0].refutation.is_none());
+        assert!(report.findings[1].refutation.is_some());
     }
 
     fn verdict_round(verdict: &str, evidence: Value) -> Completion {
