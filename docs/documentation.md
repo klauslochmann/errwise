@@ -18,6 +18,8 @@ Three commands, three artefacts:
 | curation | `errwise curate` | a rule file (candidate; a human accepts it) | no |
 | review | `errwise review repo\|diff` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
 
+`curate` reads either artefact back: an `exploration.json` or the `findings.json` a review writes.
+
 `exploration` and `review` share a decision-free kernel — file selection, the agent turn, the union of
 several runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`). They differ above it:
 exploration writes an artefact that carries **no verdict**, review applies the rules and writes the
@@ -109,12 +111,15 @@ as a gate — anything that carries a verdict will eventually be used as one.
 
 ### `errwise curate`
 
-Turns one or more exploration files plus the current rule file into a **candidate** rule file. One
+Turns one or more exploration or findings files plus the current rule file into a **candidate**
+rule file. `--from` takes either kind and repeats, so a batch mixes what an exploration saw and what
+a review reported; the findings of many runs are one curation's material. One
 model call, capped material; the model rewrites the file whole rather than proposing a diff.
 
 ```sh
 errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \
+  --from .errwise/findings.json \
   --provider openrouter --model <model>
 ```
 
@@ -125,6 +130,9 @@ silently:
 - a rule whose observations were all refuted is dropped;
 - ids must be unique and statements non-empty;
 - evidence is assembled from the cited observations, not written by the model.
+
+A file that is neither an exploration nor a findings file is a hard error; a run record is refused
+with a pointer to the findings file it wraps.
 
 A missing/unreadable input or an empty set of rules is a hard error. Nothing measures a candidate
 yet — a human reads it.

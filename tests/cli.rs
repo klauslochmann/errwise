@@ -2245,3 +2245,114 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
     );
     assert!(stderr.contains("exceed the unit budget"), "{stderr}");
 }
+
+/// A findings file as `review` writes it: one scored finding, no rules applied.
+fn findings_file(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("findings.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "findings": [{
+                "fingerprint": "abc",
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+                "confidence": 0.9
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn curate_learns_from_a_findings_file() {
+    // The model submits one rule that cites the finding the findings file
+    // carried: the key is `findings/f-0001`, one finding of one run.
+    let (url, requests, _handle) = mock_server(vec![tool_call_round(
+        "submit_rules",
+        serde_json::json!({
+            "rules": [{
+                "id": "swallowed-commit-error",
+                "statement": "A commit failure must not be swallowed.",
+                "default": "blocking",
+                "observation_ids": ["findings/f-0001"]
+            }]
+        }),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let output = errwise()
+        .args([
+            "curate",
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // The finding reached the model as material, not the raw file.
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        request.contains("findings/f-0001"),
+        "the finding key never reached the prompt:\n{request}"
+    );
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("swallowed-commit-error"), "{rules}");
+    assert!(rules.contains("learned_in: findings"), "{rules}");
+}
+
+#[test]
+fn curate_refuses_a_run_record() {
+    // A run record is not material: it carries counts, not findings. The run
+    // stops before any request and says which file to pass instead.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&serde_json::json!({"tool": "errwise", "findings": 1})).unwrap(),
+    )
+    .unwrap();
+    let output = errwise()
+        .args([
+            "curate",
+            "--from",
+            path.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+        ])
+        .env(
+            "ERRWISE_ENDPOINT_OPENAI",
+            "http://127.0.0.1:9/v1/chat/completions",
+        )
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(stderr.contains("run record"), "{stderr}");
+    assert!(stderr.contains("findings.json"), "{stderr}");
+}

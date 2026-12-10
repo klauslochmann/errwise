@@ -356,7 +356,7 @@ struct CurateArgs {
     /// The rule file to revise. Omitted starts an empty one.
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
-    /// Exploration files to learn from. Repeatable.
+    /// Exploration or findings files to learn from. Repeatable.
     #[arg(long = "from", value_name = "FILE", required = true)]
     sources: Vec<PathBuf>,
     /// Scope the curated rule file is written for.
@@ -859,7 +859,7 @@ async fn run(cli: Cli) -> Result<i32> {
             // The cheap check the curation job runs first: no material, no call.
             if material.observations.is_empty() {
                 println!(
-                    "errwise: nothing to curate — the {} exploration file(s) carry no observation",
+                    "errwise: nothing to curate — the {} material file(s) carry no observation",
                     args.sources.len()
                 );
                 return Ok(EXIT_OK);

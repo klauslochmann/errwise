@@ -98,7 +98,9 @@ pub async fn run(
 /// Name of the artefact an exploration run writes.
 pub const ARTIFACT: &str = "exploration.json";
 
-const KIND: &str = "errwise-exploration";
+/// The `kind` an exploration artefact carries, and how curation tells one apart
+/// from a findings file.
+pub const KIND: &str = "errwise-exploration";
 
 /// One `exploration.json`: what the runs saw, and how uncertain they were.
 ///
