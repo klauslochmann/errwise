@@ -150,22 +150,6 @@ The design, and that list kept up to date, is [docs/Legacy/rule-lifecycle.md](do
   of: `rule-lifecycle.md`, `repo-units.md`, `released-cli.md`, `gym.md`, `agreement-gate.md`,
   `refutation-pass.md` and the rest.
 
-## Where the vocabulary comes from
-
-The reliability patterns are not invented here. EH01–EH12 come from the exception-handling research
-Errwise started from; the reliability categories were extended from three published sources:
-
-- <https://arxiv.org/abs/2308.05014v2> and <https://doi.org/10.48550/arXiv.2308.05014>
-  — what practitioners report as the reliability defects that reach production;
-- <https://arxiv.org/abs/2512.20345> and <https://doi.org/10.48550/arXiv.2512.20345>
-  — the taxonomy those reports are classified against;
-- <https://gartsolutions.com/software-reliability/> — the operational checklist the categories were
-  checked against.
-
-None of them validates Errwise's precision. They say which defects are worth naming; whether Errwise
-names them correctly is measured in [docs/Legacy/gym.md](docs/Legacy/gym.md) and the campaigns next
-to it.
-
 ## Development
 
 ```sh
