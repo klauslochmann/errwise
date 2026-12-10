@@ -20,55 +20,51 @@ jobs:
           - { target: x86_64-apple-darwin,            os: macos-latest }
           - { target: aarch64-apple-darwin,           os: macos-latest }
           - { target: x86_64-pc-windows-msvc,         os: windows-latest }
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - name: musl tools
-        if: matrix.musl
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: toolchain
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - uses: Swatinem/rust-cache@v2
-        with: { key: "${{ matrix.target }}" }
-      - name: install cross
-        if: matrix.cross
-        run: cargo install cross --locked --git https://github.com/cross-rs/cross
-      - name: track Thegan main
-        run: cargo update -p thegan
-      - name: build (cross)
-        if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }}
-      - name: build
-        if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: package
-        run: |
-          set -euo pipefail
-          name="errwise-${{ matrix.target }}"
-          mkdir "$name"
-          bin="target/${{ matrix.target }}/release/errwise"
-          [ -f "$bin.exe" ] && bin="$bin.exe"
-          cp "$bin" README.md LICENSE "$name"/
-          tar czf "$name.tar.gz" "$name"
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          else
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-          fi
-      - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.target }}", path: "errwise-*.tar.gz*" }
+    uses: ./.github/workflows/build-target.yml
+    with:
+      target: ${{ matrix.target }}
+      os: ${{ matrix.os }}
+      musl: ${{ matrix.musl || false }}
+      cross: ${{ matrix.cross || false }}
+
+  # A macOS runner is occasionally reclaimed while the job is queued, which
+  # cancels the job before it runs a single step. `release` needs every build,
+  # so the published release would be silently skipped. A job cannot retry
+  # itself, so the macOS targets are built once more here when the first attempt
+  # failed or was cancelled; its upload overwrites the attempt-1 artifact for a
+  # target that had already succeeded.
+  build-macos-retry:
+    needs: build
+    if: ${{ needs.build.result == 'failure' || needs.build.result == 'cancelled' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-apple-darwin,  os: macos-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+    uses: ./.github/workflows/build-target.yml
+    with:
+      target: ${{ matrix.target }}
+      os: ${{ matrix.os }}
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-macos-retry]
+    # `always()` because the retry path leaves `build` failed even when every
+    # target is present after the retry; the guard step below is what decides.
+    if: ${{ always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
+      - name: every target present
+        run: |
+          set -euo pipefail
+          missing=0
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            [ -f "dist/errwise-$t.tar.gz" ] || { echo "missing errwise-$t.tar.gz" >&2; missing=1; }
+          done
+          [ "$missing" = 0 ] || exit 2
       - name: combined checksums
         run: |
           set -euo pipefail
