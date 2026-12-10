@@ -606,6 +606,10 @@ struct UnitSelection {
     inventory: Inventory,
 }
 
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
 fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSelection> {
     let include = build_globs(&options.include)?;
     let exclude = build_globs(&options.exclude)?;
@@ -619,6 +623,21 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
                 )
             })?;
             let resolved_head = repo.resolve(head)?;
+            // The diff, the inventory and the line ranges come from `head`, but
+            // the model's read tools, the evidence check and the counter-check
+            // read the work tree. If the two differ, the model would be shown
+            // line numbers of one revision and read the text of another, so a
+            // mismatch stops the run instead of producing misplaced evidence.
+            let checked_out = repo.head()?;
+            if checked_out != resolved_head {
+                anyhow::bail!(
+                    "diff mode reviews --head {head} ({}), but the work tree has {} checked out; \
+                     check out {head} first (on a pull request, pass `HEAD` as the head, or check \
+                     out the pull request's head commit)",
+                    short_sha(&resolved_head),
+                    short_sha(&checked_out),
+                );
+            }
             let merge_base = repo.merge_base(base, &resolved_head)?;
             let diff = repo.diff_unified_zero(&merge_base, &resolved_head)?;
             let scope = DiffScope::from_unified_diff(&diff);
@@ -734,6 +753,41 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
         // so the reach set, and anything that records it, is reproducible.
         additions.sort();
         readable_paths.extend(additions);
+    }
+    if diff_scope.is_some() {
+        // `head` is the checked-out commit (checked above), so only local edits
+        // can still make the work tree differ from what the diff describes. In
+        // a reviewed file that would misplace every line number: refuse. In a
+        // file that is only context, the model may read text that is not part
+        // of the revision: say so.
+        let repo = workspace
+            .git()
+            .ok_or_else(|| anyhow::anyhow!("a diff scope needs a git repository"))?;
+        let dirty: HashSet<String> = repo.dirty_files()?.into_iter().collect();
+        let mut edited: Vec<&str> = selected
+            .iter()
+            .map(|file| file.path.as_str())
+            .filter(|path| dirty.contains(*path))
+            .collect();
+        if !edited.is_empty() {
+            edited.sort_unstable();
+            anyhow::bail!(
+                "diff mode reviews the committed revision, but {} reviewed file(s) have local \
+                 changes: {}; commit or stash them first",
+                edited.len(),
+                edited.join(", ")
+            );
+        }
+        let context_edits = readable_paths
+            .iter()
+            .filter(|path| dirty.contains(path.as_str()))
+            .count();
+        if context_edits > 0 {
+            eprintln!(
+                "errwise: warning: {context_edits} context file(s) have local changes; the model \
+                 reads them as they are in the work tree"
+            );
+        }
     }
     let inventory = build_inventory(&selected, diff_scope.as_ref(), options.context_lines)?;
     let repo_head = workspace.head();
@@ -2468,6 +2522,110 @@ mod tests {
         run_git(&["add", "payment.py", "ledger.py"]);
         run_git(&["commit", "-q", "-m", "fixture"]);
         repo
+    }
+
+    /// `test_repo` plus a second commit that changes `ledger.py`, so a diff
+    /// from the first commit has something in it.
+    fn diff_repo() -> tempfile::TempDir {
+        let repo = test_repo();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["tag", "base"]);
+        std::fs::write(
+            repo.path().join("ledger.py"),
+            "def write():\n    raise\nthird line of the ledger\n",
+        )
+        .unwrap();
+        git(&["commit", "-q", "-am", "change"]);
+        git(&["tag", "change"]);
+        repo
+    }
+
+    fn diff_options(repo: &Path, output: &Path, head: &str) -> ReviewOptions {
+        ReviewOptions {
+            mode: ReviewMode::Diff {
+                base: "base".into(),
+                head: head.into(),
+            },
+            ..test_options(repo, output)
+        }
+    }
+
+    #[test]
+    fn diff_mode_reviews_the_checked_out_head() {
+        let repo = diff_repo();
+        let output = tempfile::tempdir().unwrap();
+        let workspace = Workspace::discover(repo.path()).unwrap();
+        let unit = select_unit(
+            &workspace,
+            &diff_options(repo.path(), output.path(), "HEAD"),
+        )
+        .unwrap();
+        let paths: Vec<&str> = unit.selected.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["ledger.py"]);
+    }
+
+    #[test]
+    fn diff_mode_refuses_a_head_that_is_not_checked_out() {
+        let repo = diff_repo();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["checkout", "-q", "base"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = tempfile::tempdir().unwrap();
+        let workspace = Workspace::discover(repo.path()).unwrap();
+        let Err(error) = select_unit(
+            &workspace,
+            &diff_options(repo.path(), output.path(), "change"),
+        ) else {
+            panic!("a head that is not checked out must be refused");
+        };
+        assert!(
+            format!("{error:#}").contains("checked out"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn diff_mode_refuses_local_edits_in_a_reviewed_file() {
+        let repo = diff_repo();
+        std::fs::write(repo.path().join("ledger.py"), "# edited\n").unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let workspace = Workspace::discover(repo.path()).unwrap();
+        let Err(error) = select_unit(
+            &workspace,
+            &diff_options(repo.path(), output.path(), "HEAD"),
+        ) else {
+            panic!("a locally edited reviewed file must be refused");
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("local") && message.contains("ledger.py"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn diff_mode_allows_local_edits_in_a_context_file() {
+        let repo = diff_repo();
+        std::fs::write(repo.path().join("payment.py"), "# edited\n").unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let workspace = Workspace::discover(repo.path()).unwrap();
+        select_unit(
+            &workspace,
+            &diff_options(repo.path(), output.path(), "HEAD"),
+        )
+        .unwrap();
     }
 
     fn valid_payload() -> Value {

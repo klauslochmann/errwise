@@ -25,14 +25,13 @@ use crate::model::{
     ScoredReport,
 };
 use crate::providers::{dedup_contract, ReviewProvider, ToolContract};
-use crate::source::{GitSource, Source, WorktreeSource};
 use crate::validate::dedup_schema_errors;
 use crate::workspace::Workspace;
 
 use super::refute::{refute_findings, RefutationSummary};
 use super::{
-    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewMode,
-    ReviewOptions, ReviewOutcome, Reviewer, RunEnvironment,
+    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewOptions,
+    ReviewOutcome, Reviewer, RunEnvironment,
 };
 
 /// Runs per review when the caller does not ask for a specific count.
@@ -407,16 +406,6 @@ impl<'a> MultiReviewer<'a> {
         // readable file set of the review, which the individual runs did not
         // keep.
         let workspace = Workspace::discover(&options.review.repo)?;
-        let _source: Box<dyn Source + '_> = match &options.review.mode {
-            ReviewMode::Diff { head, .. } => {
-                let repo = workspace
-                    .git()
-                    .ok_or_else(|| anyhow::anyhow!("diff mode needs a git repository"))?;
-                let resolved = repo.resolve(head)?;
-                Box::new(GitSource::new(repo, resolved))
-            }
-            ReviewMode::Repo => Box::new(WorktreeSource::new(workspace.root())),
-        };
         let include = build_globs(&options.review.include)?;
         let exclude = build_globs(&options.review.exclude)?;
         let files: Vec<String> = workspace
