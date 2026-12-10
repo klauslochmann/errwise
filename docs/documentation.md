@@ -221,7 +221,8 @@ rules:
 ```
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
-match the run, `applies_to` non-empty, at least one rule, ids unique, statements non-empty. Unknown
+match the run, `applies_to` non-empty with valid globs, at least one rule, ids unique, statements
+non-empty. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
 
 The rules are appended to the review prompt as text; the model applies them as prose — they are
@@ -235,11 +236,20 @@ Blocking is the default.
 - A finding blocks unless the rule it names is marked `advisory`.
 - A finding that names **no** rule, or a rule id the file does not contain, blocks too — nothing
   pulled it to advisory.
+- A finding in a file outside the rule file's `applies_to` blocks: the rules do not govern it, so no
+  rule can pull it to advisory.
 - A run given **no rule file at all** blocks every finding it reports, and says so on stderr.
 
 The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
 the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
-authored disposition is the whole decision.
+authored disposition is the decision; which rule a finding belongs to is still the model's call.
+
+That call is the one place a model can open the gate: naming an advisory rule for a defect that
+belongs to a blocking one. A multi-run review guards it: a merged finding is advisory only when every
+run that reported it named an advisory rule. One run that names a blocking rule, an unknown one or
+none keeps it blocking, and the gate records the blocking rule. With `--runs 1` there is nothing to
+compare, and the run's own choice stands; keep advisory rules narrow, or use several runs, where that
+matters.
 
 Every finding falls into one of **three categories**, and `review.md`, the SARIF and the exit code all
 read the same one:

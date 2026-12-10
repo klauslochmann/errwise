@@ -134,6 +134,9 @@ impl RuleFile {
         if self.rules.is_empty() {
             bail!("rule file has no rules");
         }
+        if let Err(error) = crate::review::build_globs(&self.applies_to) {
+            bail!("rule file `applies_to` has an invalid glob: {error:#}");
+        }
         let mut ids = BTreeSet::new();
         for rule in &self.rules {
             if rule.id.trim().is_empty() {
@@ -187,6 +190,16 @@ impl LoadedRules {
              blocks the build unless its rule is marked `advisory`; a finding whose `rule_id` is \
              unknown, or which names no rule at all, blocks too. Blocking is the default.\n",
         );
+        out.push_str(&format!(
+            "\nThese rules govern files matching {}. A finding in any other file blocks \
+             whatever rule it names.\n",
+            self.file
+                .applies_to
+                .iter()
+                .map(|glob| format!("`{glob}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
         for rule in &self.file.rules {
             let label = match rule.disposition {
                 Disposition::Blocking => "blocking",
@@ -226,21 +239,59 @@ impl LoadedRules {
         self.file.rules.iter().find(|rule| rule.id == id)
     }
 
+    /// Whether `path` is one of the files this rule file governs.
+    pub fn applies_to(&self, path: &str) -> bool {
+        // The globs compiled when the file was loaded, so they cannot fail here;
+        // if they somehow did, the file governs nothing and every finding
+        // blocks, which is the safe side.
+        crate::review::build_globs(&self.file.applies_to)
+            .map(|globs| globs.is_match(path))
+            .unwrap_or(false)
+    }
+
     /// The gate decision for one finding.
     ///
     /// Blocking is the default: a rule moves a finding to advisory only by
-    /// saying so. A finding that names no rule, or names one the file does not
-    /// contain, is not routed by anything and therefore blocks.
-    pub fn gate_for(&self, claimed: Option<&str>) -> Gate {
+    /// saying so. A finding that names no rule, names one the file does not
+    /// contain, or sits in a file outside the rule file's `applies_to`, is not
+    /// routed by anything and therefore blocks.
+    pub fn gate_for(&self, claimed: Option<&str>, path: &str) -> Gate {
+        let blocking = Gate {
+            rule_id: None,
+            disposition: Disposition::Blocking,
+        };
+        if !self.applies_to(path) {
+            return blocking;
+        }
         let Some(rule) = claimed.and_then(|id| self.rule(id)) else {
-            return Gate {
-                rule_id: None,
-                disposition: Disposition::Blocking,
-            };
+            return blocking;
         };
         Gate {
             rule_id: Some(rule.id.clone()),
             disposition: rule.disposition,
+        }
+    }
+
+    /// The gate decision for a finding several runs reported, from the rule
+    /// each of them named.
+    ///
+    /// The model names the rule, and a single run could open the gate by
+    /// naming an advisory rule for a defect that belongs to a blocking one. With
+    /// several runs, an advisory decision needs every run that saw the finding
+    /// to name an advisory rule: one run that names a blocking rule, an unknown
+    /// one or none at all keeps the finding blocking. A disagreement never
+    /// lowers the gate.
+    pub fn gate_for_claims(&self, claims: &[Option<&str>], path: &str) -> Gate {
+        let gates: Vec<Gate> = claims
+            .iter()
+            .map(|claim| self.gate_for(*claim, path))
+            .collect();
+        match gates.iter().find(|gate| gate.blocks()) {
+            Some(blocking) => blocking.clone(),
+            None => gates.into_iter().next().unwrap_or(Gate {
+                rule_id: None,
+                disposition: Disposition::Blocking,
+            }),
         }
     }
 
@@ -365,7 +416,7 @@ rules:
     #[test]
     fn a_blocking_rule_blocks() {
         let rules = loaded();
-        let gate = rules.gate_for(Some("R1"));
+        let gate = rules.gate_for(Some("R1"), "src/lib.rs");
         assert!(gate.blocks());
         assert_eq!(gate.rule_id.as_deref(), Some("R1"));
         assert_eq!(gate.disposition, Disposition::Blocking);
@@ -374,7 +425,7 @@ rules:
     #[test]
     fn an_advisory_rule_is_reported_and_does_not_block() {
         let rules = loaded();
-        let gate = rules.gate_for(Some("R2"));
+        let gate = rules.gate_for(Some("R2"), "src/lib.rs");
         assert!(!gate.blocks());
         assert_eq!(gate.disposition, Disposition::Advisory);
     }
@@ -382,7 +433,7 @@ rules:
     #[test]
     fn an_unknown_rule_id_blocks_by_default() {
         let rules = loaded();
-        let gate = rules.gate_for(Some("R-typo"));
+        let gate = rules.gate_for(Some("R-typo"), "src/lib.rs");
         assert!(gate.rule_id.is_none());
         assert_eq!(gate.disposition, Disposition::Blocking);
         assert!(gate.blocks());
@@ -391,9 +442,39 @@ rules:
     #[test]
     fn a_finding_that_names_no_rule_blocks_by_default() {
         let rules = loaded();
-        let gate = rules.gate_for(None);
+        let gate = rules.gate_for(None, "src/lib.rs");
         assert_eq!(gate.disposition, Disposition::Blocking);
         assert!(gate.blocks());
+    }
+
+    #[test]
+    fn an_advisory_rule_does_not_reach_outside_applies_to() {
+        let rules = loaded();
+        // The file governs `**/*.rs`; a Python finding is not routed by it.
+        let gate = rules.gate_for(Some("R2"), "tools/build.py");
+        assert!(gate.blocks());
+        assert!(gate.rule_id.is_none());
+    }
+
+    #[test]
+    fn an_invalid_applies_to_glob_is_refused() {
+        let text = file("error-handling").replace("[\"**/*.rs\"]", "[\"src/[\"]");
+        let error = load(&text).unwrap_err();
+        assert!(format!("{error:#}").contains("applies_to"), "{error:#}");
+    }
+
+    #[test]
+    fn every_run_must_name_an_advisory_rule_to_open_the_gate() {
+        let rules = loaded();
+        let path = "src/lib.rs";
+        assert!(!rules
+            .gate_for_claims(&[Some("R2"), Some("R2")], path)
+            .blocks());
+        let mixed = rules.gate_for_claims(&[Some("R2"), Some("R1"), Some("R2")], path);
+        assert!(mixed.blocks());
+        assert_eq!(mixed.rule_id.as_deref(), Some("R1"));
+        assert!(rules.gate_for_claims(&[Some("R2"), None], path).blocks());
+        assert!(rules.gate_for_claims(&[], path).blocks());
     }
 
     #[test]

@@ -372,7 +372,7 @@ impl<'a> MultiReviewer<'a> {
 
         let profile = options.review.scope.unwrap_or_default().profile();
         let runs_total = outcomes.len();
-        let (union_input, dedup_report, run_runs, agreement_runs) = build_union(
+        let (union_input, dedup_report, run_runs, agreement_runs, rule_claims) = build_union(
             self.dedup_provider,
             self.provider,
             options,
@@ -413,12 +413,19 @@ impl<'a> MultiReviewer<'a> {
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
-        // The rules gate the union exactly as they gate a single run: the union
-        // finding carries the rule the model named, and the rule's disposition
-        // decides.
+        // The rules gate the union from the rule every run named for the
+        // finding: it is advisory only when all of them named an advisory rule.
+        // One run that names a blocking rule, or none, keeps it blocking, so a
+        // single run's choice of rule cannot open the gate.
         if let Some(rules) = &options.review.rules {
             for finding in &mut report.findings {
-                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref()));
+                let claims: Vec<Option<&str>> = match rule_claims.get(&finding.fingerprint) {
+                    Some(claims) if !claims.is_empty() => {
+                        claims.iter().map(Option::as_deref).collect()
+                    }
+                    _ => vec![finding.rule_id.as_deref()],
+                };
+                finding.gate = Some(rules.gate_for_claims(&claims, &finding.path));
             }
         }
         if gate_enabled {
@@ -584,6 +591,7 @@ pub(crate) async fn build_union(
     DedupReport,
     BTreeMap<String, BTreeSet<usize>>,
     BTreeMap<String, BTreeSet<usize>>,
+    BTreeMap<String, Vec<Option<String>>>,
 )> {
     let mut entries: Vec<UnionEntry> = Vec::new();
     for (offset, outcome) in outcomes.iter().enumerate() {
@@ -624,6 +632,7 @@ pub(crate) async fn build_union(
     } else {
         agreement_runs(&entries, &clusters, &agreement_clusters)
     };
+    let claims = merged_claims(&entries, &clusters);
     let mut merged = merge_clusters(&entries, &clusters);
     merged.sort_by(|a, b| {
         (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
@@ -644,6 +653,7 @@ pub(crate) async fn build_union(
         report,
         runs_seen,
         agreement_seen,
+        claims,
     ))
 }
 
@@ -1079,6 +1089,36 @@ fn merge_evidence(ordered: &[usize], entries: &[UnionEntry]) -> Vec<Evidence> {
     }
     evidence.sort_by(|a, b| (&a.path, a.line, &a.quote).cmp(&(&b.path, b.line, &b.quote)));
     evidence
+}
+
+/// The rule each run's finding named, for every merged finding, keyed by the
+/// merged fingerprint. The gate reads all of them, not only the plurality the
+/// merged finding carries: one run that names a blocking rule keeps it blocking.
+fn merged_claims(
+    entries: &[UnionEntry],
+    clusters: &[Option<usize>],
+) -> BTreeMap<String, Vec<Option<String>>> {
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, cluster) in clusters.iter().enumerate() {
+        groups
+            .entry(cluster.unwrap_or(index))
+            .or_default()
+            .push(index);
+    }
+    let mut result: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    for members in groups.values() {
+        let merged = if members.len() == 1 {
+            entries[members[0]].finding.clone()
+        } else {
+            merge_group(entries, members)
+        };
+        result.entry(merged.fingerprint()).or_default().extend(
+            members
+                .iter()
+                .map(|index| entries[*index].finding.rule_id.clone()),
+        );
+    }
+    result
 }
 
 /// Runs that reported each merged finding, keyed by the merged fingerprint.
@@ -3092,6 +3132,66 @@ mod tests {
         assert!(!agreement.quorum);
         assert!(!agreement.advisory);
         assert!(!report.blocks(true));
+    }
+
+    #[test]
+    fn merged_claims_keep_the_rule_of_every_run() {
+        let mut a = finding(PatternId::EH02, 17, 19, "a");
+        a.rule_id = Some("R1".into());
+        let mut b = finding(PatternId::EH02, 17, 19, "b");
+        b.rule_id = Some("R2".into());
+        let entries = vec![entry(a, 1), entry(b, 2)];
+        let claims = merged_claims(&entries, &[None, Some(0)]);
+        assert_eq!(claims.len(), 1);
+        let mut named: Vec<Option<String>> = claims.into_values().next().unwrap();
+        named.sort();
+        assert_eq!(named, vec![Some("R1".into()), Some("R2".into())]);
+    }
+
+    #[tokio::test]
+    async fn one_run_naming_a_blocking_rule_keeps_the_finding_blocking() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        // R2 advisory: a run that names it alone could open the gate.
+        let fixture = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/rules/error-handling.yaml"),
+        )
+        .unwrap();
+        let (head, tail) = fixture.split_once("- id: R2").unwrap();
+        let tail = tail.replacen("default: blocking", "default: advisory", 1);
+        let rules_path = output.path().join("rules.yaml");
+        std::fs::write(&rules_path, format!("{head}- id: R2{tail}")).unwrap();
+        let rules =
+            crate::rules::LoadedRules::load(&rules_path, crate::scope::ReviewScope::ErrorHandling)
+                .unwrap();
+
+        let blocking = payload(17, 19, "commit failure is swallowed");
+        let mut advisory = blocking.clone();
+        advisory["findings"][0]["rule_id"] = json!("R2");
+        let run = |both_advisory: bool| {
+            ScriptedProvider::new(
+                vec![
+                    advisory.clone(),
+                    if both_advisory {
+                        advisory.clone()
+                    } else {
+                        blocking.clone()
+                    },
+                ],
+                vec![],
+            )
+        };
+        for (both_advisory, blocks) in [(false, true), (true, false)] {
+            let provider = run(both_advisory);
+            let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+            options.review.rules = Some(rules.clone());
+            let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+            assert_eq!(outcome.report.findings.len(), 1);
+            let gate = outcome.report.findings[0].gate.as_ref().unwrap();
+            assert_eq!(gate.blocks(), blocks, "both advisory: {both_advisory}");
+            assert_eq!(outcome.run.blocking, blocks);
+        }
     }
 
     #[tokio::test]

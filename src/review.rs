@@ -1513,7 +1513,7 @@ impl<'a> Reviewer<'a> {
         // decision here, where both the rules and the source are in reach.
         if let Some(rules) = &options.rules {
             for finding in &mut report.findings {
-                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref()));
+                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref(), &finding.path));
             }
         }
         let reviewed_files = selected.len();
