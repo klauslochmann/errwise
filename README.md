@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/instal
 ```
 
 The installer picks the binary for your machine from the latest release, verifies its SHA-256 and
-drops it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.4.0`);
+drops it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.4.1`);
 `ERRWISE_INSTALL_DIR` changes the directory.
 
 Pre-built binaries: Linux x86_64, aarch64 and armv7 (static musl), macOS x86_64 and aarch64, and
