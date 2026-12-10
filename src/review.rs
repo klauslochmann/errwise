@@ -137,7 +137,7 @@ pub use multi::{
 /// check consumes. `Diagnosis` is a run that is *not* a check — an exploration —
 /// and it leaves the SARIF out, so the output cannot be wired into a scanner by
 /// accident. The remaining artefacts stay as the record of what the run did.
-/// See `docs/rule-lifecycle.md`.
+/// See `docs/Legacy/rule-lifecycle.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArtefactMode {
     #[default]
@@ -177,7 +177,7 @@ pub struct KernelOptions {
     /// The adversarial counter-check the run applies to its findings.
     pub refute: RefuteOptions,
     /// How a repo-wide run forms its units. `off` keeps the single turn over
-    /// everything; see `docs/repo-units.md`.
+    /// everything; see `docs/Legacy/repo-units.md`.
     pub units: UnitPlan,
 }
 
@@ -250,7 +250,7 @@ pub struct ReviewOptions {
     /// How a repo-wide run forms its units. `off` keeps the single turn over
     /// every file; `pack` splits by budget; `plan` lets a model group first.
     /// Only repo mode has more than one unit; a diff run is small by nature.
-    /// See `docs/repo-units.md`.
+    /// See `docs/Legacy/repo-units.md`.
     pub units: UnitPlan,
 }
 

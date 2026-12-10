@@ -140,17 +140,15 @@ Not yet built: the promotion threshold that would let the gym authorise a rule, 
 a rule needs. The gym itself is built (`errwise gym prepare|run|score`) — it measures, it does not yet
 decide. Curation measures nothing yet — a human reads the candidate.
 
-The design, and that list kept up to date, is [docs/rule-lifecycle.md](docs/rule-lifecycle.md).
+The design, and that list kept up to date, is [docs/Legacy/rule-lifecycle.md](docs/Legacy/rule-lifecycle.md).
 
 ## Documentation
 
-- [docs/rule-lifecycle.md](docs/rule-lifecycle.md) — the design this branch implements.
-- [docs/repo-units.md](docs/repo-units.md) — repo-wide runs: why one turn does not work, and the
-  units, the block scanner and the model planner that are built from it.
-- [docs/released-cli.md](docs/released-cli.md) — the manual for the released tool: every command,
-  flag, artefact and measurement behind the released design.
-- [docs/gym.md](docs/gym.md), [docs/agreement-gate.md](docs/agreement-gate.md),
-  [docs/refutation-pass.md](docs/refutation-pass.md) — what was measured and why those passes exist.
+- [docs/documentation.md](docs/documentation.md) — the reference: every command and flag, the rule
+  file, the gate, the agreement quorum, the counter-check, the artefacts and the exit codes.
+- [docs/Legacy/](docs/Legacy/) — the design notes and the measurement campaigns this branch grew out
+  of: `rule-lifecycle.md`, `repo-units.md`, `released-cli.md`, `gym.md`, `agreement-gate.md`,
+  `refutation-pass.md` and the rest.
 
 ## Layout
 
@@ -163,7 +161,7 @@ The design, and that list kept up to date, is [docs/rule-lifecycle.md](docs/rule
 | `src/units.rs`, `src/planner.rs`, `src/blocks.rs` | the units: the deterministic packer, the model that groups the files, and the block scanner that cuts an oversized file |
 | `prompts/`, `schemas/` | the prompts and tool schemas, one per phase and scope (`<phase>-<scope>`) |
 | `tests/fixtures/gym/` | a synthetic repository with a known answer key |
-| `docs/` | the design (`rule-lifecycle.md`) and everything measured so far |
+| `docs/` | `documentation.md`, and under `Legacy/` the design notes and the campaign write-ups |
 
 ## Where the vocabulary comes from
 
@@ -178,7 +176,8 @@ Errwise started from; the reliability categories were extended from three publis
   checked against.
 
 None of them validates Errwise's precision. They say which defects are worth naming; whether Errwise
-names them correctly is measured in [docs/gym.md](docs/gym.md) and the campaigns next to it.
+names them correctly is measured in [docs/Legacy/gym.md](docs/Legacy/gym.md) and the campaigns next
+to it.
 
 ## Development
 

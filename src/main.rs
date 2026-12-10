@@ -637,7 +637,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             } else {
                 eprintln!(
-                    "errwise: warning: no --rules given; every finding this run reports blocks (see docs/rule-lifecycle.md)"
+                    "errwise: warning: no --rules given; every finding this run reports blocks (see docs/documentation.md)"
                 );
             }
             if args.runs <= 1 {

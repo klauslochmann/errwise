@@ -235,4 +235,4 @@ runs — that is what `experiments/prompt-ablation` does, and the result so far 
 that the prompt, not the loop, moves recall. The other is agreement with an
 independent reviewer, which is
 [`docs/cross-tool-baseline.md`](cross-tool-baseline.md). The tooling in
-[`experiments/`](../experiments/) applies to both.
+[`experiments/`](../../experiments/) applies to both.

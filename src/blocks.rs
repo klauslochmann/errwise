@@ -3,7 +3,7 @@
 //! A file larger than a unit's budget has to be reviewed in pieces, and a piece
 //! must not end in the middle of a function. This module cuts a file at its
 //! **block boundaries** — between sibling statements or items — without knowing
-//! the language. See `docs/repo-units.md`.
+//! the language. See `docs/Legacy/repo-units.md`.
 //!
 //! It uses two signals that hold in most languages:
 //!

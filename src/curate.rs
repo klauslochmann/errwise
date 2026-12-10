@@ -17,7 +17,7 @@
 //! - ids must be unique and statements non-empty.
 //!
 //! Everything else — the gym, the analysers, the promotion thresholds — is
-//! deliberately out of scope for this first version. See `docs/rule-lifecycle.md`.
+//! deliberately out of scope for this first version. See `docs/Legacy/rule-lifecycle.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -2,7 +2,7 @@
 //!
 //! A repo-wide run must not put every file of a selection into one agent turn:
 //! the context compacts mid-turn, drops what was read, and the model reads it
-//! again. The design behind the fix is in `docs/repo-units.md`. This module is
+//! again. The design behind the fix is in `docs/Legacy/repo-units.md`. This module is
 //! its **deterministic floor** — the part that needs neither a model nor a
 //! parser.
 //!

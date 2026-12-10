@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Seeded error-handling and reliability cases with known labels. See docs/gym.md.",
+  "description": "Seeded error-handling and reliability cases with known labels. See docs/Legacy/gym.md.",
   "cases": [
     {
       "id": "cfg-read-default",

@@ -5,7 +5,7 @@
 //! rule is a judgement about code and not a pattern to match — and each one
 //! carries what the gate needs: a disposition.
 //!
-//! The design is in `docs/rule-lifecycle.md`. Two properties matter here:
+//! The design is in `docs/Legacy/rule-lifecycle.md`. Two properties matter here:
 //!
 //! - **Blocking is the default.** A finding blocks unless its rule says
 //!   `advisory`; a rule that names no disposition blocks. Nothing about the

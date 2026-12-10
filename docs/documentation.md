@@ -1,0 +1,392 @@
+# Errwise — technical reference
+
+This is the reference for the current tool. The design notes and the measurement campaigns it grew
+out of live under [`Legacy/`](Legacy/) and describe earlier revisions; where the two disagree, this
+file and the binary describe what the tool does now.
+
+Errwise finds error-handling and reliability defects in a code review with an LLM. Its one rule
+throughout: **the model reports sites, and a rule file decides what blocks a build.** The model never
+assigns a severity, and nothing it says alone stops a merge.
+
+## Pipeline
+
+Three commands, three artefacts:
+
+| Stage | Command | Artefact | Gates CI? |
+| --- | --- | --- | --- |
+| exploration | `errwise exploration repo\|diff` | `exploration.json` | no |
+| curation | `errwise curate` | a rule file (candidate; a human accepts it) | no |
+| review | `errwise review repo\|diff` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
+
+`exploration` and `review` share a decision-free kernel — file selection, the agent turn, the union of
+several runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`). They differ above it:
+exploration writes an artefact that carries **no verdict**, review applies the rules and writes the
+SARIF a scanner reads.
+
+## Install
+
+Linux and macOS, no root:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/install.sh | sh
+```
+
+The installer detects the platform, downloads the release archive, verifies its SHA-256 and installs
+to `~/.local/bin`. `ERRWISE_INSTALL_DIR` changes the directory, `ERRWISE_VERSION` pins a tag. A
+missing or mismatched checksum aborts the install; there is no unverified fallback. The Linux
+binaries are statically linked against musl.
+
+From source needs Rust 1.85+:
+
+```sh
+git clone https://github.com/klauslochmann/errwise.git
+cd errwise
+cargo install --path .
+```
+
+Runtime requirements: Git (for `review diff`/`review repo`), an OpenAI or OpenRouter API key, and a
+model that supports tool calling. A review round must be a tool call; free-form answers are never
+parsed.
+
+## Commands
+
+### `errwise review repo|diff`
+
+The only command a CI job runs. It applies a rule file and gates.
+
+```sh
+export OPENROUTER_API_KEY=...
+
+# whole repository
+errwise review repo --rules errwise-rules.yaml \
+  --repo . --scope error-handling --include 'src/**/*.rs' \
+  --provider openrouter --model deepseek/deepseek-v4.1-flash --runs 3
+
+# a pull request
+errwise review diff --rules errwise-rules.yaml \
+  --repo . --base origin/main --head HEAD \
+  --provider openai --model gpt-5.1 --runs 1
+```
+
+Key flags and defaults:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--rules` | none | the project rule file. Without it, **every finding blocks** (see [The gate](#the-gate)) |
+| `--scope` | `error-handling` | `error-handling` (EH01–EH12), `reliability` (RE13–RE16) or `all` |
+| `--include` / `--exclude` | `**` / built-in list | globs; repeatable; the glob matches whole paths |
+| `--runs` | `3` | independent reviews merged by the union; `1` is the cheap single pass |
+| `--dedup` | `llm` | `llm`, `exact` or `off` |
+| `--refute` | `all` | `all`, `blocking` or `off` |
+| `--units` | `plan` | `plan`, `pack` or `off` — how a repo run is split |
+| `--unit-bytes` / `--unit-files` | `65536` / `8` | unit size bounds |
+| `--unit-parallel` / `--refute-parallel` | `5` / `5` | concurrency |
+| `--max-steps` | `1000` | model rounds per review, the primary cost control |
+| `--max-file-bytes` | `200000` | largest file to review |
+| `--strict` | off | confine the read tools to the reviewed files |
+| `--baseline` / `--baseline-aware` | — | only `new`/`changed` findings block |
+| `--extend-prompt` | — | append project rules to the built-in prompt |
+
+Exit codes:
+
+- `0` — completed, no blocking finding.
+- `1` — at least one blocking finding.
+- `2` — a technical or validation failure. A failed review is never reported as a clean pass.
+
+### `errwise exploration repo|diff`
+
+Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.
+
+```sh
+errwise exploration repo --repo . --include 'src/**' \
+  --provider openrouter --model <model> --output .errwise/exploration
+```
+
+`exploration.json` records, per observation, what was reported and how uncertain the runs were: how
+many runs reported it (`support`) and what the counter-check said about it. It is deliberately useless
+as a gate — anything that carries a verdict will eventually be used as one.
+
+### `errwise curate`
+
+Turns one or more exploration files plus the current rule file into a **candidate** rule file. One
+model call, capped material; the model rewrites the file whole rather than proposing a diff.
+
+```sh
+errwise curate --rules errwise-rules.next.yaml \
+  --from .errwise/exploration/exploration.json \
+  --provider openrouter --model <model>
+```
+
+What the model proposes, the harness checks, and every check is reported rather than applied
+silently:
+
+- every rule must cite the observations it was learned from, and they must exist;
+- a rule whose observations were all refuted is dropped;
+- ids must be unique and statements non-empty;
+- evidence is assembled from the cited observations, not written by the model.
+
+A missing/unreadable input or an empty set of rules is a hard error. Nothing measures a candidate
+yet — a human reads it.
+
+### `errwise validate`
+
+Checks a findings file against the strict schema and the source evidence, offline, without an API
+key:
+
+```sh
+errwise validate --input findings.json --repo .
+```
+
+It defaults to `--scope error-handling`; pass the scope that produced the input.
+
+### `errwise baseline`
+
+```sh
+errwise baseline create --input .errwise/findings.raw.json \
+  --output .errwise-baseline.json --scope error-handling
+```
+
+Baseline states are `new`, `known`, `changed`, `accepted` and `false_positive`. With
+`--baseline-aware`, only `new` and `changed` findings can block. A finding that disappears from a
+later scan produces a `fixed` entry in `baseline-diff.json`. Fingerprints are
+`path:line_start-line_end`, so moved code can look new; treat baselines as a review aid, not proof of
+a fix.
+
+### `errwise gym`
+
+A synthetic benchmark with a known answer key (seeded defects plus deliberate benign twins).
+
+```sh
+errwise gym prepare --repo-dir .errwise-gym/repo
+errwise gym run --repo-dir .errwise-gym/repo --output .errwise-gym/review \
+  --scope reliability --provider openrouter --model <model> --runs 1
+errwise gym score --input .errwise-gym/review/findings.json
+```
+
+`gym run` grades only the selected scope; `gym score` defaults to `all`. Scoring is offline and
+deterministic. See [`Legacy/gym.md`](Legacy/gym.md) for the corpus and for the per-model numbers
+(`gpt-6-sol` 63/78 found, precision 1.000; `gpt-6-luna` 54/78, precision 1.000, on the hardened
+corpus).
+
+### `errwise health`
+
+One forced tool call that answers whether the configuration works at all, with a classified failure
+rather than "the request failed":
+
+```sh
+errwise health --provider openrouter --model deepseek/deepseek-v4.1-flash
+```
+
+The API key is reported by variable name, length and a truncated SHA-256 — never by value. Exit `0`
+when the probe answered, `2` otherwise.
+
+## The rule file
+
+A rule file is the project's own review rules, written down once.
+
+```yaml
+kind: errwise-rules
+version: 1
+scope: error-handling
+applies_to: ["**/*.rs"]
+rules:
+  - id: EH-PARTIAL-WRITE
+    statement: A file must not be truncated in place; a failed write must leave the original content intact.
+    default: blocking            # blocking | advisory
+    gym_labels: [EH08]           # measurement and reporting only; never read by the gate
+    evidence:
+      - repo: example
+        commit: 1a2b3c4
+        path: src/tools/edit.rs
+        lines: 29-32
+    benign_twins:
+      - path: src/fs/write_atomic.rs
+        lines: 40-48
+        why: writes a temp file and renames it, so the original is never truncated
+```
+
+The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
+match the run, `applies_to` non-empty, at least one rule, ids unique, statements non-empty. Unknown
+fields are rejected (a typo is an error, not something silently ignored).
+
+The rules are appended to the review prompt as text; the model applies them as prose — they are
+judgements about code, not patterns. The file is the contract and the memory both: curation maintains
+it, review applies it.
+
+## The gate
+
+Blocking is the default.
+
+- A finding blocks unless the rule it names is marked `advisory`.
+- A finding that names **no** rule, or a rule id the file does not contain, blocks too — nothing
+  pulled it to advisory.
+- A run given **no rule file at all** blocks every finding it reports, and says so on stderr.
+
+The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
+the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
+authored disposition is the whole decision.
+
+Every finding falls into one of **three categories**, and `review.md`, the SARIF and the exit code all
+read the same one:
+
+- **likely false positive** — the counter-check refuted it. `review.md` groups it last; SARIF raises
+  it as a `note`.
+- **non-blocking** — reported, not worth a gate: the counter-check could not settle it (`unsure`), or
+  a rule marked it `advisory`. SARIF raises it as a `warning`.
+- **blocking** — it stops the gate. SARIF raises it as an `error`, and the exit code is `1`.
+
+`run.json` counts the three under `categories`.
+
+## Agreement and the quorum
+
+A multi-run review merges the runs. A finding blocks only for a strict majority of the completed runs:
+
+- `required = runs_total / 2 + 1`
+- `quorum = runs_seen * 2 > runs_total`
+
+| completed runs | 1 | 2 | 3 | 4 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| must report to block | 1 | 2 | 2 | 3 | 3 |
+
+A finding that would block by its rule but misses the quorum is still reported, keeps its rule, and is
+marked as a hint: `review.md` prints `advisory, not blocking`, `findings.jsonl` carries
+`advisory: true`, SARIF raises it as a `warning`, and it never changes the exit code. With `--runs 1`
+there is no quorum, and a finding blocks on its rule alone. `--dedup off` disables the gate (there is
+no union to confirm against), and `run.json` says so.
+
+A failed run carries no findings and is not in the denominator, so a failure lowers the bar; `run.json`
+and stderr warn when it happens.
+
+## The counter-check (refutation)
+
+Before a finding is believed, a bounded agentic call tries to **refute** it from the code — the
+caller, the configuration, the language. A refutation is a verdict about the code the check read; the
+verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `unsure`.
+
+- It runs on the **union, once**, after the agreement gate, so a finding without a quorum is not a
+  candidate under `--refute blocking`.
+- It runs on **every finding** by default (`--refute all`); `--refute blocking` checks only the ones
+  that would gate, `--refute off` skips it.
+- It can only ever **remove** a block. A `refuted` finding becomes a likely false positive; an
+  `unsure` finding is reported and does not gate.
+
+Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
+(default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).
+
+Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source revision, the prompt,
+the schema and the model: a verdict never survives a code change. `refutation.jsonl` is an
+append-only progress log, flushed line by line. `run.json` carries a `refutation` summary.
+
+## Repeated runs and deduplication
+
+`--runs N` runs the review N times and merges the findings by the union; each inner review is kept in
+`run-1/`, `run-2/`, … The merged output adds `runs.json`, `findings.union.json`, `dedup-report.json`,
+`dedup.jsonl` and the verdict cache `dedup-cache.jsonl`. Dedup modes: `llm` (default, the model
+adjudicates candidate pairs), `exact` (identical fingerprints only), `off` (keep every run's findings
+separate; disables the gate). If LLM adjudication cannot finish, it falls back to `exact`.
+
+A pair the dedup adjudicated as `unsure` counts towards agreement without merging the findings.
+
+## Repo-wide runs: units
+
+One turn over a whole repository is where recall collapses: the transcript is compacted mid-run and
+the model re-reads the same files. So the kernel forms **units** first:
+
+- a model groups the files (`--units plan`, the default) and the packer turns the groups into
+  budget-sized units; on any failure it falls back to `pack` (no model call);
+- a file too large for one unit is cut at its block boundaries;
+- each unit is reviewed on its own, up to `--unit-parallel` at once (default 5), and the results are
+  merged in plan order, so the report does not depend on completion order.
+
+`--unit-reach unit` (default) confines a unit's read tools to its own files; `repo` lets them reach the
+whole repository so a unit can cite its callers. `--max-units` fails instead of silently truncating an
+oversized scan.
+
+### The review loop
+
+Each unit is one turn of Thegan's agent loop, not a single prompt. The model starts from an inventory
+of the unit's files and reviewed lines — and no source text — and calls `read` and `grep` before it
+submits. Reach and cost are bounded, but a unit is not sealed: a defect often depends on its caller, so
+the read tools reach the repository root while the reviewed unit stays the *reportable* scope.
+
+## Scopes
+
+`--scope` selects the vocabulary and, with it, the system prompt and the submission schema together:
+`error-handling` (EH01–EH12, default), `reliability` (RE13–RE16), `all` (both, experimental). A scope
+is not just an output filter: a run cannot ask for one vocabulary and validate against another.
+`run.json` records the scope and the hashes of the prompt and schema actually used.
+
+`--extend-prompt FILE` appends project rules after the built-in prompt; the built-in text stays in
+force. `run.json` records the extension path and digest, so an extended run never shares a prompt
+digest with the built-in run of the same scope.
+
+## Providers and environment
+
+`--provider openai|openrouter`, `--model <id>`, `--temperature` (omitted means the provider default),
+`--provider-slug` (pin an OpenRouter upstream), `--no-reasoning`.
+
+| Variable | Effect |
+| --- | --- |
+| `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | the credential |
+| `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_OPENAI`, `ERRWISE_ENDPOINT_OPENROUTER` | override the endpoint |
+| `ERRWISE_HEADERS`, `…_OPENAI`, `…_OPENROUTER` | extra headers (`Name: value; …`) |
+| `ERRWISE_INSECURE_TLS` | `1`/`true`/`on` to skip certificate verification (recorded as weaker evidence) |
+| `ERRWISE_REASONING_EFFORT` / `ERRWISE_REASONING_EFFORT_OPENROUTER` | reasoning effort, provider-specific |
+| `ERRWISE_DEBUG_DIR` | dump every request and response for debugging |
+
+Header values are never written to a record — they may be credentials. Header *names* are recorded.
+
+## Artefacts
+
+Written to `--output` (default `.errwise/`):
+
+| File | What it holds |
+| --- | --- |
+| `review.md` | the human-readable review, grouped by the three categories |
+| `findings.raw.json` | the observations as submitted |
+| `findings.json` | the scored report: the gate decision, baseline status, agreement, refutation |
+| `findings.jsonl` | one flat finding per line (adds `runs_seen`, `runs_required`, `advisory`, `refuted`, `refutation_verdict`) |
+| `results.sarif` | SARIF 2.1.0 for code scanning |
+| `run.json` | status, model, sampling, scope, prompt/schema hashes, endpoint, `categories`, `agreement`, `refutation` |
+| `refutation.jsonl`, `refute-cache.jsonl` | the counter-check progress and its cache |
+| `coverage.json` | reviewed and skipped files (repo mode) |
+| `units/unit-NNN/status.json`, `rounds.jsonl` | per-unit attempts and the live round log |
+
+## GitHub Action
+
+`action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
+code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
+`rules`, `errwise-version`. Without `rules`, a run cannot be told to soften anything, so every finding
+blocks — pass a rule file. SARIF upload to code scanning needs `security-events: write`.
+
+## Privacy, cost and scope
+
+- Selected source and prompts are sent to the configured provider; check its data policy before
+  reviewing private code.
+- Cost depends on repository size, model and `--runs`; start with `--runs 1` and a narrow diff.
+- Findings are not proof of a defect. Review them like any other automated review comment.
+- Errwise reviews error handling and selected reliability mechanisms; it is not a general reviewer.
+
+## Development
+
+```sh
+cargo fmt -p errwise
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+Tests cover the rule gate, severity-leak rejection, evidence verification, baseline transitions, CLI
+exit codes, provider request shape and multi-run merging.
+
+## Where the vocabulary comes from
+
+EH01–EH12 are adapted from the exception-handling research Errwise started from; the reliability
+categories RE13–RE16 extend it from three published sources (a federated-learning bug study, a study
+of distributed deep-learning systems, and an SRE reliability checklist). None of them validates
+Errwise's precision. The full citations and the per-category assessment are in
+[`Legacy/reliability-review.md`](Legacy/reliability-review.md) and the reliability section of
+[`Legacy/released-cli.md`](Legacy/released-cli.md).
+
+## License
+
+Apache-2.0. See [LICENSE](../LICENSE).

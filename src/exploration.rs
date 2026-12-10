@@ -8,7 +8,7 @@
 //! That is the point. Anything that carries a verdict will eventually be used as
 //! a gate, and an exploration run is not a gate: it is the raw material a
 //! curation pass turns into the rules `review` applies. The full design is in
-//! `docs/rule-lifecycle.md`; this module is the first step of it — the artefact,
+//! `docs/Legacy/rule-lifecycle.md`; this module is the first step of it — the artefact,
 //! without a change to what the pipeline finds.
 
 use std::path::{Path, PathBuf};

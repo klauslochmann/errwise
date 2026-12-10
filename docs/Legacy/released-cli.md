@@ -14,7 +14,7 @@ This is the manual for the released tool: `errwise review`, `validate`,
 
 The direction this repository is moving in — three commands, a rule file, and a
 gate whose default is blocking — is in [rule-lifecycle.md](rule-lifecycle.md),
-summarised at the top of the [README](../README.md). Where the two disagree, this
+summarised at the top of the [README](../../README.md). Where the two disagree, this
 file describes what the released binary does.
 
 > **Early technical preview:** v0.3.0 is the third release. The CLI is the
@@ -693,9 +693,9 @@ findings file.
 
 ## GitHub Action
 
-[`action.yml`](../action.yml) installs the released binary (checksum verified),
+[`action.yml`](../../action.yml) installs the released binary (checksum verified),
 runs a review and exposes its exit code. A workflow example is in
-[`.github/workflows/review-example.yml`](../.github/workflows/review-example.yml):
+[`.github/workflows/review-example.yml`](../../.github/workflows/review-example.yml):
 
 ```yaml
       - uses: klauslochmann/errwise@v0.3.0
@@ -950,4 +950,4 @@ multi-run merging.
 
 ## License
 
-Apache-2.0. See [LICENSE](../LICENSE).
+Apache-2.0. See [LICENSE](../../LICENSE).

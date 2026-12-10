@@ -217,7 +217,7 @@ These cases are deliberately small and synthetic. They test whether a reviewer
 can recognise a visible mechanism and distinguish it from a safe twin; they do
 not estimate production precision or prove that a real codebase has the
 same defect. The reliability extension and its sources are documented in the
-[README](../README.md#reliability-categories-re13re16).
+[README](../../README.md#reliability-categories-re13re16).
 
 The first two-model run on this corpus — `openai/gpt-6-sol` and
 `openai/gpt-6-luna`, one run each, at a pinned reasoning effort — is written up
