@@ -1,0 +1,29 @@
+name: thegan-main
+
+# Errwise pins Thegan in Cargo.lock, and the release builds that pin. This
+# job tests against the current Thegan `main` instead, without committing
+# anything, so a break in the agent loop shows up before the lock is bumped.
+
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: track Thegan main
+        run: |
+          cargo update -p thegan
+          git diff --stat Cargo.lock
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets

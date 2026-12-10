@@ -27,9 +27,11 @@ sha2 = "0.10"
 # agent in-process and wants neither a long-poll service nor subprocesses.
 #
 # Tracks Thegan `main`: errwise should run the current agent loop, not a
-# revision frozen at the last bump. Cargo still builds whatever revision is in
-# `Cargo.lock`; refresh it with `cargo update -p thegan` (the release build does
-# this, so a release compiles against the then-current main).
+# revision frozen at the last bump. Cargo builds the revision in `Cargo.lock`,
+# and so does the release, so a release ships exactly what CI tested. Bump it
+# with `cargo update -p thegan` in a pull request before a release; the
+# `thegan-main` workflow tests the current `main` weekly, so a break shows up
+# before the bump.
 thegan = { git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
