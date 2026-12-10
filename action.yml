@@ -1,5 +1,5 @@
 name: Errwise
-description: Evidence-backed error-handling and reliability review with deterministic priorities
+description: Evidence-backed error-handling and reliability review. The model observes; your rule file decides what blocks.
 author: Errwise contributors
 branding:
   icon: alert-triangle
@@ -32,8 +32,8 @@ inputs:
     description: Review profile (error-handling, reliability, all)
     required: false
     default: error-handling
-  policy:
-    description: Optional policy YAML path; defaults to the selected scope's policy
+  rules:
+    description: Rule file this run applies; the project's own rules, written down once
     required: false
     default: ""
   baseline:
@@ -44,18 +44,14 @@ inputs:
     description: Block only on new/changed findings when baseline is set
     required: false
     default: "false"
-  fail-on:
-    description: Comma-separated blocking priorities
-    required: false
-    default: P0,P1
   runs:
     description: Independent reviews to merge; 1 is the cheapest
     required: false
     default: "3"
   refute:
-    description: Counter-check blocking findings before reporting (blocking or off)
+    description: Counter-check findings before reporting (all, blocking or off)
     required: false
-    default: blocking
+    default: all
   refute-model:
     description: Optional model for the counter-check; defaults to the review model
     required: false
@@ -72,14 +68,18 @@ inputs:
     description: Optional newline- or comma-separated exclude globs
     required: false
     default: ""
-  max-units:
-    description: Hard cap on review units / LLM calls
+  unit-bytes:
+    description: Largest unit in bytes when units are on; roughly four bytes a token
     required: false
-    default: "100"
-  max-unit-chars:
-    description: Review unit size in characters of source; groups files into units
+    default: "65536"
+  unit-files:
+    description: Most files in one unit when units are on; 0 means no cap
     required: false
-    default: "60000"
+    default: "8"
+  unit-parallel:
+    description: Units in flight at once
+    required: false
+    default: "5"
   max-file-bytes:
     description: Maximum source file size in bytes
     required: false
@@ -161,15 +161,15 @@ runs:
         INPUT_HEAD: ${{ inputs.head }}
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_SCOPE: ${{ inputs.scope }}
-        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_RULES: ${{ inputs.rules }}
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_BASELINE_AWARE: ${{ inputs.baseline-aware }}
-        INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_OUTPUT: ${{ inputs.output }}
         INPUT_INCLUDE: ${{ inputs.include }}
         INPUT_EXCLUDE: ${{ inputs.exclude }}
-        INPUT_MAX_UNITS: ${{ inputs.max-units }}
-        INPUT_MAX_UNIT_CHARS: ${{ inputs.max-unit-chars }}
+        INPUT_UNIT_BYTES: ${{ inputs.unit-bytes }}
+        INPUT_UNIT_FILES: ${{ inputs.unit-files }}
+        INPUT_UNIT_PARALLEL: ${{ inputs.unit-parallel }}
         INPUT_MAX_FILE_BYTES: ${{ inputs.max-file-bytes }}
         INPUT_CONTEXT_LINES: ${{ inputs.context-lines }}
         INPUT_RUNS: ${{ inputs.runs }}
@@ -180,17 +180,18 @@ runs:
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
         case "$INPUT_PROVIDER" in openai|openrouter) ;; *) echo "provider must be openai or openrouter" >&2; exit 2 ;; esac
         case "$INPUT_SCOPE" in error-handling|reliability|all) ;; *) echo "scope must be error-handling, reliability or all" >&2; exit 2 ;; esac
-        case "$INPUT_REFUTE" in blocking|off) ;; *) echo "refute must be blocking or off" >&2; exit 2 ;; esac
+        case "$INPUT_REFUTE" in all|blocking|off) ;; *) echo "refute must be all, blocking or off" >&2; exit 2 ;; esac
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
-          --scope "$INPUT_SCOPE" --fail-on "$INPUT_FAIL_ON" --output "$INPUT_OUTPUT"
-          --max-units "$INPUT_MAX_UNITS" --max-unit-chars "$INPUT_MAX_UNIT_CHARS"
+          --scope "$INPUT_SCOPE" --output "$INPUT_OUTPUT"
+          --unit-bytes "$INPUT_UNIT_BYTES" --unit-files "$INPUT_UNIT_FILES"
+          --unit-parallel "$INPUT_UNIT_PARALLEL"
           --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES"
           --runs "$INPUT_RUNS" --refute "$INPUT_REFUTE")
         [[ -z "$INPUT_REFUTE_MODEL" ]] || args+=(--refute-model "$INPUT_REFUTE_MODEL")
         if [[ "$INPUT_MODE" == "diff" ]]; then
           args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")
         fi
-        [[ -z "$INPUT_POLICY" ]] || args+=(--policy "$INPUT_POLICY")
+        [[ -z "$INPUT_RULES" ]] || args+=(--rules "$INPUT_RULES")
         [[ -z "$INPUT_BASELINE" ]] || args+=(--baseline "$INPUT_BASELINE")
         [[ "$INPUT_BASELINE_AWARE" == "true" ]] && args+=(--baseline-aware)
         while IFS= read -r pattern; do
