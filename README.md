@@ -98,6 +98,7 @@ errwise exploration repo --repo . --include 'src/**' \
   --provider openrouter --model <model> --output .errwise/exploration
 
 # Curate: turn what was seen into rules. A frontier model authors; you accept.
+# `--from` takes exploration files and review findings files, and repeats.
 errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \
   --provider openrouter --model <model>
@@ -123,7 +124,9 @@ flowchart LR
 1. **What was seen?** `errwise exploration` reads the code and writes observations down. It carries
    **no verdict**: no priority, no blocking flag, no exit code. It is raw material, deliberately
    useless as a gate, because anything that carries a verdict will eventually be used as one.
-2. **What is worth remembering?** `errwise curate` turns observations into a **rule file**. A
+2. **What is worth remembering?** `errwise curate` turns observations into a **rule file**. Its
+   `--from` takes exploration files and the `findings.json` of a review, repeatable, so knowledge
+   from many review rounds can be curated together. A
    frontier model authors the rules; the harness checks what it proposes (that the evidence exists,
    that the ids are unique); a human accepts the candidate. A rule is learned only from observations
    that **stood**; an observation that was refuted becomes a rule's `benign_twins` instead.

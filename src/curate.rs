@@ -1,4 +1,9 @@
-//! Primitive curation: turn exploration files into a rule file.
+//! Primitive curation: turn exploration and findings files into a rule file.
+//!
+//! Two kinds of material feed a curation. An **exploration** is a review agent
+//! looking at code without a verdict; a **findings** file is the scored result
+//! of one review, or of the union of several runs. Both carry what a rule is
+//! learned from, so knowledge from many review rounds can be curated together.
 //!
 //! The principle is the one from thegan's memory: **distil, then curate**. A
 //! distillation reads raw material and keeps what is durable; a curation reads
@@ -26,6 +31,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exploration::ExplorationDocument;
+use crate::model::ScoredReport;
 use crate::rules::{BenignTwin, Disposition, EvidenceRef, Rule, RuleFile};
 
 /// The tool the curation model submits through.
@@ -49,8 +55,9 @@ pub const MAX_RULES: usize = 40;
 pub struct ObservationRef {
     /// `obs-0001` within its exploration, qualified as `<exploration>/<id>`.
     pub key: String,
-    /// The exploration file it came from.
-    pub exploration: String,
+    /// The material file it came from: the file stem of the exploration or
+    /// findings file it was read from.
+    pub source: String,
     pub pattern: String,
     pub path: String,
     pub line_start: usize,
@@ -81,22 +88,31 @@ pub struct Material {
     pub omitted: usize,
 }
 
-/// Read every exploration file and collect its observations.
-pub fn load_material(paths: &[PathBuf], max_bytes: usize) -> Result<Material> {
-    let mut observations = Vec::new();
-    for path in paths {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read exploration {}", path.display()))?;
-        let document: ExplorationDocument = serde_json::from_str(&text)
+/// Read one material file and turn it into observations.
+///
+/// Two shapes are accepted, told apart by their content rather than their file
+/// name: an exploration (an `observations` array) and a findings file (a
+/// `findings` array). A batch mixes both, and a renamed file has to keep
+/// loading.
+fn observations_from(path: &Path, label: &str) -> Result<Vec<ObservationRef>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read material file {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("parse material file {}", path.display()))?;
+
+    if value
+        .get("observations")
+        .is_some_and(serde_json::Value::is_array)
+        || value.get("kind").and_then(serde_json::Value::as_str) == Some(crate::exploration::KIND)
+    {
+        let document: ExplorationDocument = serde_json::from_value(value)
             .with_context(|| format!("parse exploration {}", path.display()))?;
-        let label = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        for observation in &document.observations {
-            observations.push(ObservationRef {
+        return Ok(document
+            .observations
+            .iter()
+            .map(|observation| ObservationRef {
                 key: format!("{label}/{}", observation.id),
-                exploration: label.clone(),
+                source: label.to_string(),
                 pattern: observation.observed_pattern.clone().unwrap_or_default(),
                 path: observation.reported.path.clone(),
                 line_start: observation.reported.line_start,
@@ -109,8 +125,77 @@ pub fn load_material(paths: &[PathBuf], max_bytes: usize) -> Result<Material> {
                     .refutation
                     .as_ref()
                     .map(|refutation| refutation.verdict.clone()),
-            });
-        }
+            })
+            .collect());
+    }
+
+    if value
+        .get("findings")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        let report: ScoredReport = serde_json::from_value(value)
+            .with_context(|| format!("parse findings {}", path.display()))?;
+        return Ok(report
+            .findings
+            .iter()
+            .enumerate()
+            .map(|(index, finding)| ObservationRef {
+                // A single run reports no agreement, and its finding is one of
+                // one; a union carries the quorum it was scored under.
+                key: format!("{label}/f-{:04}", index + 1),
+                source: label.to_string(),
+                pattern: finding
+                    .rule_id
+                    .clone()
+                    .or_else(|| finding.pattern_id.map(|id| id.as_str().to_string()))
+                    .unwrap_or_default(),
+                path: finding.path.clone(),
+                line_start: finding.line_start,
+                line_end: finding.line_end,
+                quote: finding
+                    .evidence
+                    .first()
+                    .map(|evidence| evidence.quote.clone())
+                    .unwrap_or_default(),
+                note: finding.message.clone(),
+                seen: finding.agreement.map_or(1, |agreement| agreement.runs_seen),
+                of: finding
+                    .agreement
+                    .map_or(1, |agreement| agreement.runs_total),
+                refutation: finding
+                    .refutation
+                    .as_ref()
+                    .map(|refutation| refutation.verdict.clone()),
+            })
+            .collect());
+    }
+
+    if value.get("tool").is_some() {
+        bail!(
+            "{} is a run record, not material; point `--from` at the findings file \
+             (`findings.json`) or at an exploration file",
+            path.display()
+        );
+    }
+    bail!(
+        "{} is neither an exploration nor a findings file: it carries no `observations` and \
+         no `findings` array",
+        path.display()
+    );
+}
+
+/// Read every material file and collect its observations.
+///
+/// An exploration contributes its observations; a findings file contributes one
+/// observation per finding, so a review round is curatable material too.
+pub fn load_material(paths: &[PathBuf], max_bytes: usize) -> Result<Material> {
+    let mut observations = Vec::new();
+    for path in paths {
+        let label = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        observations.extend(observations_from(path, &label)?);
     }
 
     // Capped by bytes, oldest material first: a rule the project already had
@@ -147,7 +232,8 @@ pub fn prompt(
         "Rewrite the review rules of this project.\n\n\
          The current rule file is below, then the observations a review agent collected. Each \
          observation is what the agent reported and how many runs agreed; `refutation` is what an \
-         adversarial counter-check said about it.\n\n\
+         adversarial counter-check said about it. An observation comes from an exploration or \
+         from the findings of a review run; both are material to learn a rule from.\n\n\
          Rules to follow:\n\
          1. Every rule must cite the observations it was learned from, by their `key`, in \
          `observation_ids`. A rule with no observation behind it has no business in the file.\n\
@@ -360,7 +446,7 @@ impl Curation {
         let body = serde_yaml::to_string(&self.file).context("render the rule file")?;
         let mut out = String::new();
         out.push_str(&format!(
-            "# Curated from {} exploration file(s): {}.\n\
+            "# Curated from {} material file(s): {}.\n\
              #\n\
              # Written by `errwise curate`. Every rule cites the observations it was learned\n\
              # from, and a rule whose observations were all refuted was dropped.\n",
@@ -386,7 +472,7 @@ fn evidence_from(refs: &[&ObservationRef]) -> Vec<EvidenceRef> {
                 "{}-{}",
                 observation.line_start, observation.line_end
             )),
-            learned_in: Some(observation.exploration.clone()),
+            learned_in: Some(observation.source.clone()),
         })
         .collect()
 }
@@ -456,7 +542,7 @@ mod tests {
             key.to_string(),
             ObservationRef {
                 key: key.to_string(),
-                exploration: "expl".into(),
+                source: "expl".into(),
                 pattern: "EH02".into(),
                 path: "src/config.rs".into(),
                 line_start: 561,
@@ -640,5 +726,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(curation.report.retired, vec!["old-rule".to_string()]);
+    }
+
+    /// Write one material file and hand back its path.
+    fn material_file(name: &str, body: serde_json::Value) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    /// A findings file as a multi-run review writes it: one finding, a quorum,
+    /// and a refutation verdict.
+    fn findings_body() -> serde_json::Value {
+        serde_json::json!({
+            "findings": [{
+                "fingerprint": "abc",
+                "path": "src/config.rs",
+                "line_start": 561,
+                "line_end": 563,
+                "message": "the read error is dropped",
+                "suggestion": null,
+                "evidence": [{"path": "src/config.rs", "line": 562, "quote": ".ok()"}],
+                "confidence": 0.8,
+                "agreement": {
+                    "runs_seen": 2, "runs_total": 3, "required": 2,
+                    "quorum": true, "advisory": false
+                },
+                "refutation": {
+                    "verdict": "refuted", "reason": "the caller checks it",
+                    "evidence": [], "model": "m",
+                    "prompt_sha256": "p", "schema_sha256": "s"
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn a_findings_file_becomes_observations_with_quorum_and_verdict() {
+        let (_dir, path) = material_file("findings.json", findings_body());
+        let material = load_material(&[path], 64_000).unwrap();
+        assert_eq!(material.observations.len(), 1);
+        let observation = &material.observations[0];
+        assert_eq!(observation.key, "findings/f-0001");
+        assert_eq!(observation.source, "findings");
+        assert_eq!(observation.path, "src/config.rs");
+        assert_eq!(observation.line_start, 561);
+        assert_eq!(observation.quote, ".ok()");
+        assert_eq!(observation.note, "the read error is dropped");
+        assert_eq!((observation.seen, observation.of), (2, 3));
+        assert_eq!(observation.refutation.as_deref(), Some("refuted"));
+        assert!(observation.refuted());
+    }
+
+    #[test]
+    fn a_single_run_finding_is_one_of_one_without_a_verdict() {
+        let body = serde_json::json!({
+            "findings": [{
+                "fingerprint": "abc",
+                "path": "src/config.rs",
+                "line_start": 1,
+                "line_end": 2,
+                "message": "m",
+                "suggestion": null,
+                "evidence": [],
+                "confidence": 0.5
+            }]
+        });
+        let (_dir, path) = material_file("findings.json", body);
+        let material = load_material(&[path], 64_000).unwrap();
+        let observation = &material.observations[0];
+        assert_eq!((observation.seen, observation.of), (1, 1));
+        assert!(observation.refutation.is_none());
+        assert!(!observation.refuted());
+    }
+
+    #[test]
+    fn explorations_and_findings_load_in_one_batch() {
+        let exploration = serde_json::json!({
+            "kind": "errwise-exploration",
+            "schema_version": 1,
+            "started_at": "t", "finished_at": "t",
+            "scope": "error-handling",
+            "prompt_id": "p", "prompt_sha256": "p", "model": "m", "mode": "repo",
+            "runs": [],
+            "observations": [{
+                "id": "obs-0001",
+                "fingerprint": "f",
+                "observed_pattern": "EH02",
+                "reported": {
+                    "path": "a.rs", "line_start": 3, "line_end": 4,
+                    "quote": "q", "note": "n"
+                },
+                "support": {"runs": [1], "seen": 1, "of": 2}
+            }]
+        });
+        let (_e, exploration_path) = material_file("exploration.json", exploration);
+        let (_f, findings_path) = material_file("findings.json", findings_body());
+        let material = load_material(&[exploration_path, findings_path], 64_000).unwrap();
+        let keys: Vec<&str> = material
+            .observations
+            .iter()
+            .map(|observation| observation.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["exploration/obs-0001", "findings/f-0001"]);
+    }
+
+    #[test]
+    fn a_run_record_is_refused_with_a_pointer_to_the_findings_file() {
+        let (_dir, path) = material_file(
+            "run.json",
+            serde_json::json!({"tool": "errwise", "version": "0.4.3", "findings": 1}),
+        );
+        let error = load_material(&[path], 64_000).unwrap_err().to_string();
+        assert!(error.contains("run record"), "{error}");
+        assert!(error.contains("findings.json"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_is_neither_is_refused() {
+        let (_dir, path) = material_file("notes.json", serde_json::json!({"hello": "world"}));
+        let error = load_material(&[path], 64_000).unwrap_err().to_string();
+        assert!(
+            error.contains("neither an exploration nor a findings"),
+            "{error}"
+        );
     }
 }
