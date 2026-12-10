@@ -2137,6 +2137,26 @@ mod tests {
         repo
     }
 
+    /// The kernel an exploration runs on: the same options without the gate.
+    fn kernel_options(repo: &Path, output: &Path) -> crate::review::KernelOptions {
+        crate::review::KernelOptions {
+            repo: repo.to_path_buf(),
+            mode: ReviewMode::Repo,
+            scope: None,
+            extend_prompt: None,
+            output_dir: output.to_path_buf(),
+            include: vec!["**".into()],
+            exclude: crate::review::default_excludes(),
+            max_file_bytes: 200_000,
+            context_lines: 30,
+            strict: false,
+            sampling: SamplingOptions::default(),
+            max_steps: crate::review::DEFAULT_MAX_STEPS,
+            refute: crate::review::RefuteOptions::default(),
+            units: crate::units::UnitPlan::off(),
+        }
+    }
+
     fn multi_options(
         repo: &Path,
         output: &Path,
@@ -2248,6 +2268,46 @@ mod tests {
         assert_eq!(outcome.run.refutation.mode, "all");
         assert_eq!(outcome.run.refutation.candidates, 1);
         assert_eq!(outcome.run.refutation.errors, 0);
+    }
+
+    /// The exploration pipeline goes through the same path, so its inner runs
+    /// must not run the counter-check either.
+    #[tokio::test]
+    async fn an_exploration_run_does_not_run_the_counter_check() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(17, 19, "commit failure is swallowed"),
+            ],
+            vec![],
+        )
+        .with_refutations(vec![
+            json!({"verdict": "stands", "reason": "the caller checks it"}),
+        ]);
+        let mut kernel = kernel_options(repo.path(), output.path());
+        kernel.refute.mode = crate::review::RefuteMode::All;
+        let outcome = MultiReviewer::new(&provider)
+            .run_unscored(
+                &kernel,
+                &DedupOptions {
+                    mode: DedupMode::Exact,
+                    ..DedupOptions::default()
+                },
+                2,
+            )
+            .await
+            .unwrap();
+        for (index, run) in outcome.runs.iter().enumerate() {
+            assert!(
+                run.run.refutation.is_off(),
+                "exploration run {} must not run the counter-check",
+                index + 1
+            );
+        }
+        assert_eq!(outcome.run.refutation.mode, "all");
+        assert_eq!(outcome.run.refutation.candidates, 1);
     }
 
     #[tokio::test]
