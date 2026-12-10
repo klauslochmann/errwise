@@ -363,6 +363,9 @@ code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-
 `rules`, `errwise-version`. Without `rules`, a run cannot be told to soften anything, so every finding
 blocks — pass a rule file. SARIF upload to code scanning needs `security-events: write`.
 
+A copy-paste example that reviews a pull request and gates on the exit code is in
+[`examples/errwise-review.yml`](examples/errwise-review.yml).
+
 ## Privacy, cost and scope
 
 - Selected source and prompts are sent to the configured provider; check its data policy before
