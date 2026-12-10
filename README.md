@@ -2,16 +2,16 @@
 
 **LLM observations. Rules that gate.**
 
-Errwise finds error-handling and reliability defects in a code review with an LLM — and has your
-rules, applied by the model, decide what breaks your build.
+Errwise finds error-handling and reliability defects in a code review with an LLM. It tries to
+refute every finding, and has the model apply your rules to decide what breaks your build.
 
 Independent runs collect observations, an adversarial pass tries to disprove each one, and a rule
-file — authored once and accepted by a human — is what the model applies when it decides whether a
+file, authored once and accepted by a human, is what the model applies when it decides whether a
 finding stops a merge.
 
 ## What a finding looks like
 
-A real finding from a review of a Rust codebase, as `review.md` prints it:
+A real finding from a review of a Rust codebase, lightly abridged from `review.md`:
 
 ```text
 ### Blocking
@@ -26,9 +26,9 @@ formats the error and the user is left with a corrupted file.
 
 - Rule: EH-PARTIAL-WRITE · blocking
 - Agreement: 3/3 runs (required 2)
-- Refutation: stands — std::fs::write is the sole write path (no temp file, no
+- Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
-- Evidence: src/tools/edit.rs:29 — `match std::fs::write(path, updated) {`
+- Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
 - Suggestion: write the new content to a temporary file in the same directory and
   atomically rename it over the target, so a failed write leaves the original intact
 ```
@@ -39,7 +39,7 @@ blocking, so the run exits `1`.
 
 A normal LLM reviewer can write the same sentence. Errwise is the part around it: the finding
 survived an attempt to disprove it, and the decision to fail a build is a line in a text file a human
-accepted — not a model's confidence.
+accepted, not a model's confidence.
 
 ## Why it holds up
 
@@ -51,12 +51,12 @@ accepted — not a model's confidence.
   hint and does not gate. With `--runs 1` there is no quorum, and the finding blocks on its rule
   alone.
 - **It survived an attempt to disprove it.** A bounded agentic second opinion tries to **refute**
-  each finding from the code — the caller, the configuration, the language. A finding is refuted only
+  each finding from the code: the caller, the configuration, the language. A finding is refuted only
   with a quoted source line that shows the defect cannot happen or is already handled; otherwise it
   `stands`, or the verdict is `unsure`.
 - **The model applies rules; it does not invent them.** There is no priority in a finding, and no
   confidence used as a gate. The model names the rule it thinks the finding belongs to, and the rule
-  file decides the consequence. Blocking is the default — only a rule marked `advisory` opens the
+  file decides the consequence. Blocking is the default; only a rule marked `advisory` opens the
   gate.
 
 `runs` is the knob behind the first point: three independent reviews and a union by default, one for a
@@ -95,14 +95,14 @@ flowchart LR
   E["1 · exploration<br/>what was seen"] --> C["2 · curation<br/>what is worth remembering"] --> R["3 · review<br/>what blocks a build"]
 ```
 
-1. **What was seen?** — `errwise exploration` reads the code and writes observations down. It carries
+1. **What was seen?** `errwise exploration` reads the code and writes observations down. It carries
    **no verdict**: no priority, no blocking flag, no exit code. It is raw material, deliberately
-   useless as a gate — anything that carries a verdict will eventually be used as one.
-2. **What is worth remembering?** — `errwise curate` turns observations into a **rule file**. A
+   useless as a gate, because anything that carries a verdict will eventually be used as one.
+2. **What is worth remembering?** `errwise curate` turns observations into a **rule file**. A
    frontier model authors the rules; the harness checks what it proposes (that the evidence exists,
    that the ids are unique); a human accepts the candidate. A rule is learned only from observations
    that **stood**; an observation that was refuted becomes a rule's `benign_twins` instead.
-3. **What blocks a build?** — `errwise review` applies the rule file. Blocking is the default: a
+3. **What blocks a build?** `errwise review` applies the rule file. Blocking is the default: a
    finding stops the build unless its rule is marked `advisory`. A finding that names no rule, or
    comes from a run with no rule file, blocks too.
 
@@ -110,25 +110,25 @@ In one line: **the model reports sites, and the rules decide what blocks.**
 
 The counter-check runs in both directions: in exploration on every observation, so what reaches
 curation carries a verdict about itself, and in review on every finding by default (`--refute all`), so
-a block is the opinion that survived an attempt to disprove it. It only ever removes a block — an
+a block is the opinion that survived an attempt to disprove it. It only ever removes a block: an
 `unsure` finding is reported and does not gate.
 
 Every finding falls into one of **three categories**, and the report, the SARIF and the exit code all
 read the same one:
 
-- **likely false positive** — the counter-check refuted it. Grouped last in `review.md`, a `note` in
+- **likely false positive**: the counter-check refuted it. Grouped last in `review.md`, a `note` in
   SARIF.
-- **non-blocking** — reported, but not worth a gate: the counter-check could not settle it (`unsure`),
+- **non-blocking**: reported, but not worth a gate: the counter-check could not settle it (`unsure`),
   or a rule marked it `advisory`. A `warning` in SARIF.
-- **blocking** — it stops the gate: the default for a finding no rule pulled to advisory. An `error`
+- **blocking**: it stops the gate: the default for a finding no rule pulled to advisory. An `error`
   in SARIF, and the exit code is `1`.
 
 ### A repo is not one turn
 
 One turn over a whole repository is exactly where recall collapses: the transcript is compacted
-mid-run and the model re-reads the same files. The kernel forms **units** first — a model groups the
+mid-run and the model re-reads the same files. The kernel forms **units** first: a model groups the
 files, a deterministic packer turns the groups into budget-sized units, and a file too large for one
-unit is cut at its block boundaries — and then reviews each unit on its own. Units and counter-checks
+unit is cut at its block boundaries, then reviews each unit on its own. Units and counter-checks
 both run up to five at a time (`--unit-parallel`, `--refute-parallel`), and the results are merged in
 plan order, so the report does not depend on which one finished first.
 
@@ -139,16 +139,16 @@ the three categories, the agreement quorum, and the refutation pass. `--strict` 
 tools to the reviewed files.
 
 Not yet built: the promotion threshold that would let the gym authorise a rule, and how much evidence
-a rule needs. The gym itself is built (`errwise gym prepare|run|score`) — it measures, it does not yet
-decide. Curation measures nothing yet — a human reads the candidate.
+a rule needs. The gym itself is built (`errwise gym prepare|run|score`): it measures, it does not yet
+decide. Curation measures nothing yet; a human reads the candidate.
 
 The design, and that list kept up to date, is [docs/Legacy/rule-lifecycle.md](docs/Legacy/rule-lifecycle.md).
 
 ## Documentation
 
-- [docs/documentation.md](docs/documentation.md) — the reference: every command and flag, the rule
+- [docs/documentation.md](docs/documentation.md): the reference: every command and flag, the rule
   file, the gate, the agreement quorum, the counter-check, the artefacts and the exit codes.
-- [docs/Legacy/](docs/Legacy/) — the design notes and the measurement campaigns this branch grew out
+- [docs/Legacy/](docs/Legacy/): the design notes and the measurement campaigns this branch grew out
   of: `rule-lifecycle.md`, `repo-units.md`, `released-cli.md`, `gym.md`, `agreement-gate.md`,
   `refutation-pass.md` and the rest.
 
