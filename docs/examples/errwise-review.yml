@@ -37,7 +37,11 @@ jobs:
         with:
           mode: diff
           base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
-          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          # `HEAD` is what actions/checkout checked out: on a pull request the
+          # merge commit, which is also the tree the model reads. The PR's head
+          # SHA would review one revision and read another; newer errwise
+          # versions refuse that.
+          head: HEAD
           provider: openrouter
           # A stronger model reviews better: errwise's own scans use
           # openai/gpt-5.6-terra.
