@@ -1557,7 +1557,6 @@ impl<'a> Reviewer<'a> {
             &profile,
             workspace.root(),
             &readable_paths,
-            options.strict,
             &revision,
             options.baseline_aware,
             self.refute_provider.unwrap_or(self.provider),
