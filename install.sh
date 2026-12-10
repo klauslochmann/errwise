@@ -22,15 +22,19 @@ case "$arch" in
   x86_64|amd64) arch_t="x86_64" ;;
   aarch64|arm64) arch_t="aarch64" ;;
   armv7l|armv7|armv6l)
+    # The 32-bit ARM build exists for Linux only, as musleabihf.
+    if [ "$os" != "Linux" ]; then
+      echo "errwise: unsupported platform: $os $arch" >&2; exit 1
+    fi
     arch_t="armv7"
-    # The 32-bit ARM Linux build is musleabihf; macOS has no such target.
-    [ "$os" = "Linux" ] && os_t="unknown-linux-musleabihf"
+    os_t="unknown-linux-musleabihf"
     ;;
   *) echo "errwise: unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 target="${arch_t}-${os_t}"
 
-if [ -n "${ERRWISE_VERSION:-}" ]; then
+# `latest` means the same as unset, as it does for the GitHub Action.
+if [ -n "${ERRWISE_VERSION:-}" ] && [ "$ERRWISE_VERSION" != "latest" ]; then
   base="https://github.com/$REPO/releases/download/$ERRWISE_VERSION"
 else
   base="https://github.com/$REPO/releases/latest/download"
