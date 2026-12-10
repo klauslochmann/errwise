@@ -149,7 +149,6 @@ pub async fn refute_findings(
     _profile: &ReviewProfile,
     repo_root: &Path,
     files: &[String],
-    strict: bool,
     revision: &str,
     baseline_aware: bool,
     provider: &dyn ReviewProvider,
@@ -291,10 +290,20 @@ pub async fn refute_findings(
                 let outcome = match &item.cached {
                     Some(hit) => hit.clone(),
                     None => {
-                        // In strict mode the counter-check sees exactly the files
-                        // under review, the same scope the review itself had.
-                        let scope = strict.then_some(files);
-                        refute_one(&item.finding, repo_root, provider, scope, options.steps).await
+                        // The counter-check sees exactly the review's readable
+                        // files — tracked files, or a plain tree without its
+                        // build and vendor directories — whether or not the run
+                        // is strict. The root alone would let it grep `target/`,
+                        // `node_modules` or `.git` and argue from build output
+                        // or a stale copy instead of the code under review.
+                        refute_one(
+                            &item.finding,
+                            repo_root,
+                            provider,
+                            Some(files),
+                            options.steps,
+                        )
+                        .await
                     }
                 };
                 (slot, outcome, candidate_started.elapsed().as_millis())
@@ -707,6 +716,9 @@ mod tests {
         rounds:
             std::sync::Arc<Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>>,
         calls: std::sync::Arc<Mutex<usize>>,
+        /// Every conversation the loop sent, serialized, so a test can see
+        /// what the tools returned to the model.
+        seen: std::sync::Arc<Mutex<Vec<String>>>,
     }
 
     impl MockProvider {
@@ -714,13 +726,19 @@ mod tests {
             Self {
                 rounds: std::sync::Arc::new(Mutex::new(rounds.into())),
                 calls: std::sync::Arc::new(Mutex::new(0)),
+                seen: std::sync::Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         /// One scripted round, in Thegan's shapes.
         fn round(
             &self,
+            messages: &[thegan::agent::Message],
         ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(messages).unwrap_or_default());
             let completion = self.next_round().map_err(|error| error.to_string())?;
             let mut message = completion
                 .raw_response
@@ -765,20 +783,20 @@ mod tests {
 
         fn complete<'a>(
             &'a self,
-            _messages: &'a [thegan::agent::Message],
+            messages: &'a [thegan::agent::Message],
             _tools: &'a [Value],
         ) -> thegan::agent::TurnFuture<'a> {
-            Box::pin(async move { self.round() })
+            Box::pin(async move { self.round(messages) })
         }
 
         fn stream<'a>(
             &'a self,
-            _messages: &'a [thegan::agent::Message],
+            messages: &'a [thegan::agent::Message],
             _tools: &'a [Value],
             on_text: &'a mut (dyn FnMut(&str) + Send),
         ) -> thegan::agent::TurnFuture<'a> {
             Box::pin(async move {
-                let (message, usage) = self.round()?;
+                let (message, usage) = self.round(messages)?;
                 let text = message.text_content();
                 if !text.is_empty() {
                     on_text(&text);
@@ -915,7 +933,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev",
             false,
             &provider,
@@ -962,7 +979,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev",
             false,
             &provider,
@@ -1004,7 +1020,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             revision,
             false,
             provider,
@@ -1127,7 +1142,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev-all",
             // Only P0 gates, so the P1 finding would not block.
             false,
@@ -1168,7 +1182,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev-blocking",
             false,
             &provider,
@@ -1212,6 +1225,63 @@ mod tests {
         // A provider error is not a considered `unsure`: the pass counts it as a
         // technical failure, and the run turns that into exit 2.
         assert_eq!(summary.errors, 1);
+    }
+
+    /// The counter-check reads the files under review, not whatever sits
+    /// below the root. A plain tree (no `.git`, so no `.gitignore`) with a
+    /// build directory is the case that leaked: a bare `grep` walked into
+    /// `target/`, and a `read` of it was allowed.
+    #[tokio::test]
+    async fn the_counter_check_cannot_reach_build_output() {
+        let provider = MockProvider::new(vec![
+            Ok(refute_completion(
+                "grep",
+                json!({"pattern": "STALE_BUILD_COPY"}),
+            )),
+            Ok(refute_completion(
+                "read",
+                json!({"path": "target/payment.py"}),
+            )),
+            Ok(refute_completion("list", json!({"path": "."}))),
+            Ok(read_round()),
+            Ok(verdict_round("stands", json!([]))),
+        ]);
+        let repo = repo_with_payment();
+        std::fs::create_dir_all(repo.path().join("target")).unwrap();
+        std::fs::write(
+            repo.path().join("target/payment.py"),
+            "STALE_BUILD_COPY = True\n",
+        )
+        .unwrap();
+        let mut report = blocking_report();
+        let output = tempfile::tempdir().unwrap();
+        let profile = crate::scope::ReviewScope::default().profile();
+        let summary = refute_findings(
+            &mut report,
+            &RefuteOptions {
+                mode: RefuteMode::Blocking,
+                parallel: 1,
+                ..RefuteOptions::default()
+            },
+            &profile,
+            repo.path(),
+            &["payment.py".to_string()],
+            "rev-1",
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.stands, 1, "{summary:?}");
+        let seen = provider.seen.lock().unwrap();
+        let last = seen.last().expect("the loop called the model");
+        // The grep found nothing, the read was refused, the listing shows only
+        // the file under review.
+        assert!(!last.contains("STALE_BUILD_COPY = True"), "{last}");
+        assert!(!last.contains("payment.py\\ntarget/"), "{last}");
+        assert!(last.contains("payment.py"), "{last}");
     }
 
     #[tokio::test]
@@ -1269,7 +1339,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev-1",
             false,
             &provider,
@@ -1290,7 +1359,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev-1",
             false,
             &empty,
@@ -1314,7 +1382,6 @@ mod tests {
             &profile,
             repo.path(),
             &["payment.py".to_string()],
-            false,
             "rev-2",
             false,
             &provider,

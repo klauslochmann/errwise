@@ -463,7 +463,6 @@ impl<'a> MultiReviewer<'a> {
             &profile,
             workspace.root(),
             &files,
-            options.review.strict,
             &revision,
             options.review.baseline_aware,
             self.refute_provider.unwrap_or(self.provider),
