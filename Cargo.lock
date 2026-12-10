@@ -1741,7 +1741,7 @@ dependencies = [
 [[package]]
 name = "thegan"
 version = "0.8.0"
-source = "git+https://github.com/klauslochmann/thegan?rev=0204260735568bb05cf5cfa93eae0288b93d51ad#0204260735568bb05cf5cfa93eae0288b93d51ad"
+source = "git+https://github.com/klauslochmann/thegan?branch=main#67914187f18a3e82fb521601aa59d01a8dbd5db6"
 dependencies = [
  "globset",
  "grep-regex",

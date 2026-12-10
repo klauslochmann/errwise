@@ -26,9 +26,11 @@ sha2 = "0.10"
 # surface (Telegram, the slash commands, the REPL) and MCP: a review drives the
 # agent in-process and wants neither a long-poll service nor subprocesses.
 #
-# Pinned to a revision rather than a branch: a run's evidence should not change
-# because someone pushed. Move the pin to a released tag once the library lands.
-thegan = { git = "https://github.com/klauslochmann/thegan", rev = "0204260735568bb05cf5cfa93eae0288b93d51ad", default-features = false }
+# Tracks Thegan `main`: errwise should run the current agent loop, not a
+# revision frozen at the last bump. Cargo still builds whatever revision is in
+# `Cargo.lock`; refresh it with `cargo update -p thegan` (the release build does
+# this, so a release compiles against the then-current main).
+thegan = { git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
