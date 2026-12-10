@@ -464,8 +464,26 @@ impl<'a> MultiReviewer<'a> {
         )
         .await?;
         let blocking = report.blocks(options.review.baseline_aware);
-        let exit_code = if blocking { 1 } else { 0 };
         let runs_failed = failures.len();
+        // A run that failed, or a counter-check that returned no verdict, is a
+        // technical failure: exit 2 so neither can hide behind a clean pass. The
+        // findings are still written; only the exit code says "look here".
+        if runs_failed > 0 {
+            eprintln!("errwise: error: {runs_failed} of {runs} run(s) failed; exiting 2");
+        }
+        if refutation.errors > 0 {
+            eprintln!(
+                "errwise: error: {} counter-check(s) returned no verdict; exiting 2",
+                refutation.errors
+            );
+        }
+        let exit_code = if runs_failed > 0 || refutation.errors > 0 {
+            crate::EXIT_ERROR
+        } else if blocking {
+            1
+        } else {
+            0
+        };
         let agreement = AgreementSummary {
             rule: if gate_enabled {
                 "strict_majority".into()
@@ -2383,6 +2401,9 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.run.runs_completed, 2);
         assert_eq!(outcome.run.runs_failed, 1);
+        // A failed run is a technical failure: the review exits 2 whatever the
+        // surviving runs found, so it can never read as a clean pass.
+        assert_eq!(outcome.run.exit_code, crate::EXIT_ERROR);
         assert_eq!(outcome.run.run_reports.len(), 3);
         assert_eq!(outcome.run.run_reports[1].status, "error");
         assert!(outcome.run.run_reports[1]
