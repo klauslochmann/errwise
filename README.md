@@ -150,19 +150,6 @@ The design, and that list kept up to date, is [docs/Legacy/rule-lifecycle.md](do
   of: `rule-lifecycle.md`, `repo-units.md`, `released-cli.md`, `gym.md`, `agreement-gate.md`,
   `refutation-pass.md` and the rest.
 
-## Layout
-
-| Path | What it holds |
-| --- | --- |
-| `src/exploration.rs` | the exploration's own pipeline and its artefact: what was seen, and how uncertain the runs were |
-| `src/curate.rs` | the curation call and the checks the harness applies to what the model proposes |
-| `src/rules.rs` | the rule file: the contract `review` refuses to run without |
-| `src/review.rs`, `src/review/multi.rs` | the shared kernel (selection, turn, union) and the review that gates and writes SARIF on top of it |
-| `src/units.rs`, `src/planner.rs`, `src/blocks.rs` | the units: the deterministic packer, the model that groups the files, and the block scanner that cuts an oversized file |
-| `prompts/`, `schemas/` | the prompts and tool schemas, one per phase and scope (`<phase>-<scope>`) |
-| `tests/fixtures/gym/` | a synthetic repository with a known answer key |
-| `docs/` | `documentation.md`, and under `Legacy/` the design notes and the campaign write-ups |
-
 ## Where the vocabulary comes from
 
 The reliability patterns are not invented here. EH01–EH12 come from the exception-handling research
