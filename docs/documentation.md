@@ -86,7 +86,7 @@ Key flags and defaults:
 | `--max-steps` | `1000` | model rounds per review, the primary cost control |
 | `--max-file-bytes` | `200000` | largest file to review |
 | `--strict` | off | confine the read tools to the reviewed files |
-| `--baseline` / `--baseline-aware` | — | only `new`/`changed` findings block |
+| `--baseline` / `--baseline-aware` | — | only `new` findings block |
 | `--extend-prompt` | — | append project rules to the built-in prompt |
 
 Exit codes:
@@ -155,11 +155,17 @@ errwise baseline create --input .errwise/findings.raw.json \
   --output .errwise-baseline.json --scope error-handling
 ```
 
-Baseline states are `new`, `known`, `changed`, `accepted` and `false_positive`. With
-`--baseline-aware`, only `new` and `changed` findings can block. A finding that disappears from a
-later scan produces a `fixed` entry in `baseline-diff.json`. Fingerprints are
-`path:line_start-line_end`, so moved code can look new; treat baselines as a review aid, not proof of
-a fix.
+Baseline states are `new`, `known`, `accepted` and `false_positive` (`changed` is still read from
+older files but no longer assigned). With `--baseline-aware`, only `new` findings can block. A finding
+that disappears from a later scan produces a `fixed` entry in `baseline-diff.json`.
+
+A model's finding moves between runs: an edit above it shifts its lines, and the next run words the
+message differently. So a finding matches a baseline entry, one to one and nearest first, by the first
+of: the same fingerprint (`path:line_start-line_end`); the same path and a shared evidence quote,
+whitespace collapsed; the same path and overlapping lines. The last two also need the same `rule_id`
+when both name one. The message is never compared. Baselines written by older versions carry no
+quotes and match by fingerprint and overlap only; recreate them to get the quote match. Treat a
+baseline as a review aid, not proof of a fix.
 
 ### `errwise gym`
 

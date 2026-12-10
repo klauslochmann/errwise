@@ -354,6 +354,8 @@ fn default_new() -> BaselineStatus {
 pub enum BaselineStatus {
     New,
     Known,
+    /// No longer assigned: a reworded message at a known site is `Known`. Kept
+    /// so baselines and reports written by older versions still parse.
     Changed,
     Accepted,
     FalsePositive,
