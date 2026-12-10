@@ -2,11 +2,12 @@
 
 **LLM observations. Rules that gate.**
 
-Errwise finds error-handling and reliability defects in a code review with an LLM — and never lets
-the model decide what breaks your build.
+Errwise finds error-handling and reliability defects in a code review with an LLM — and has your
+rules, applied by the model, decide what breaks your build.
 
 Independent runs collect observations, an adversarial pass tries to disprove each one, and a rule
-file — authored once and accepted by a human — decides whether a finding stops a merge.
+file — authored once and accepted by a human — is what the model applies when it decides whether a
+finding stops a merge.
 
 ## What a finding looks like
 
@@ -53,9 +54,10 @@ accepted — not a model's confidence.
   each finding from the code — the caller, the configuration, the language. A finding is refuted only
   with a quoted source line that shows the defect cannot happen or is already handled; otherwise it
   `stands`, or the verdict is `unsure`.
-- **The model never assigns severity.** There is no priority in a finding, and no confidence used as
-  a gate. The model names the rule it thinks the finding belongs to; the rule file decides the
-  consequence. Blocking is the default — only a rule marked `advisory` opens the gate.
+- **The model applies rules; it does not invent them.** There is no priority in a finding, and no
+  confidence used as a gate. The model names the rule it thinks the finding belongs to, and the rule
+  file decides the consequence. Blocking is the default — only a rule marked `advisory` opens the
+  gate.
 
 `runs` is the knob behind the first point: three independent reviews and a union by default, one for a
 cheap first pass.
