@@ -171,6 +171,18 @@ question the answers are applied as `--resume` applies them, and a rewrite that 
 asks them in the same dialogue, until nothing is open. `--dialog never` keeps the file-only flow;
 `--dialog always` runs the dialogue on any stdin.
 
+**Guidance.** When a session ends in a candidate, its decisions are added to the project's guidance
+file, `errwise-guidance.yaml` (or `--guidance`), which is meant to be committed and reviewed like
+code. Every curation reads it, whatever its scope:
+
+- the final call is told every entry, so a rule the user dropped does not come back under another
+  id or wording, and a settled point is not asked again;
+- an entry with a fixed effect (`drop`, `blocking`, `advisory`) on a rule id is applied to a proposal
+  with that id, before the current session's decisions, which win;
+- a question the guidance answers, or a single-report rule it decided, is not asked again.
+
+Edit or delete an entry to change a decision. `--no-guidance` neither reads nor adds to the file.
+
 ```sh
 errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \
