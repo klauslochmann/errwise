@@ -2933,6 +2933,51 @@ fn curate_from_takes_a_pattern_and_several_files() {
 }
 
 #[test]
+fn openrouter_calls_name_errwise_unless_turned_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let rule = serde_json::json!({"rules": [{
+        "id": "swallowed", "statement": "A commit failure must not be swallowed.",
+        "default": "advisory", "gym_labels": [], "idiom_hints": [],
+        "observation_ids": ["findings/f-0001"], "benign_twins": []
+    }]});
+    for (off, expected) in [(None, true), (Some("1"), false)] {
+        let (url, requests, _handle) =
+            mock_server(vec![tool_call_round("submit_rules", rule.clone())]);
+        let mut command = errwise();
+        command
+            .current_dir(dir.path())
+            .args(["curate", "--from", from.to_str().unwrap()])
+            .args(["--out", out.to_str().unwrap(), "--no-questions"])
+            .args([
+                "--provider",
+                "openrouter",
+                "--model",
+                "deepseek/deepseek-v4.1-flash",
+            ])
+            .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+            .env("OPENROUTER_API_KEY", "test-key")
+            .env_remove("THEGAN_HEADERS");
+        if let Some(off) = off {
+            command.env("ERRWISE_NO_ATTRIBUTION", off);
+        }
+        assert_ok(&command.output().unwrap());
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .to_lowercase();
+        assert_eq!(
+            request.contains("x-title: errwise")
+                && request.contains("http-referer: https://github.com/klauslochmann/errwise"),
+            expected,
+            "attribution {}expected:\n{request}",
+            if expected { "" } else { "not " }
+        );
+    }
+}
+
+#[test]
 fn curate_refuses_to_resume_when_the_material_changed() {
     let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
     let dir = tempfile::tempdir().unwrap();
