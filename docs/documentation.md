@@ -96,6 +96,12 @@ Exit codes:
 - `2` — a technical failure: an error, a run that failed, or a counter-check that returned no
   verdict. A failed review is never reported as a clean pass.
 
+A failure late in a run does not throw away what the run already found. When some units of a review
+(or some of the `--runs`) fail, the findings of the ones that completed are still written to the
+usual result files (`findings.json`, `review.md`, `results.sarif`, `run.json`), `run.json` says
+`"status": "partial"`, `coverage.json` lists the unreviewed files as skipped, an `error.json` names
+the failed units, and the exit code is `2`. Only when nothing completed is there no result file.
+
 ### `errwise exploration repo|diff`
 
 Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.

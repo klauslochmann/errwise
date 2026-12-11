@@ -471,11 +471,22 @@ impl<'a> MultiReviewer<'a> {
         .await?;
         let blocking = report.blocks(options.review.baseline_aware);
         let runs_failed = failures.len();
+        // A run some of whose units failed still counts as completed — its
+        // findings are kept — but it is a technical failure all the same.
+        let runs_partial = outcomes
+            .iter()
+            .filter(|outcome| outcome.run.exit_code == crate::EXIT_ERROR)
+            .count();
         // A run that failed, or a counter-check that returned no verdict, is a
         // technical failure: exit 2 so neither can hide behind a clean pass. The
         // findings are still written; only the exit code says "look here".
         if runs_failed > 0 {
             eprintln!("errwise: error: {runs_failed} of {runs} run(s) failed; exiting 2");
+        }
+        if runs_partial > 0 {
+            eprintln!(
+                "errwise: error: {runs_partial} of {runs} run(s) completed only partly; exiting 2"
+            );
         }
         if refutation.errors > 0 {
             eprintln!(
@@ -483,7 +494,7 @@ impl<'a> MultiReviewer<'a> {
                 refutation.errors
             );
         }
-        let exit_code = if runs_failed > 0 || refutation.errors > 0 {
+        let exit_code = if runs_failed > 0 || runs_partial > 0 || refutation.errors > 0 {
             crate::EXIT_ERROR
         } else if blocking {
             1
