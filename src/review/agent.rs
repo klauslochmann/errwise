@@ -227,10 +227,16 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     let registry = registry
         .with_tool(tool_name, spec, move |args: &Value| {
             if require_inspection && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed) {
-                return format!(
+                let message = format!(
                     "rejected: nothing has been read yet. Read the code you are judging with \
                      `read` or `grep`, then call {tool_name} again."
                 );
+                // A refusal like any other: counted, and the reason kept, so a
+                // run that ends here says the model was refused, not that it
+                // never called the tool.
+                handler_rejections.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *handler_errors.lock().unwrap_or_else(|e| e.into_inner()) = vec![message.clone()];
+                return message;
             }
             match submit(args) {
                 Ok(message) => {
@@ -267,6 +273,12 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
     };
     let mut agent = Agent::with_provider(cfg, registry, thegan_provider, system_prompt.to_string());
     let inspected_by_tool = inspected.clone();
+    // The tool names of the current batch, in call order. Thegan reports each
+    // call (`on_tool`) before it runs the batch and each result (`on_result`)
+    // afterwards, in the same order; the gate opens only on a `read` or `grep`
+    // whose result is not an error, so a read of a missing file is no reading.
+    let pending_tools: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     // A turn the model ends without submitting is nudged, up to
     // [`MAX_SUBMIT_NUDGES`] times. The files it read are still in its history,
     // so a short "you have not called the tool yet" usually lands the
@@ -288,9 +300,10 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
                     let mut steps = steps.lock().unwrap_or_else(|e| e.into_inner());
                     let step = steps.len() + 1;
                     let (tool, arguments) = label.split_once(' ').unwrap_or((label, ""));
-                    if tool == "read" || tool == "grep" {
-                        inspected_by_tool.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    pending_tools
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(tool.to_string());
                     steps.push(AgenticStep {
                         step,
                         tool: tool.to_string(),
@@ -303,6 +316,17 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
                     });
                 },
                 |result| {
+                    let tool = pending_tools
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front();
+                    // Thegan's tools report a failure as text starting with
+                    // `error:`; anything else is what the tool read.
+                    if matches!(tool.as_deref(), Some("read" | "grep"))
+                        && !result.trim_start().starts_with("error:")
+                    {
+                        inspected_by_tool.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
                     results.push(result.to_string());
                 },
@@ -529,11 +553,16 @@ pub(super) async fn submit_inventory(
             context_bytes: 0,
         }),
         None => {
+            // A loop error is what ended the turn, so it leads; an earlier
+            // refusal is context, not the cause.
             let message = match (&turn.error, turn.last_errors.first()) {
-                (_, Some(error)) => format!(
-                    "the model never submitted findings that validate; last refusal: {error}"
+                (Some(error), Some(refusal)) => format!(
+                    "the agent loop failed: {error} (after a refused submission: {refusal})"
                 ),
                 (Some(error), None) => format!("the agent loop failed: {error}"),
+                (None, Some(refusal)) => format!(
+                    "the model never submitted findings that validate; last refusal: {refusal}"
+                ),
                 (None, None) => match turn.nudges {
                     0 => "the model never called submit_findings".to_string(),
                     nudges => format!(
@@ -546,7 +575,12 @@ pub(super) async fn submit_inventory(
                 attempts: vec![attempt],
                 usage: turn.usage,
                 models: turn.models,
-                provider_error: None,
+                // Thegan reports an HTTP failure as text; the status and body
+                // are recovered from it, so `error.json` can name them.
+                provider_error: turn
+                    .error
+                    .as_deref()
+                    .and_then(crate::providers::ProviderError::from_thegan_error),
                 validation_errors: turn.last_errors,
             }))
         }

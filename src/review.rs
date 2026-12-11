@@ -554,6 +554,26 @@ struct ReviewFailure {
     validation_errors: Vec<String>,
 }
 
+/// Why one unit's turn failed, carried as the error so the run can still use
+/// it: the structured provider error and attempts for the run's `error.json`,
+/// and the usage the failed turn already paid for, for `run.json`.
+#[derive(Debug)]
+struct UnitFailure {
+    message: String,
+    provider_error: Option<ProviderError>,
+    attempts: Vec<ModelAttempt>,
+    usage: Vec<Value>,
+    models: Vec<String>,
+}
+
+impl std::fmt::Display for UnitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "review: {}", self.message)
+    }
+}
+
+impl std::error::Error for UnitFailure {}
+
 #[derive(Debug, Serialize)]
 struct ErrorReport {
     status: String,
@@ -682,6 +702,17 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
             });
             continue;
         }
+        // The size cap is checked before the read, where the source can tell
+        // the size, so an oversized file is never loaded only to be skipped.
+        if let Some(size) = source.size(&path)? {
+            if size > options.max_file_bytes as u64 {
+                skipped.push(SkippedFile {
+                    path,
+                    reason: format!("larger than {} bytes", options.max_file_bytes),
+                });
+                continue;
+            }
+        }
         let bytes = match source.read(&path)? {
             Some(bytes) => bytes,
             None => {
@@ -758,6 +789,10 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
         additions.sort();
         readable_paths.extend(additions);
     }
+    // Context files the model reads from the work tree although they differ
+    // from the revision. Their contents are part of what the run could read,
+    // so they are part of the revision's identity too.
+    let mut dirty_context: Vec<SelectedFile> = Vec::new();
     if diff_scope.is_some() {
         // `head` is the checked-out commit (checked above), so only local edits
         // can still make the work tree differ from what the diff describes. In
@@ -782,10 +817,22 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
                 edited.join(", ")
             );
         }
-        let context_edits = readable_paths
+        let mut dirty_paths: Vec<&String> = readable_paths
             .iter()
             .filter(|path| dirty.contains(path.as_str()))
-            .count();
+            .collect();
+        dirty_paths.sort();
+        for path in &dirty_paths {
+            // A deleted context file reads as absent; that is its content.
+            let bytes = WorktreeSource::new(workspace.root())
+                .read(path)?
+                .unwrap_or_default();
+            dirty_context.push(SelectedFile {
+                path: (*path).clone(),
+                bytes,
+            });
+        }
+        let context_edits = dirty_paths.len();
         if context_edits > 0 {
             eprintln!(
                 "errwise: warning: {context_edits} context file(s) have local changes; the model \
@@ -794,10 +841,15 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
         }
     }
     let inventory = build_inventory(&selected, diff_scope.as_ref(), options.context_lines)?;
-    let repo_head = workspace.head();
+    let repo_head = workspace.head()?;
+    let fingerprinted: Vec<SelectedFile> = selected
+        .iter()
+        .cloned()
+        .chain(dirty_context.iter().cloned())
+        .collect();
     let repo_tree = Some(format!(
         "sha256:{}",
-        sha256_hex(&workspace_fingerprint(&selected))
+        sha256_hex(&workspace_fingerprint(&fingerprinted))
     ));
     let revision = revision_hash(
         mode,
@@ -926,19 +978,48 @@ impl<'a> Reviewer<'a> {
                     .with_context(|| format!("remove stale {}", path.display()))?;
             }
         }
+        // The per-unit and per-attempt directories are this tool's own too. A
+        // run that reuses the output directory must not leave an earlier
+        // plan's units, or an earlier attempt's error, beside its own.
+        for name in ["units", "run"] {
+            let path = options.output_dir.join(name);
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+                    .with_context(|| format!("remove stale {}", path.display()))?;
+            }
+        }
 
         let result = self.run_inner(options, started, started_wall).await;
         if let Err(error) = &result {
             let error_path = options.output_dir.join("error.json");
-            if !error_path.exists() {
+            let progress_path = options.output_dir.join("progress.json");
+            let earlier_progress = std::fs::read_to_string(&progress_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<ProgressReport>(&text).ok());
+            // The stale files were removed at the start, so an `error.json`
+            // here is this run's. A unit's own error report is the detailed
+            // one and stays; a `partial` report was written before the run went
+            // on to fail outright, and the error that ended the run replaces it.
+            let keep_existing = std::fs::read_to_string(&error_path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|existing| existing["status"] != "partial");
+            if !keep_existing {
+                let unit = error.downcast_ref::<UnitFailure>();
                 let report = ErrorReport {
                     status: "error".into(),
                     stage: "review".into(),
                     message: format!("{error:#}"),
-                    provider_error: None,
+                    provider_error: unit.and_then(|failure| failure.provider_error.clone()),
                     validation_errors: Vec::new(),
-                    attempts: Vec::new(),
-                    findings: 0,
+                    attempts: unit
+                        .map(|failure| failure.attempts.clone())
+                        .unwrap_or_default(),
+                    // What the run had found when it failed, as progress last
+                    // recorded it, rather than a zero that reads as "nothing".
+                    findings: earlier_progress
+                        .as_ref()
+                        .map_or(0, |progress| progress.findings),
                     duration_ms: started.elapsed().as_millis(),
                 };
                 if let Err(write_error) = write_json(&error_path, &report) {
@@ -948,24 +1029,20 @@ impl<'a> Reviewer<'a> {
                     );
                 }
             }
-            let progress_path = options.output_dir.join("progress.json");
-            let mut progress = std::fs::read_to_string(&progress_path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<ProgressReport>(&text).ok())
-                .unwrap_or_else(|| ProgressReport {
-                    status: "error".into(),
-                    mode: match options.mode {
-                        ReviewMode::Diff { .. } => "diff".into(),
-                        ReviewMode::Repo => "repo".into(),
-                    },
-                    provider: self.provider.name().into(),
-                    configured_model: self.provider.model().into(),
-                    findings: 0,
-                    repair_attempts: 0,
-                    protocol_retries: 0,
-                    duration_ms: 0,
-                    error: None,
-                });
+            let mut progress = earlier_progress.unwrap_or_else(|| ProgressReport {
+                status: "error".into(),
+                mode: match options.mode {
+                    ReviewMode::Diff { .. } => "diff".into(),
+                    ReviewMode::Repo => "repo".into(),
+                },
+                provider: self.provider.name().into(),
+                configured_model: self.provider.model().into(),
+                findings: 0,
+                repair_attempts: 0,
+                protocol_retries: 0,
+                duration_ms: 0,
+                error: None,
+            });
             progress.status = "error".into();
             progress.error = Some(format!("{error:#}"));
             progress.duration_ms = started.elapsed().as_millis();
@@ -1168,6 +1245,13 @@ impl<'a> Reviewer<'a> {
                         &failure.validation_errors,
                     )?;
                     write_json(&options.output_dir.join("findings.raw.partial.json"), &raw)?;
+                    let unit_failure = UnitFailure {
+                        message: failure.message.clone(),
+                        provider_error: failure.provider_error.clone(),
+                        attempts: attempts.clone(),
+                        usage: usage.clone(),
+                        models: observed_models.clone(),
+                    };
                     let error_report = ErrorReport {
                         status: "error".into(),
                         stage: "review".into(),
@@ -1198,7 +1282,7 @@ impl<'a> Reviewer<'a> {
                         provider_detail,
                         summary_tail
                     );
-                    return Err(anyhow::anyhow!("review: {}", failure.message));
+                    return Err(anyhow::Error::new(unit_failure));
                 }
             }
         }
@@ -1500,6 +1584,16 @@ impl<'a> Reviewer<'a> {
             let turn = match turn {
                 Ok(turn) => turn,
                 Err(error) => {
+                    // A failed unit's calls were made and billed: its usage and
+                    // models belong in the run's accounting all the same.
+                    if let Some(failure) = error.downcast_ref::<UnitFailure>() {
+                        merged.usage.extend(failure.usage.iter().cloned());
+                        for model in &failure.models {
+                            if !model.is_empty() && !merged.observed_models.contains(model) {
+                                merged.observed_models.push(model.clone());
+                            }
+                        }
+                    }
                     failed_units.push((index, error));
                     continue;
                 }
@@ -1642,7 +1736,24 @@ impl<'a> Reviewer<'a> {
                 refutation.errors
             );
         }
-        let exit_code = if refutation.errors > 0 || units_failed > 0 {
+        // What went wrong, for `run.json`, `progress.json` and `error.json`
+        // alike: a consumer that reads the artefacts instead of the exit code
+        // must see the same failure the exit code reports.
+        let mut problems: Vec<String> = Vec::new();
+        if units_failed > 0 {
+            problems.push(format!(
+                "{units_failed} of {} unit(s) failed: {failed_message}",
+                plans.len()
+            ));
+        }
+        if refutation.errors > 0 {
+            problems.push(format!(
+                "{} counter-check(s) returned no verdict",
+                refutation.errors
+            ));
+        }
+        let partial = !problems.is_empty();
+        let exit_code = if partial {
             crate::EXIT_ERROR
         } else if blocking {
             1
@@ -1701,9 +1812,10 @@ impl<'a> Reviewer<'a> {
         let mut run = RunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            // `partial`: some units failed, and the findings are those of the
-            // units that completed. The exit code is 2.
-            status: if units_failed > 0 { "partial" } else { "ok" }.into(),
+            // `partial`: some units failed, or a counter-check returned no
+            // verdict. The findings are written all the same; the exit code
+            // is 2.
+            status: if partial { "partial" } else { "ok" }.into(),
             mode: mode.into(),
             provider: self.provider.name().into(),
             model: if observed_models.is_empty() {
@@ -1741,23 +1853,26 @@ impl<'a> Reviewer<'a> {
             repair_attempts,
             protocol_retries,
             started,
-            if units_failed > 0 { "partial" } else { "ok" },
-            (units_failed > 0).then(|| failed_message.clone()),
+            if partial { "partial" } else { "ok" },
+            partial.then(|| problems.join("; ")),
         )?;
-        if units_failed > 0 {
+        if partial {
             // Written beside the results, so a reader looking for an error
             // finds one; the findings of the completed units are in the
-            // ordinary result files.
+            // ordinary result files. The first failed unit's provider error
+            // and attempts come along, so the cause is not only in units/.
+            let first_failure = failed_units
+                .iter()
+                .find_map(|(_, error)| error.downcast_ref::<UnitFailure>());
             let error_report = ErrorReport {
                 status: "partial".into(),
-                stage: "review".into(),
-                message: format!(
-                    "{units_failed} of {} unit(s) failed: {failed_message}",
-                    plans.len()
-                ),
-                provider_error: None,
+                stage: if units_failed > 0 { "review" } else { "refute" }.into(),
+                message: problems.join("; "),
+                provider_error: first_failure.and_then(|failure| failure.provider_error.clone()),
                 validation_errors: Vec::new(),
-                attempts: Vec::new(),
+                attempts: first_failure
+                    .map(|failure| failure.attempts.clone())
+                    .unwrap_or_default(),
                 findings: raw.findings.len(),
                 duration_ms: started.elapsed().as_millis(),
             };

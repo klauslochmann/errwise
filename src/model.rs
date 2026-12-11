@@ -115,14 +115,11 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// Path and line range. The legacy `pattern_id` is not part of it: it is
+    /// inert, and including it gave the same finding one fingerprint when read
+    /// from an old artefact and another when a new run produced it.
     pub fn fingerprint(&self) -> String {
-        match self.pattern_id {
-            Some(pattern) => format!(
-                "{}:{}:{}-{}",
-                self.path, pattern, self.line_start, self.line_end
-            ),
-            None => format!("{}:{}-{}", self.path, self.line_start, self.line_end),
-        }
+        format!("{}:{}-{}", self.path, self.line_start, self.line_end)
     }
 }
 
@@ -550,7 +547,6 @@ mod tests {
     /// part of the fingerprint: the same finding read from an old artefact and
     /// produced by a new run has two fingerprints.
     #[test]
-    #[ignore = "errwise finding: the inert pattern_id changes the fingerprint"]
     fn the_legacy_pattern_does_not_change_the_fingerprint() {
         let old = finding();
         assert!(old.pattern_id.is_some());

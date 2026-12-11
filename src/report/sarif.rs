@@ -163,12 +163,13 @@ mod tests {
         let sarif = render_sarif(&report);
         assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "er-r01");
         assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
-        assert!(
-            sarif["runs"][0]["results"][0]["partialFingerprints"]["errwiseFingerprint"]
-                .as_str()
-                .unwrap()
-                .contains("EH10")
-        );
+        // Path and range: the legacy pattern is not part of the identity.
+        let fingerprint = sarif["runs"][0]["results"][0]["partialFingerprints"]
+            ["errwiseFingerprint"]
+            .as_str()
+            .unwrap();
+        assert_eq!(fingerprint, report.findings[0].fingerprint);
+        assert!(!fingerprint.contains("EH10"), "{fingerprint}");
     }
 
     #[test]

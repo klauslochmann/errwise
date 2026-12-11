@@ -83,7 +83,7 @@ pub fn semantic_errors_with_source(
         if let Some(scope) = strict_diff {
             if !scope.overlaps(&finding.path, finding.line_start, finding.line_end) {
                 errors.push(format!(
-                    "{prefix}: {}:{}-{} is outside the reviewed diff",
+                    "{prefix}: {}:{}-{} does not touch the reviewed diff",
                     finding.path, finding.line_start, finding.line_end
                 ));
             }
@@ -111,12 +111,12 @@ fn evidence_error(
     if evidence.quote.is_empty() {
         errors.push(format!("{prefix}: quote must not be empty"));
     }
-    let Some(lines) = read_lines(source, &evidence.path) else {
-        errors.push(format!(
-            "{prefix}: file {:?} does not exist or is not readable",
-            evidence.path
-        ));
-        return;
+    let lines = match read_lines(source, &evidence.path) {
+        Ok(lines) => lines,
+        Err(reason) => {
+            errors.push(format!("{prefix}: file {:?} {reason}", evidence.path));
+            return;
+        }
     };
     let Some(actual) = lines.get(evidence.line - 1) else {
         errors.push(format!(
@@ -172,10 +172,16 @@ fn validate_path(
     }
 }
 
-fn read_lines(source: &dyn Source, path: &str) -> Option<Vec<String>> {
-    let bytes = source.read(path).ok().flatten()?;
-    let text = String::from_utf8(bytes).ok()?;
-    Some(text.lines().map(ToOwned::to_owned).collect())
+/// The lines of a source file, or why there are none: absent, unreadable (with
+/// the cause) and not UTF-8 are three different things to fix.
+fn read_lines(source: &dyn Source, path: &str) -> Result<Vec<String>, String> {
+    let bytes = match source.read(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err("does not exist or is not a regular file".into()),
+        Err(error) => return Err(format!("is unreadable: {error:#}")),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| "is not valid UTF-8".to_string())?;
+    Ok(text.lines().map(ToOwned::to_owned).collect())
 }
 
 /// Does a submitted quote point at the real source line?
