@@ -10,6 +10,11 @@ which kinds of finding fail the build.
 It is an LLM reviewer with guard rails, not a static analyser. Read [What it does not
 promise](#what-it-does-not-promise) before you make it a required check.
 
+![errwise reviewing a small payments module: three findings, each through a refutation attempt, two blocking, exit 1](docs/demo/demo.svg)
+
+*A real run on [the demo project](docs/demo) with `deepseek/deepseek-v4.1-flash`: 13 seconds, under
+a cent. [Try it yourself](#try-it-in-a-minute).*
+
 ## How it differs from a general AI reviewer
 
 - **One defect class.** It looks only at error handling and reliability, not at style, naming or
