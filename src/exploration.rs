@@ -85,7 +85,12 @@ pub async fn run(
         .run_unscored(&kernel, &options.dedup, options.runs.max(1))
         .await?;
 
-    let document = ExplorationDocument::from_outcome(&outcome.report, &outcome.runs, &outcome.run);
+    let document = ExplorationDocument::from_outcome(
+        &outcome.report,
+        &outcome.runs,
+        &outcome.run_numbers,
+        &outcome.run,
+    );
     let path = document.write(&options.kernel.output_dir)?;
 
     Ok(ExploreOutcome {
@@ -212,6 +217,7 @@ impl ExplorationDocument {
     pub fn from_outcome(
         report: &ScoredReport,
         runs: &[ReviewOutcome],
+        run_numbers: &[usize],
         run: &MultiRunReport,
     ) -> Self {
         let environment = &run.environment;
@@ -231,7 +237,9 @@ impl ExplorationDocument {
             .findings
             .iter()
             .enumerate()
-            .map(|(index, finding)| Observation::from_finding(index + 1, finding, runs, run))
+            .map(|(index, finding)| {
+                Observation::from_finding(index + 1, finding, runs, run_numbers, run)
+            })
             .collect();
 
         Self {
@@ -269,6 +277,7 @@ impl Observation {
         number: usize,
         finding: &ScoredFinding,
         runs: &[ReviewOutcome],
+        run_numbers: &[usize],
         run: &MultiRunReport,
     ) -> Self {
         let agreement = finding.agreement;
@@ -283,7 +292,7 @@ impl Observation {
                 note: finding.message.clone(),
             },
             support: Support {
-                runs: supporting_runs(finding, runs),
+                runs: supporting_runs(finding, runs, run_numbers),
                 seen: agreement.map(|a| a.runs_seen).unwrap_or(0),
                 of: agreement
                     .map(|a| a.runs_total)
@@ -324,8 +333,14 @@ fn quote_for(finding: &ScoredFinding) -> String {
         .unwrap_or_default()
 }
 
-/// The runs that reported this observation themselves.
-fn supporting_runs(finding: &ScoredFinding, runs: &[ReviewOutcome]) -> Vec<usize> {
+/// The runs that reported this observation themselves, by run number.
+/// `run_numbers[i]` is the number of `runs[i]`: a failed run has no outcome,
+/// so a position is not a run number.
+fn supporting_runs(
+    finding: &ScoredFinding,
+    runs: &[ReviewOutcome],
+    run_numbers: &[usize],
+) -> Vec<usize> {
     runs.iter()
         .enumerate()
         .filter(|(_, outcome)| {
@@ -341,7 +356,7 @@ fn supporting_runs(finding: &ScoredFinding, runs: &[ReviewOutcome]) -> Vec<usize
                         ))
             })
         })
-        .map(|(index, _)| index + 1)
+        .map(|(index, _)| run_numbers.get(index).copied().unwrap_or(index + 1))
         .collect()
 }
 

@@ -260,13 +260,23 @@ impl ReviewPrompt {
         let Some(path) = extension else {
             return Ok(Self::builtin_for(profile, phase));
         };
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("read prompt extension {}", path.display()))?;
+        // Read at most one byte past the cap: the cap protects the process
+        // only if it bounds the read. A wrong path to a huge file, or a device
+        // that never ends (`/dev/zero`), is refused at the cap, not after it.
+        let bytes = {
+            use std::io::Read;
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("read prompt extension {}", path.display()))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_PROMPT_EXTENSION_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("read prompt extension {}", path.display()))?;
+            bytes
+        };
         if bytes.len() > MAX_PROMPT_EXTENSION_BYTES {
             anyhow::bail!(
-                "prompt extension {} is {} bytes; the cap is {} bytes",
+                "prompt extension {} is too large; the cap is {} bytes",
                 path.display(),
-                bytes.len(),
                 MAX_PROMPT_EXTENSION_BYTES
             );
         }

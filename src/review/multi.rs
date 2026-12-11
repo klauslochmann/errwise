@@ -221,6 +221,10 @@ pub struct MultiReviewOutcome {
     pub report: ScoredReport,
     pub union: ReviewInput,
     pub runs: Vec<ReviewOutcome>,
+    /// The run number (1-based, as in `run-{n}` and `run_reports`) of each
+    /// entry of `runs`. A failed run has no outcome, so the position in `runs`
+    /// is not the run number once a run has failed.
+    pub run_numbers: Vec<usize>,
     pub run: MultiRunReport,
 }
 
@@ -280,6 +284,7 @@ impl<'a> MultiReviewer<'a> {
 
         let runs = options.runs.max(1);
         let mut outcomes: Vec<ReviewOutcome> = Vec::new();
+        let mut run_numbers: Vec<usize> = Vec::new();
         let mut summaries: Vec<RunSummary> = Vec::new();
         let mut failures: Vec<(usize, String)> = Vec::new();
 
@@ -322,6 +327,7 @@ impl<'a> MultiReviewer<'a> {
                         outcome.report.findings.len()
                     );
                     outcomes.push(outcome);
+                    run_numbers.push(index);
                 }
                 Err(error) => {
                     let message = format!("{error:#}");
@@ -377,6 +383,7 @@ impl<'a> MultiReviewer<'a> {
             self.provider,
             options,
             &outcomes,
+            &run_numbers,
             runs_total,
             &output,
         )
@@ -585,6 +592,7 @@ impl<'a> MultiReviewer<'a> {
             report,
             union: union_input,
             runs: outcomes,
+            run_numbers,
             run,
         })
     }
@@ -600,6 +608,7 @@ pub(crate) async fn build_union(
     provider: &dyn ReviewProvider,
     options: &MultiReviewOptions,
     outcomes: &[ReviewOutcome],
+    run_numbers: &[usize],
     runs_total: usize,
     output: &Path,
 ) -> Result<(
@@ -611,10 +620,13 @@ pub(crate) async fn build_union(
 )> {
     let mut entries: Vec<UnionEntry> = Vec::new();
     for (offset, outcome) in outcomes.iter().enumerate() {
+        // The run's own number, not its position among the runs that
+        // completed: with run 1 failed, the first outcome is run 2.
+        let run = run_numbers.get(offset).copied().unwrap_or(offset + 1);
         for finding in &outcome.raw.findings {
             entries.push(UnionEntry {
                 finding: finding.clone(),
-                runs: BTreeSet::from([offset + 1]),
+                runs: BTreeSet::from([run]),
             });
         }
     }
@@ -685,6 +697,9 @@ async fn adjudicate(
     let candidates = candidate_pairs(entries, options.dedup.window);
     let provider = dedup_provider.unwrap_or(provider);
     let mut report = DedupReport::disabled(DedupMode::Llm);
+    // The settings this run used, not the defaults.
+    report.window = options.dedup.window;
+    report.batch = options.dedup.batch.max(1);
     report.model = provider.model().to_string();
     report.candidates = candidates.len();
     if candidates.is_empty() {
@@ -803,6 +818,10 @@ async fn adjudicate(
                     "adjudication failed, fell back to exact keys: {error:#}"
                 ));
                 eprintln!("errwise: dedup fell back to exact keys: {error:#}");
+                // The batches answered before this one were paid for: their
+                // verdicts are kept for the next review, and audited.
+                save_cache(&cache_path, &cache).ok();
+                write_audit(output, &audit, entries, exact).ok();
                 return (exact.to_vec(), exact.to_vec(), report);
             }
         }
@@ -934,7 +953,11 @@ fn candidate_pairs(entries: &[UnionEntry], window: usize) -> Vec<(usize, usize)>
             for j in indexes.iter().skip(position + 1) {
                 let a = &entries[*i].finding;
                 let b = &entries[*j].finding;
-                if a.pattern_id == b.pattern_id || ranges_within(a, b, window) {
+                // A shared legacy pattern still pairs findings across the
+                // file; findings without one (every new finding) are paired by
+                // the window alone.
+                let same_pattern = a.pattern_id.is_some() && a.pattern_id == b.pattern_id;
+                if same_pattern || ranges_within(a, b, window) {
                     pairs.push((*i, *j));
                 }
             }
@@ -1341,7 +1364,14 @@ fn parse_verdicts(payload: &Value, pairs: &[(usize, usize)]) -> Result<Vec<(Stri
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        by_id.insert(id.to_string(), (verdict.to_string(), reason));
+        // Exactly one verdict per pair: a second one, agreeing or not, is a
+        // malformed answer that goes back for repair.
+        if by_id
+            .insert(id.to_string(), (verdict.to_string(), reason))
+            .is_some()
+        {
+            anyhow::bail!("more than one verdict for pair {id}");
+        }
     }
     let mut verdicts = Vec::with_capacity(pairs.len());
     for number in 0..pairs.len() {
@@ -3417,5 +3447,122 @@ mod tests {
             assert_eq!(record["agreement_quorum"], false);
             assert_eq!(record["advisory"], true);
         }
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:937.
+    ///
+    /// New findings carry no `pattern_id`, and `None == None`, so every pair in
+    /// a file is a candidate however far apart: the window does nothing.
+    #[test]
+    fn far_apart_findings_without_a_pattern_are_not_candidates() {
+        let mut near = finding(PatternId::EH02, 17, 19, "a");
+        let mut far = finding(PatternId::EH02, 900, 901, "b");
+        near.pattern_id = None;
+        far.pattern_id = None;
+        let entries = vec![entry(near, 1), entry(far, 2)];
+        let pairs = candidate_pairs(&entries, DEFAULT_DEDUP_WINDOW);
+        assert!(
+            pairs.is_empty(),
+            "lines 17 and 900 are far outside the window, yet paired: {pairs:?}"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:1344.
+    ///
+    /// Two conflicting verdicts for one pair are accepted, the last one winning,
+    /// although the contract is exactly one verdict per pair.
+    #[test]
+    fn a_pair_judged_twice_is_refused() {
+        let pairs = vec![(0, 1)];
+        let duplicated = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "different", "reason": "x"},
+            {"pair_id": "p000", "verdict": "same", "reason": "y"}
+        ]});
+        let result = parse_verdicts(&duplicated, &pairs);
+        assert!(result.is_err(), "accepted as {result:?}");
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:617.
+    ///
+    /// `build_union` numbers runs by position among the successful outcomes. With
+    /// run 1 failed, the merged finding of runs 2 and 3 is recorded in
+    /// `dedup.jsonl` as found by runs 1 and 2.
+    #[tokio::test]
+    async fn the_union_names_the_runs_that_reported_a_finding() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![payload(17, 19, "a"), payload(17, 19, "c")],
+                vec![json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "same", "reason": "same"}
+                ]})],
+            ),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // Run 1's first call fails; runs 2 and 3 survive.
+            fail_on: 1,
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.run_reports[0].status, "error");
+        let audit = std::fs::read_to_string(output.path().join("dedup.jsonl")).unwrap();
+        let clusters: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["record"] == "cluster")
+            .collect();
+        assert_eq!(clusters.len(), 1, "{audit}");
+        assert_eq!(
+            clusters[0]["runs"],
+            json!([2, 3]),
+            "the failed run 1 is credited with a finding"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:806.
+    ///
+    /// When a later adjudication batch fails, the function returns before
+    /// `save_cache`: the verdicts of the batches that succeeded, already paid
+    /// for, are thrown away and are bought again on the next review.
+    #[tokio::test]
+    async fn verdicts_of_completed_batches_survive_a_later_failed_batch() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![
+                    payload(17, 19, "a"),
+                    payload(18, 19, "b"),
+                    payload(19, 19, "c"),
+                ],
+                vec![json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "same", "reason": "same"}
+                ]})],
+            ),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // Three runs of two calls each, then the first adjudication batch
+            // (call 7) succeeds and the second (call 8) fails.
+            fail_on: 8,
+        };
+        let mut options = multi_options(repo.path(), output.path(), 3, DedupMode::Llm);
+        options.dedup.batch = 1;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.dedup.status, "fallback");
+        // One batch answered and billed, the next one failed.
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
+        assert_eq!(outcome.run.dedup.batches, 2);
+        let cache =
+            std::fs::read_to_string(output.path().join("dedup-cache.jsonl")).unwrap_or_default();
+        assert!(
+            !cache.trim().is_empty(),
+            "the verdict of the answered batch was not cached"
+        );
     }
 }

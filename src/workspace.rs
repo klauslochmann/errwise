@@ -39,9 +39,26 @@ impl Workspace {
     /// rev-parse --show-toplevel` reports — so a review pointed at a
     /// subdirectory still covers the repository. Outside one, `start` itself is
     /// the tree, so a review runs on a plain directory too.
+    ///
+    /// Only "no repository here" falls back to a plain directory. git reports
+    /// a corrupt repository with the same words, so the difference is read off
+    /// the tree: a `.git` at `start` or above it that git cannot use is an
+    /// error, not a plain directory — reviewing it as one would walk untracked
+    /// files and change the review without a word.
     pub fn discover(start: &Path) -> Result<Self> {
-        if let Ok(repo) = GitRepo::discover(start) {
-            return Ok(Self::Git(repo));
+        match GitRepo::discover(start) {
+            Ok(repo) => return Ok(Self::Git(repo)),
+            Err(error) => {
+                if let Some(marker) = git_marker(start) {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "{} is in a git work tree ({} exists), but git cannot use it",
+                            start.display(),
+                            marker.display()
+                        )
+                    });
+                }
+            }
         }
         let root = start
             .canonicalize()
@@ -70,10 +87,15 @@ impl Workspace {
         }
     }
 
-    /// `HEAD`, when the tree has one. A plain directory has none, and the caller
-    /// falls back to the tree digest for the revision.
-    pub fn head(&self) -> Option<String> {
-        self.git().and_then(|repo| repo.head().ok())
+    /// `HEAD`, when the tree has one. A plain directory and a repository with
+    /// no commit yet have none, and the caller falls back to the tree digest for
+    /// the revision. A git failure is an error, not a missing `HEAD`: it would
+    /// otherwise silently change the recorded revision.
+    pub fn head(&self) -> Result<Option<String>> {
+        match self.git() {
+            Some(repo) => repo.head_commit(),
+            None => Ok(None),
+        }
     }
 
     /// Every file the tree carries, relative to [`root`](Self::root). A git tree
@@ -130,15 +152,23 @@ fn walk_into(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// The first `.git` entry at `start` or above it, if any.
+fn git_marker(start: &Path) -> Option<PathBuf> {
+    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    start
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|marker| std::fs::symlink_metadata(marker).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A tree with a source file, a vendored directory and a hidden one. The
-    /// broken `.git` file is deliberate: it makes `git rev-parse` fail, so the
-    /// tree is plain even when the environment's temp directory sits inside a
-    /// work tree (a sandbox can do that) and git would otherwise search up into
-    /// it. The walk skips `.git` either way.
+    /// A tree with a source file, a vendored directory and a hidden one. It
+    /// lives in the system temp directory, which is assumed not to be inside a
+    /// git work tree: a broken `.git` no longer forces a plain tree, it is an
+    /// error.
     fn plain_tree(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("errwise-{prefix}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -169,10 +199,12 @@ mod tests {
     #[test]
     fn a_plain_directory_is_discovered_as_a_plain_tree() {
         let dir = plain_tree("workspace-plain");
-        std::fs::write(dir.join(".git"), "gitdir: /nonexistent\n").unwrap();
         let workspace = Workspace::discover(&dir).unwrap();
         assert!(workspace.git().is_none(), "a plain directory is not git");
-        assert!(workspace.head().is_none(), "a plain directory has no HEAD");
+        assert!(
+            workspace.head().unwrap().is_none(),
+            "a plain directory has no HEAD"
+        );
         assert_eq!(workspace.root(), dir.canonicalize().unwrap());
         let files = workspace.files().unwrap();
         assert!(files.contains(&"src/main.rs".to_string()));
@@ -202,8 +234,37 @@ mod tests {
 
         let workspace = Workspace::discover(&dir).unwrap();
         assert!(workspace.git().is_some(), "a work tree is git");
-        assert!(workspace.head().is_some(), "a work tree has HEAD");
+        assert!(workspace.head().unwrap().is_some(), "a work tree has HEAD");
         assert_eq!(workspace.files().unwrap(), vec!["a.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/workspace.rs:43.
+    ///
+    /// Every `GitRepo::discover` error becomes the plain-directory fallback. A
+    /// real work tree whose `.git` cannot be read (here: its `HEAD` is garbage)
+    /// is then walked as a plain directory, untracked files included, without
+    /// a word.
+    #[test]
+    fn a_broken_work_tree_is_not_silently_reviewed_as_a_plain_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.path().join("untracked.rs"), "fn f() {}\n").unwrap();
+        // Corrupt the repository: git no longer recognises it.
+        std::fs::write(dir.path().join(".git/HEAD"), "garbage\n").unwrap();
+
+        match Workspace::discover(dir.path()) {
+            Ok(Workspace::Plain(_)) => panic!(
+                "a corrupt work tree was reviewed as a plain directory: {:?}",
+                Workspace::discover(dir.path()).unwrap().files().unwrap()
+            ),
+            Ok(Workspace::Git(_)) | Err(_) => {}
+        }
     }
 }

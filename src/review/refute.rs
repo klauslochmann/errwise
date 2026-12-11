@@ -8,9 +8,15 @@
 //!
 //! The pass runs after scoring and baseline, on the findings that would block,
 //! and only ever *removes* a block: a `refuted` finding keeps its priority but
-//! is reported as not blocking. A refutation without evidence that validates
-//! against the source is refused, and every failure mode (transport, budget,
-//! unparseable answer) leaves the finding blocking.
+//! is reported as not blocking, and an `unsure` one is reported without
+//! blocking. The verdict is recorded as the model gave it: the turn must have
+//! read something before it answers, but the quotes it offers are not checked
+//! against the source — reproducing a line exactly is a transcription task
+//! models fail often, and the schema tells the model so.
+//!
+//! A check that produced no verdict at all (transport, budget, an answer that
+//! fails the schema) is recorded as `error`, not as a verdict: the finding keeps
+//! blocking, and the run exits 2. A provider outage must not open the gate.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -328,7 +334,9 @@ pub async fn refute_findings(
         match outcome.verdict.as_str() {
             "refuted" => summary.refuted += 1,
             "stands" => summary.stands += 1,
-            _ => summary.unsure += 1,
+            "unsure" => summary.unsure += 1,
+            // `error`: counted below, as a technical failure, not a verdict.
+            _ => {}
         }
         if outcome.failed {
             summary.errors += 1;
@@ -415,9 +423,12 @@ struct RefuteOutcome {
     failed: bool,
 }
 impl RefuteOutcome {
-    fn unsure(reason: String, calls: usize, usage: Vec<Value>) -> Self {
+    /// A check that ended without a verdict. Recorded as `error`, which is not
+    /// a verdict: the finding is neither refuted nor unsure, so it keeps
+    /// whatever gate it had.
+    fn failure(reason: String, calls: usize, usage: Vec<Value>) -> Self {
         Self {
-            verdict: "unsure".into(),
+            verdict: "error".into(),
             reason,
             evidence: Vec::new(),
             calls,
@@ -449,7 +460,7 @@ async fn refute_one(
     let contract = match crate::providers::refutation_contract() {
         Ok(contract) => contract,
         Err(error) => {
-            return RefuteOutcome::unsure(
+            return RefuteOutcome::failure(
                 format!("refutation contract is unavailable: {error:#}"),
                 0,
                 Vec::new(),
@@ -495,7 +506,11 @@ async fn refute_one(
     {
         Ok(turn) => turn,
         Err(error) => {
-            return RefuteOutcome::unsure(format!("refutation call failed: {error}"), 0, Vec::new())
+            return RefuteOutcome::failure(
+                format!("refutation call failed: {error}"),
+                0,
+                Vec::new(),
+            )
         }
     };
 
@@ -511,9 +526,9 @@ async fn refute_one(
                 usage: turn.usage,
                 ..outcome
             },
-            Err(message) => RefuteOutcome::unsure(message, calls, turn.usage),
+            Err(message) => RefuteOutcome::failure(message, calls, turn.usage),
         },
-        None => RefuteOutcome::unsure(
+        None => RefuteOutcome::failure(
             turn.error
                 .unwrap_or_else(|| format!("the model never called {}", contract.tool_name)),
             calls,
@@ -1195,11 +1210,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_provider_error_is_recorded_as_unsure_and_does_not_block() {
+    async fn a_provider_error_is_recorded_as_an_error_and_keeps_blocking() {
         // The harness pins the retry policy to zero, so the first failure is
-        // the last one: the verdict is `unsure`, not a cache hit. An `unsure`
-        // finding is one nobody could settle, so it is reported and it does not
-        // gate — the counter-check can only ever remove a block.
+        // the last one. A check that returned no verdict settled nothing: the
+        // finding keeps its block, so a provider outage cannot open the gate.
         let provider = MockProvider::new(vec![
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
@@ -1217,11 +1231,11 @@ mod tests {
 
         assert_eq!(
             report.findings[0].refutation.as_ref().unwrap().verdict,
-            "unsure"
+            "error"
         );
-        assert_eq!(report.findings[0].category(false), Category::NonBlocking);
-        assert!(!report.blocks(false));
-        assert_eq!(summary.unsure, 1);
+        assert_eq!(report.findings[0].category(false), Category::Blocking);
+        assert!(report.blocks(false));
+        assert_eq!(summary.unsure, 0);
         // A provider error is not a considered `unsure`: the pass counts it as a
         // technical failure, and the run turns that into exit 2.
         assert_eq!(summary.errors, 1);
@@ -1507,7 +1521,7 @@ mod tests {
     #[tokio::test]
     async fn a_provider_error_is_not_recorded_as_a_cache_hit() {
         // The harness pins the retry policy to zero, so the first failure is
-        // the last one: the verdict is `unsure`, not a cache hit.
+        // the last one: the outcome is `error`, not a cache hit.
         let provider = MockProvider::new(vec![
             Err(ProviderError::request("upstream gone")),
             Err(ProviderError::request("upstream gone")),
@@ -1530,7 +1544,7 @@ mod tests {
             .find(|record| record["phase"] == "outcome")
             .expect("an outcome record");
         assert_eq!(record["cache"], false, "{record:#}");
-        assert_eq!(record["verdict"], "unsure");
+        assert_eq!(record["verdict"], "error");
     }
 
     #[tokio::test]

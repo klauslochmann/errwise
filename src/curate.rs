@@ -189,23 +189,45 @@ fn observations_from(path: &Path, label: &str) -> Result<Vec<ObservationRef>> {
 /// An exploration contributes its observations; a findings file contributes one
 /// observation per finding, so a review round is curatable material too.
 pub fn load_material(paths: &[PathBuf], max_bytes: usize) -> Result<Material> {
-    let mut observations = Vec::new();
+    let mut observations: Vec<ObservationRef> = Vec::new();
+    // The label is the file stem, which is what a reader recognises; two runs
+    // both write `findings.json`, so a repeated stem gets a numeric suffix
+    // (`findings`, `findings-2`). Keys must be unique: the curation resolves a
+    // rule's citations through a map keyed by them.
+    let mut used_labels: BTreeSet<String> = BTreeSet::new();
     for path in paths {
-        let label = path
+        let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let mut label = stem.clone();
+        let mut suffix = 2;
+        while !used_labels.insert(label.clone()) {
+            label = format!("{stem}-{suffix}");
+            suffix += 1;
+        }
         observations.extend(observations_from(path, &label)?);
+    }
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for observation in &observations {
+        if !keys.insert(observation.key.as_str()) {
+            bail!(
+                "two observations share the key {}; every observation needs its own",
+                observation.key
+            );
+        }
     }
 
     // Capped by bytes, oldest material first: a rule the project already had
     // should not be pushed out by the newest run. Material that does not fit is
     // counted, never silently dropped.
+    // Charged exactly as the prompt embeds it: one compact JSON array, so the
+    // brackets and the separating commas count too.
     let mut kept = Vec::new();
-    let mut used = 0usize;
+    let mut used = 2usize;
     let mut omitted = 0usize;
     for observation in observations {
-        let size = serde_json::to_string(&observation)?.len();
+        let size = serde_json::to_string(&observation)?.len() + usize::from(!kept.is_empty());
         if used + size > max_bytes {
             omitted += 1;
             continue;
@@ -226,7 +248,8 @@ pub fn prompt(
     source_paths: &[PathBuf],
 ) -> Result<String> {
     let rules = serde_yaml::to_string(existing).context("render the current rule file")?;
-    let body = serde_json::to_string_pretty(&material.observations)?;
+    // Compact, as `load_material` charged it against the byte cap.
+    let body = serde_json::to_string(&material.observations)?;
     let mut out = String::new();
     out.push_str(
         "Rewrite the review rules of this project.\n\n\
@@ -850,6 +873,68 @@ mod tests {
         assert!(
             error.contains("neither an exploration nor a findings"),
             "{error}"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/curate.rs:194.
+    ///
+    /// Two runs both write `findings.json`. The label is the file stem alone, so
+    /// both files produce the key `findings/f-0001`, and the `BTreeMap` that
+    /// `curate` builds from the keys (main.rs) silently keeps only one of them.
+    #[test]
+    fn two_findings_files_with_the_same_name_get_distinct_keys() {
+        let (_one, first) = material_file("findings.json", findings_body());
+        let (_two, second) = material_file("findings.json", findings_body());
+        assert_ne!(first, second);
+        let material = load_material(&[first, second], 64_000).unwrap();
+        assert_eq!(material.observations.len(), 2);
+        let keys: BTreeSet<&str> = material
+            .observations
+            .iter()
+            .map(|observation| observation.key.as_str())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            2,
+            "both observations share one key, so one is lost when keyed: {keys:?}"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/curate.rs:208.
+    ///
+    /// The byte cap is charged with compact JSON, but the prompt embeds the
+    /// observations pretty-printed. Material that fits the cap therefore sends
+    /// more than the cap.
+    #[test]
+    fn material_within_the_cap_stays_within_the_cap_in_the_prompt() {
+        let findings: Vec<serde_json::Value> = (0..20)
+            .map(|index| {
+                serde_json::json!({
+                    "fingerprint": format!("f{index}"),
+                    "path": "src/config.rs",
+                    "line_start": index + 1,
+                    "line_end": index + 1,
+                    "message": "the read error is dropped",
+                    "suggestion": null,
+                    "evidence": [{"path": "src/config.rs", "line": index + 1, "quote": ".ok()"}],
+                    "confidence": 0.5
+                })
+            })
+            .collect();
+        let (_dir, path) =
+            material_file("findings.json", serde_json::json!({ "findings": findings }));
+        let cap = 4_000;
+        let material = load_material(std::slice::from_ref(&path), cap).unwrap();
+        assert!(!material.observations.is_empty());
+
+        let text = prompt(&existing(), &material, &[path]).unwrap();
+        let sent = serde_json::to_string(&material.observations).unwrap();
+        assert!(text.contains(&sent), "the prompt embeds the observations");
+        assert!(
+            sent.len() <= cap,
+            "{} observation(s) passed a {cap}-byte cap but take {} bytes in the prompt",
+            material.observations.len(),
+            sent.len()
         );
     }
 }

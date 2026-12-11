@@ -54,41 +54,83 @@ fn git_output_with_timeout(
     let mut child = command.spawn().with_context(|| format!("run {what}"))?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
-    let out_reader = std::thread::spawn(move || drain(stdout));
-    let err_reader = std::thread::spawn(move || drain(stderr));
+    // Each reader reports through a channel rather than a join handle, so the
+    // wait for it can have a deadline too.
+    let (out_sender, out_receiver) = std::sync::mpsc::channel();
+    let (err_sender, err_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = out_sender.send(drain(stdout));
+    });
+    std::thread::spawn(move || {
+        let _ = err_sender.send(drain(stderr));
+    });
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                // The cleanup the timeout path does, on this path too: a child
+                // that cannot be waited on is still a running process.
+                stop(&mut child);
+                return Err(error).with_context(|| format!("wait for {what}"));
+            }
         }
         if Instant::now() >= deadline {
-            // Kill and reap, so no zombie is left behind.
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
+            stop(&mut child);
+            // The reader threads are deliberately not waited for. A killed
+            // child may still have a descendant holding the write end of the
+            // pipe open (a hung filter or diff driver), and waiting would block
+            // on exactly the hang this deadline exists to escape. They end on
+            // their own once the last writer closes.
+            bail!(
+                "{what} did not finish within {}s and was killed",
+                timeout.as_secs()
+            );
         }
         std::thread::sleep(GIT_POLL_INTERVAL);
     };
 
-    let Some(status) = status else {
-        // The reader threads are deliberately *not* joined here. A killed child
-        // may still have a descendant holding the write end of the pipe open (a
-        // hung filter or diff driver), and joining would block on exactly the
-        // hang this deadline exists to escape. They end on their own once the
-        // last writer closes, and the error is returned now.
-        bail!(
-            "{what} did not finish within {}s and was killed",
+    // The child has exited, but a descendant it left behind can keep the
+    // pipes open. The deadline covers the rest of the output as well.
+    let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+    let unfinished = || {
+        anyhow::anyhow!(
+            "{what} exited, but its output was still open after {}s (a process it started \
+             holds the pipe)",
             timeout.as_secs()
-        );
+        )
     };
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let stdout = out_receiver
+        .recv_timeout(remaining(deadline))
+        .map_err(|_| unfinished())?;
+    let stderr = err_receiver
+        .recv_timeout(remaining(deadline))
+        .map_err(|_| unfinished())?;
     Ok(std::process::Output {
         status,
         stdout,
         stderr,
     })
+}
+
+/// How long a killed child is given to be reaped. A process stuck in
+/// uninterruptible I/O (a hung network mount) does not die on SIGKILL until the
+/// I/O returns, and an unbounded `wait` would hang the run on it anyway.
+const GIT_REAP_GRACE: Duration = Duration::from_secs(5);
+
+/// Kill the child and reap it, waiting at most [`GIT_REAP_GRACE`]. A child that
+/// outlives the grace is left to the operating system rather than waited for.
+fn stop(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let until = Instant::now() + GIT_REAP_GRACE;
+    while Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(GIT_POLL_INTERVAL),
+        }
+    }
 }
 
 /// Read a child pipe to the end, discarding read errors: the exit status is the
@@ -132,6 +174,32 @@ impl GitRepo {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// `HEAD`'s commit, or `None` for a repository with no commit yet. Any
+    /// other git failure is an error.
+    pub fn head_commit(&self) -> Result<Option<String>> {
+        let output = git_output(
+            git(&self.root, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+            "git rev-parse --verify HEAD",
+        )?;
+        if output.status.success() {
+            return Ok(Some(
+                String::from_utf8(output.stdout)
+                    .context("git HEAD is not UTF-8")?
+                    .trim()
+                    .to_string(),
+            ));
+        }
+        // `--quiet` makes an unborn HEAD exit 1 with nothing on stderr; a
+        // broken repository exits 128 and says why.
+        if output.status.code() == Some(1) && output.stderr.is_empty() {
+            return Ok(None);
+        }
+        bail!(
+            "git rev-parse --verify HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
     }
 
     pub fn head(&self) -> Result<String> {
@@ -179,27 +247,40 @@ impl GitRepo {
     }
 
     pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
+        // `-z` keeps paths verbatim and gives a rename its own shape: the
+        // counts, an empty path field, then the old and the new path, each
+        // NUL-terminated. A renamed file is reported under its new path.
         let text = self.git_text(&[
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--numstat",
+            "-z",
             "--diff-filter=ACMR",
             base,
             head,
             "--",
         ])?;
         let mut files = Vec::new();
-        for line in text.lines() {
-            let mut parts = line.splitn(3, '\t');
-            let added = parts.next().unwrap_or("0");
-            let deleted = parts.next().unwrap_or("0");
-            let Some(path) = parts.next() else {
-                continue;
-            };
-            if path.contains(" => ") {
+        let mut fields = text.split('\0');
+        while let Some(record) = fields.next() {
+            if record.is_empty() {
                 continue;
             }
+            let mut parts = record.splitn(3, '\t');
+            let added = parts.next().unwrap_or("0");
+            let deleted = parts.next().unwrap_or("0");
+            let path = match parts.next() {
+                Some("") => {
+                    let _old = fields.next();
+                    match fields.next() {
+                        Some(new) => new,
+                        None => continue,
+                    }
+                }
+                Some(path) => path,
+                None => continue,
+            };
             files.push(ChangedFile {
                 path: path.to_string(),
                 added: added.parse().unwrap_or(0),
@@ -281,6 +362,31 @@ impl GitRepo {
     /// exit status as a missing path: the previous implementation mapped every
     /// failure to `Ok(None)`, so a corrupt repository was indistinguishable
     /// from a file that had been deleted. `git ls-tree` separates the two.
+    /// The size of one blob at `revision`, without reading it. `None` when the
+    /// path is absent or not a blob.
+    pub fn blob_size(&self, revision: &str, path: &str) -> Result<Option<u64>> {
+        let entry = git_output(
+            git(
+                &self.root,
+                &["--literal-pathspecs", "ls-tree", "-l", revision, "--", path],
+            ),
+            &format!("git ls-tree -l {revision} -- {path}"),
+        )?;
+        if !entry.status.success() {
+            bail!(
+                "git ls-tree -l {revision} -- {path} failed: {}",
+                String::from_utf8_lossy(&entry.stderr).trim()
+            );
+        }
+        // "100644 blob <oid> <size>\t<path>"; empty output means it is absent.
+        let listing = String::from_utf8_lossy(&entry.stdout);
+        let mut fields = listing.split_whitespace();
+        if fields.nth(1) != Some("blob") {
+            return Ok(None);
+        }
+        Ok(fields.nth(1).and_then(|size| size.parse().ok()))
+    }
+
     pub fn blob(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
         let entry = git_output(
             git(
@@ -469,5 +575,65 @@ mod tests {
             .expect("a child that keeps writing must not be reported as a timeout");
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 200000);
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/git.rs:85.
+    ///
+    /// The deadline covers only the direct child. When it exits but leaves a
+    /// descendant holding stdout open, the `join()` on the reader thread waits
+    /// for that descendant, with no deadline at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_holding_the_pipe_cannot_outlast_the_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 6 & exit 0"]);
+        let started = Instant::now();
+        let _ = git_output_with_timeout(command, "test command", Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a 1s deadline took {elapsed:?}: the joins waited for the background sleep"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/git.rs:200.
+    ///
+    /// `--diff-filter=ACMR` asks for renames, and then every numstat line of a
+    /// rename (`old => new`) is skipped, so a renamed and edited file is missing.
+    #[test]
+    fn a_renamed_and_edited_file_is_a_changed_file() {
+        let (dir, repo) = repo_with_sources();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        // Large enough that git's rename detection (50% similarity) pairs the
+        // old and new path after a one-line edit.
+        let body: String = (0..20).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        std::fs::write(dir.path().join("src/big.rs"), &body).unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-q", "-m", "add big"]);
+        let base = repo.head().unwrap();
+        run(&["mv", "src/big.rs", "src/core.rs"]);
+        std::fs::write(
+            dir.path().join("src/core.rs"),
+            format!("{body}pub fn added() {{}}\n"),
+        )
+        .unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-q", "-m", "rename with an edit"]);
+        let head = repo.head().unwrap();
+
+        let changed = repo.changed_files(&base, &head).unwrap();
+        let paths: Vec<&str> = changed.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.contains(&"src/core.rs"),
+            "the renamed file is missing from {paths:?}"
+        );
     }
 }

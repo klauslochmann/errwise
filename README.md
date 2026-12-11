@@ -66,7 +66,8 @@ A finding one run saw is reported as a hint and does not block. With `--runs 1` 
 **Refutation.** A bounded agentic pass reads the caller, the configuration and the surrounding code
 and returns `refuted`, `stands` or `unsure`. Only `stands` keeps a block; `refuted` and `unsure`
 remove it. The pass never adds a block. Its verdict is the model's: the quotes it gives are recorded,
-not verified. By default (`--refute all`) up to 50 findings per review are checked, the ones that
+not verified. A check that returns no verdict at all (a provider error, an exhausted budget) removes
+nothing: the finding keeps its block and the run exits `2`. By default (`--refute all`) up to 50 findings per review are checked, the ones that
 would block first; any beyond that keep their decision unchecked, and stderr says so.
 
 **Rules.** Blocking is the default. A finding blocks unless the rule it names is marked `advisory`.
@@ -199,12 +200,27 @@ lines, with `amazon/ergo-1.0` (`--runs 1`, the refutation pass on every finding)
 The full report, with method, all 60 verdicts and observations about errwise itself, is
 [docs/case-study-thegan.md](docs/case-study-thegan.md).
 
+## A second case study: errwise on itself
+
+errwise reviewed its own `src/` (28 files, about 20,800 lines) with the same model and `--scope all`:
+
+- **42 real, 4 debatable, 5 false positives.** Again the refutation pass rejected exactly the false
+  positives and no real finding.
+- **9 real findings of medium severity or higher**, among them `ERRWISE_INSECURE_TLS=yes` turning
+  certificate checks off while `run.json` said they were on, and a read gate that opened before the
+  read succeeded. 34 findings are reproduced by failing tests, and all real findings are fixed.
+- 28 minutes and $8.37. Recall was not measured.
+
+The full report is [docs/case-study-errwise.md](docs/case-study-errwise.md).
+
 ## Documentation
 
 - [docs/documentation.md](docs/documentation.md): the reference for every command and flag, the rule
   file, the gate, the quorum, the refutation pass, the artefacts and the exit codes.
 - [docs/case-study-thegan.md](docs/case-study-thegan.md): the first full review of a real project,
   with every finding verified by hand.
+- [docs/case-study-errwise.md](docs/case-study-errwise.md): errwise reviewing its own code, with
+  every finding verified and the real ones fixed.
 - [docs/Legacy/](docs/Legacy/): earlier design notes and measurement campaigns. They describe how
   the design came about and may not match the current behaviour.
 

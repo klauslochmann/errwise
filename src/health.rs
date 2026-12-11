@@ -421,6 +421,17 @@ fn excerpt(body: &str) -> String {
     body.chars().take(MAX).collect::<String>() + "… (truncated)"
 }
 
+/// The response body inside a Thegan provider error, which is rendered as
+/// `"<provider> <status> <reason>: <body>"`. Anything else is returned whole.
+fn response_body(message: &str) -> &str {
+    if http_status_of(message).is_some() {
+        if let Some((_, body)) = message.split_once(": ") {
+            return body;
+        }
+    }
+    message
+}
+
 /// The provider's own error object, if the body carries one. Both the
 /// OpenAI-style `{"error": {...}}` and a bare `{"error": "text"}` are reported.
 fn provider_error(body: &str) -> Option<Value> {
@@ -433,6 +444,13 @@ fn provider_error(body: &str) -> Option<Value> {
 /// the exit code from `check.ok`.
 pub async fn check(options: &HealthOptions) -> HealthCheck {
     let started = Instant::now();
+    // One probe call, as the command promises: a retried TLS or HTTP failure
+    // would only spend the `--timeout` budget and then be reported as a
+    // timeout instead of the failure it was. An explicit `THEGAN_RETRIES` is
+    // left as the caller set it.
+    if std::env::var_os("THEGAN_RETRIES").is_none() {
+        std::env::set_var("THEGAN_RETRIES", "0");
+    }
     let env_var = options.kind.api_key_env().to_string();
 
     let mut record = HealthCheck {
@@ -538,19 +556,40 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
     };
 
     let parameters = serde_json::from_str::<Value>(SCHEMA).expect("health schema is valid JSON");
-    let answer = crate::review::one_shot(
-        &provider,
-        SYSTEM_PROMPT,
-        USER_PROMPT,
-        TOOL_NAME,
-        "Report that the probe was handled.",
-        parameters,
-        // One round, and one more if the first answer is not a tool call.
-        2,
+    // `--timeout` bounds the whole probe, retries included: the question it
+    // answers is whether a call comes back in time, and a hung endpoint is
+    // the case it exists for.
+    let answer = tokio::time::timeout(
+        options.timeout,
+        crate::review::one_shot(
+            &provider,
+            SYSTEM_PROMPT,
+            USER_PROMPT,
+            TOOL_NAME,
+            "Report that the probe was handled.",
+            parameters,
+            // One round, and one more if the first answer is not a tool call.
+            2,
+        ),
     )
     .await;
 
     record.latency_ms = started.elapsed().as_millis();
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(_) => {
+            record.failure = Some(Failure {
+                kind: FailureKind::Timeout,
+                message: format!(
+                    "the probe did not finish within {} s",
+                    options.timeout.as_secs()
+                ),
+                next_steps: next_steps(FailureKind::Timeout, &env_var, &record.endpoint),
+                body_excerpt: None,
+            });
+            return record;
+        }
+    };
     match answer {
         Ok((arguments, usage)) => {
             record.usage = usage.first().cloned();
@@ -565,12 +604,13 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         Err(error) => {
             let message = format!("{error:#}");
             let kind = classify_failure(&message);
-            record.provider_error = provider_error(&message);
+            let body = response_body(&message);
+            record.provider_error = provider_error(body);
             record.failure = Some(Failure {
                 kind,
-                message,
                 next_steps: next_steps(kind, &env_var, &record.endpoint),
-                body_excerpt: Some(excerpt(&format!("{error:#}"))),
+                body_excerpt: Some(excerpt(body)),
+                message,
             });
             record
         }
@@ -581,8 +621,11 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
 /// `"<provider> <status>: <body>"` and a transport failure as `"request
 /// failed: …"` with its cause chain, so the classification is read off that.
 fn classify_failure(message: &str) -> FailureKind {
-    if message.contains("timed out") || message.contains("timeout") {
-        return FailureKind::Timeout;
+    // A status is a status: the endpoint answered, whatever its body says —
+    // a body that mentions a timeout parameter is not a timeout. So the status
+    // is read first, and the timeout words only count when there is none.
+    if http_status_of(message).is_some() {
+        return FailureKind::HttpStatus;
     }
     if message.starts_with("request failed") {
         return classify_transport_parts(
@@ -591,10 +634,8 @@ fn classify_failure(message: &str) -> FailureKind {
             message,
         );
     }
-    // A status is a status: the failure kind says the endpoint answered, and
-    // the message carries which one it was.
-    if http_status_of(message).is_some() {
-        return FailureKind::HttpStatus;
+    if message.contains("timed out") || message.contains("timeout") {
+        return FailureKind::Timeout;
     }
     if message.contains("never called") || message.contains("did not call") {
         return FailureKind::MissingToolCall;
