@@ -161,6 +161,16 @@ questions still open before it are replaced by the new round's. Once no question
 candidate is written. A resume refuses material or a rule file that changed since the session
 started. `--no-questions` asks nothing and writes the candidate in one go, for runs nobody answers.
 
+**Dialogue.** In a terminal (`--dialog auto`, the default, when stdin and stdout are one), the open
+questions are asked one at a time instead of only being written to the file: first those whose
+options all have a fixed effect, then those that may rewrite the rules; within each, the rules with
+the most reports first. Each question shows its rule, disposition and evidence; `m` lists every
+report the rule cites with its note, `s` skips, `q` quits, and any text that is not a key is an
+answer in your own words. Every answer is saved to the session file at once. After the last
+question the answers are applied as `--resume` applies them, and a rewrite that asks new questions
+asks them in the same dialogue, until nothing is open. `--dialog never` keeps the file-only flow;
+`--dialog always` runs the dialogue on any stdin.
+
 ```sh
 errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \

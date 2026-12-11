@@ -1,7 +1,7 @@
 # Interactive curation — concept
 
-Status: concept. Phases 1 and 2 are implemented (`src/curate/parallel.rs`, `src/curate/session.rs`);
-phases 3 and 4 are not. Extends `errwise curate` (see `documentation.md`).
+Status: concept. Phases 1–3 are implemented (`src/curate/parallel.rs`, `src/curate/session.rs`,
+`src/curate/dialog.rs`); phase 4 is not. Extends `errwise curate` (see `documentation.md`).
 
 ## Why
 
