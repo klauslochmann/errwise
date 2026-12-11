@@ -1147,3 +1147,26 @@ fn baseline_change_label(kind: &BaselineChangeKind) -> &'static str {
         BaselineChangeKind::Fixed => "fixed",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/main.rs:488.
+    ///
+    /// The doc says a provider that omits token counts "leaves the line at the
+    /// call count rather than inventing a number", but the line says `0 tokens`.
+    #[test]
+    #[ignore = "errwise finding: usage_summary invents 0 tokens when none are reported"]
+    fn usage_without_token_counts_does_not_report_zero_tokens() {
+        let usage = vec![
+            serde_json::json!({"calls": 1}),
+            serde_json::json!({"calls": 1}),
+        ];
+        let line = usage_summary(&usage);
+        assert!(
+            !line.contains("0 tokens"),
+            "no entry reported tokens, yet the line says: {line}"
+        );
+    }
+}

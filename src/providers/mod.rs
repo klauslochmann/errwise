@@ -2323,4 +2323,51 @@ mod reliability_schema_tests {
         assert!(request.get("reasoning_effort").is_none());
         assert_eq!(request["temperature"], 0.0);
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/providers/mod.rs:682.
+    ///
+    /// A tool call without `function.arguments` becomes an empty argument
+    /// string instead of an error; the sibling `extract_tool_payload` rejects it.
+    #[test]
+    #[ignore = "errwise finding: a missing arguments field becomes an empty string"]
+    fn a_tool_call_without_arguments_is_an_error() {
+        let response = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [
+                {"function": {"name": READ_FILE_TOOL_NAME}}
+            ]}}]
+        });
+        let result = extract_any_tool_call(&response);
+        assert!(
+            result.is_err(),
+            "accepted as {:?}",
+            result.map(|call| call.arguments)
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/providers/mod.rs:1914.
+    ///
+    /// The strict-schema walker checks `additionalProperties` only when an
+    /// object has a `properties` map, so an open object without one passes.
+    #[test]
+    #[should_panic(expected = "additionalProperties")]
+    #[ignore = "errwise finding: the strict-schema check skips objects without properties"]
+    fn the_strict_check_rejects_an_open_object_without_properties() {
+        check_strict_object(
+            "probe",
+            &serde_json::json!({"type": "object"}),
+            "parameters",
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/providers/mod.rs:1893.
+    ///
+    /// The "every offered tool is strict" test leaves out the planner and the
+    /// counter-check contracts. The counter-check is rightly absent: it is sent
+    /// without `strict: true` and its `evidence` is optional by design. The
+    /// planner is checked here, and passes: the finding is a coverage gap only.
+    #[test]
+    fn the_planner_schema_is_strict_too() {
+        let contract = units_contract().unwrap();
+        check_strict_object(contract.tool_name, &contract.parameters, "parameters");
+    }
 }

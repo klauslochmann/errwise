@@ -206,4 +206,34 @@ mod tests {
         assert_eq!(workspace.files().unwrap(), vec!["a.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/workspace.rs:43.
+    ///
+    /// Every `GitRepo::discover` error becomes the plain-directory fallback. A
+    /// real work tree whose `.git` cannot be read (here: its `HEAD` is garbage)
+    /// is then walked as a plain directory, untracked files included, without
+    /// a word.
+    #[test]
+    #[ignore = "errwise finding: a broken repository silently becomes a plain directory"]
+    fn a_broken_work_tree_is_not_silently_reviewed_as_a_plain_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(dir.path().join("untracked.rs"), "fn f() {}\n").unwrap();
+        // Corrupt the repository: git no longer recognises it.
+        std::fs::write(dir.path().join(".git/HEAD"), "garbage\n").unwrap();
+
+        match Workspace::discover(dir.path()) {
+            Ok(Workspace::Plain(_)) => panic!(
+                "a corrupt work tree was reviewed as a plain directory: {:?}",
+                Workspace::discover(dir.path()).unwrap().files().unwrap()
+            ),
+            Ok(Workspace::Git(_)) | Err(_) => {}
+        }
+    }
 }

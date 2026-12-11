@@ -886,4 +886,98 @@ mod tests {
         assert_eq!(report.metrics.recall, 0.0);
         assert!(report.unscored.is_empty());
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/gym.rs:188.
+    ///
+    /// One `fresh` flag gates both the setup after `git init` and the commit. A
+    /// first attempt that failed after `git init` leaves `.git` behind, and the
+    /// next attempt skips the commit and still returns `Ok`, with nothing tracked.
+    #[test]
+    #[ignore = "errwise finding: prepare_repo is not retry-safe after a failed setup"]
+    fn a_retry_after_a_failed_setup_still_commits_the_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        // The state a failed first attempt leaves: `git init` ran, nothing after.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        prepare_repo(dir.path()).expect("the retry reports success");
+
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["ls-files"])
+            .output()
+            .unwrap();
+        let tracked = String::from_utf8_lossy(&tracked.stdout);
+        assert!(
+            !tracked.trim().is_empty(),
+            "prepare_repo returned Ok but no fixture file is tracked"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/gym.rs:545.
+    ///
+    /// `run` prepares the repository before it loads `--cases`, and preparing
+    /// writes the bundled cases to `<repo>/cases.json`. Custom cases kept at that
+    /// path are overwritten, and the defaults are scored without a word.
+    #[test]
+    #[ignore = "errwise finding: gym run overwrites <repo>/cases.json before loading --cases"]
+    fn custom_cases_at_the_repo_path_survive_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_repo(dir.path()).unwrap();
+        let path = dir.path().join("cases.json");
+
+        let mut custom: serde_json::Value = serde_json::from_str(DEFAULT_CASES).unwrap();
+        let cases = custom["cases"].as_array_mut().unwrap();
+        cases.truncate(1);
+        let custom_text = serde_json::to_string_pretty(&custom).unwrap();
+        let expected = Cases::parse(&custom_text).expect("the custom file is valid");
+        std::fs::write(&path, &custom_text).unwrap();
+
+        // The two steps `run` takes, in its order.
+        prepare_repo(dir.path()).unwrap();
+        let loaded = Cases::load(Some(&path)).unwrap();
+        assert_eq!(
+            loaded.cases.len(),
+            expected.cases.len(),
+            "the custom cases were replaced by the bundled ones"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/gym.rs:851.
+    ///
+    /// `preparing_the_repo_writes_a_clean_git_tree` checks only stdout of
+    /// `git status --porcelain` and `git rev-parse HEAD`, never their exit
+    /// status. Outside a repository both fail with empty stdout, which is
+    /// exactly what the test's assertions accept as "clean and unchanged".
+    #[test]
+    fn the_clean_tree_check_cannot_tell_a_failed_git_from_a_clean_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        // `.git` is a broken pointer, so git fails here even if the temp
+        // directory sits inside some other work tree.
+        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(!status.status.success() && !head.status.success());
+        // What the existing test asserts, satisfied by two failed commands:
+        // an empty porcelain status, and an empty HEAD that equals itself on
+        // the second call.
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+        assert!(head.stdout.is_empty());
+    }
 }

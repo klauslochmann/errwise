@@ -470,4 +470,66 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 200000);
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/git.rs:85.
+    ///
+    /// The deadline covers only the direct child. When it exits but leaves a
+    /// descendant holding stdout open, the `join()` on the reader thread waits
+    /// for that descendant, with no deadline at all.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "errwise finding: reader joins after a normal exit have no deadline"]
+    fn a_descendant_holding_the_pipe_cannot_outlast_the_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 6 & exit 0"]);
+        let started = Instant::now();
+        let _ = git_output_with_timeout(command, "test command", Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "a 1s deadline took {elapsed:?}: the joins waited for the background sleep"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/git.rs:200.
+    ///
+    /// `--diff-filter=ACMR` asks for renames, and then every numstat line of a
+    /// rename (`old => new`) is skipped, so a renamed and edited file is missing.
+    #[test]
+    #[ignore = "errwise finding: changed_files drops renamed files"]
+    fn a_renamed_and_edited_file_is_a_changed_file() {
+        let (dir, repo) = repo_with_sources();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        // Large enough that git's rename detection (50% similarity) pairs the
+        // old and new path after a one-line edit.
+        let body: String = (0..20).map(|i| format!("pub fn f{i}() {{}}\n")).collect();
+        std::fs::write(dir.path().join("src/big.rs"), &body).unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-q", "-m", "add big"]);
+        let base = repo.head().unwrap();
+        run(&["mv", "src/big.rs", "src/core.rs"]);
+        std::fs::write(
+            dir.path().join("src/core.rs"),
+            format!("{body}pub fn added() {{}}\n"),
+        )
+        .unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-q", "-m", "rename with an edit"]);
+        let head = repo.head().unwrap();
+
+        let changed = repo.changed_files(&base, &head).unwrap();
+        let paths: Vec<&str> = changed.iter().map(|file| file.path.as_str()).collect();
+        assert!(
+            paths.contains(&"src/core.rs"),
+            "the renamed file is missing from {paths:?}"
+        );
+    }
 }

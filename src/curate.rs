@@ -852,4 +852,68 @@ mod tests {
             "{error}"
         );
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/curate.rs:194.
+    ///
+    /// Two runs both write `findings.json`. The label is the file stem alone, so
+    /// both files produce the key `findings/f-0001`, and the `BTreeMap` that
+    /// `curate` builds from the keys (main.rs) silently keeps only one of them.
+    #[test]
+    #[ignore = "errwise finding: material keys collide across files with the same stem"]
+    fn two_findings_files_with_the_same_name_get_distinct_keys() {
+        let (_one, first) = material_file("findings.json", findings_body());
+        let (_two, second) = material_file("findings.json", findings_body());
+        assert_ne!(first, second);
+        let material = load_material(&[first, second], 64_000).unwrap();
+        assert_eq!(material.observations.len(), 2);
+        let keys: BTreeSet<&str> = material
+            .observations
+            .iter()
+            .map(|observation| observation.key.as_str())
+            .collect();
+        assert_eq!(
+            keys.len(),
+            2,
+            "both observations share one key, so one is lost when keyed: {keys:?}"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/curate.rs:208.
+    ///
+    /// The byte cap is charged with compact JSON, but the prompt embeds the
+    /// observations pretty-printed. Material that fits the cap therefore sends
+    /// more than the cap.
+    #[test]
+    #[ignore = "errwise finding: material budget uses compact JSON, prompt uses pretty JSON"]
+    fn material_within_the_cap_stays_within_the_cap_in_the_prompt() {
+        let findings: Vec<serde_json::Value> = (0..20)
+            .map(|index| {
+                serde_json::json!({
+                    "fingerprint": format!("f{index}"),
+                    "path": "src/config.rs",
+                    "line_start": index + 1,
+                    "line_end": index + 1,
+                    "message": "the read error is dropped",
+                    "suggestion": null,
+                    "evidence": [{"path": "src/config.rs", "line": index + 1, "quote": ".ok()"}],
+                    "confidence": 0.5
+                })
+            })
+            .collect();
+        let (_dir, path) =
+            material_file("findings.json", serde_json::json!({ "findings": findings }));
+        let cap = 4_000;
+        let material = load_material(std::slice::from_ref(&path), cap).unwrap();
+        assert!(!material.observations.is_empty());
+
+        let text = prompt(&existing(), &material, &[path]).unwrap();
+        let sent = serde_json::to_string_pretty(&material.observations).unwrap();
+        assert!(text.contains(&sent), "the prompt embeds the pretty body");
+        assert!(
+            sent.len() <= cap,
+            "{} observation(s) passed a {cap}-byte cap but take {} bytes in the prompt",
+            material.observations.len(),
+            sent.len()
+        );
+    }
 }

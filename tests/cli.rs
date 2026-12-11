@@ -2423,3 +2423,858 @@ fn a_turn_that_stops_without_submitting_is_nudged() {
         "warnings: {warnings:?}"
     );
 }
+
+/// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/baseline.rs:122.
+///
+/// `Baseline::write` truncates the old file before writing the new one. A
+/// write that stops part-way (here: the file-size limit kills the process, as
+/// a full disk or a crash would stop it) leaves neither the old baseline nor
+/// the new one, only a truncated file that the next run cannot parse.
+#[cfg(unix)]
+#[test]
+#[ignore = "errwise finding: a failed baseline write destroys the previous baseline"]
+fn a_failed_baseline_write_keeps_the_previous_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("baseline.json");
+    let created = errwise()
+        .args([
+            "baseline",
+            "create",
+            "--input",
+            fixture("tests/fixtures/valid/swallowed-commit.json")
+                .to_str()
+                .unwrap(),
+            "--output",
+            old.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let previous = std::fs::read_to_string(&old).unwrap();
+    serde_json::from_str::<serde_json::Value>(&previous).expect("the first baseline parses");
+    assert!(
+        previous.len() < 512,
+        "the old baseline fits under the limit"
+    );
+
+    // A larger input: twenty findings, so the new baseline exceeds 512 bytes.
+    let mut input: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("tests/fixtures/valid/swallowed-commit.json")).unwrap(),
+    )
+    .unwrap();
+    let template = input["findings"][0].clone();
+    input["findings"] = (0..20)
+        .map(|offset| {
+            let mut finding = template.clone();
+            finding["line_start"] = (17 + offset).into();
+            finding["line_end"] = (19 + offset).into();
+            finding
+        })
+        .collect();
+    let larger = dir.path().join("larger.json");
+    std::fs::write(&larger, input.to_string()).unwrap();
+
+    // `ulimit -f 1` caps any file this process writes at 512 bytes.
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(r#"ulimit -f 1; exec "$0" baseline create --input "$1" --output "$2""#)
+        .arg(bin())
+        .arg(&larger)
+        .arg(&old)
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the write was meant to be stopped");
+
+    let after = std::fs::read_to_string(&old).unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&after).is_ok(),
+        "the previous baseline was destroyed: {} bytes of truncated JSON remain",
+        after.len()
+    );
+}
+
+/// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/exploration.rs:330.
+///
+/// `Support.runs` numbers runs by their position among the *successful* ones,
+/// while `runs[].index` keeps the real run number. With run 1 failed, the
+/// observation run 2 made is credited to run 1, a run that reported nothing.
+#[test]
+#[ignore = "errwise finding: support.runs is renumbered when an earlier run fails"]
+fn support_names_the_run_that_reported_the_observation() {
+    // Run 1: a 400 the client does not retry, so the run fails.
+    // Run 2: read, then submit one finding.
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![
+        (
+            400,
+            r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#.to_string(),
+        ),
+        (200, read_body()),
+        (200, submission_body()),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = errwise()
+        .args([
+            "exploration",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openrouter",
+            "--model",
+            "test/model",
+            "--include",
+            "payment.py",
+            "--runs",
+            "2",
+            "--units",
+            "off",
+            "--refute",
+            "off",
+            "--dedup",
+            "exact",
+            "--output",
+            output_dir.path().to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
+        .env("OPENROUTER_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let path = output_dir.path().join("exploration.json");
+    let document: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}\n{stderr}")),
+    )
+    .unwrap();
+
+    let runs = document["runs"].as_array().unwrap();
+    let statuses: Vec<(u64, &str)> = runs
+        .iter()
+        .map(|run| {
+            (
+                run["index"].as_u64().unwrap(),
+                run["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(statuses, vec![(1, "error"), (2, "ok")], "{stderr}");
+
+    let observations = document["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 1, "{stderr}");
+    assert_eq!(
+        observations[0]["support"]["runs"],
+        serde_json::json!([2]),
+        "the observation is credited to the run that failed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Errwise review findings (amazon/ergo-1.0, 2026-12-11), part 2.
+//
+// Each test states the behaviour the code or its documentation promises and is
+// `#[ignore]`d because it fails today. Run them with `cargo test -- --ignored`.
+// ---------------------------------------------------------------------------
+
+/// A plain answer with no tool call: the model ends its turn in prose.
+fn text_body(text: &str) -> String {
+    serde_json::json!({
+        "id": "gen-test",
+        "model": "test/model",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": text}
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    })
+    .to_string()
+}
+
+/// A review of `payment.py` against a mock provider, one run, no units.
+fn mock_review(url: &str, repo: &std::path::Path, output: &std::path::Path) -> Command {
+    let mut command = errwise();
+    command
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--runs",
+            "1",
+            "--units",
+            "off",
+            "--output",
+            output.to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", url)
+        .env("OPENAI_API_KEY", "test-key");
+    command
+}
+
+fn read_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())),
+    )
+    .unwrap()
+}
+
+/// src/health.rs:541. `--timeout` is stored and never read: the probe call is
+/// awaited without a deadline. A server that accepts and never answers holds
+/// the probe far past `--timeout 2`.
+#[test]
+#[ignore = "errwise finding: health --timeout is never applied"]
+fn the_health_probe_honours_its_timeout() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    // Accept and hold every connection without a byte of answer.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    let mut command = Command::new(bin());
+    command
+        .args([
+            "health",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--timeout",
+            "2",
+            "--json",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .env("THEGAN_RETRIES", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let started = std::time::Instant::now();
+    let mut child = command.spawn().unwrap();
+    let limit = std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() && started.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let elapsed = started.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "a --timeout 2 probe was still waiting after {elapsed:?}"
+    );
+}
+
+/// src/health.rs:568. The whole rendered error is parsed as JSON, so the
+/// provider's own error object is never extracted from an ordinary HTTP error.
+#[test]
+#[ignore = "errwise finding: health never extracts provider_error from an HTTP error"]
+fn the_health_report_carries_the_provider_error_object() {
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![(
+        400,
+        r#"{"error":{"message":"bad model name","type":"invalid_request_error"}}"#.to_string(),
+    )]);
+    let output = health_command(Some(&url))
+        .env("THEGAN_RETRIES", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["failure"]["kind"], "http_status", "{stdout}");
+    assert_eq!(
+        report["provider_error"]["message"], "bad model name",
+        "{stdout}"
+    );
+}
+
+/// src/health.rs:584. Timeout matching runs before the status check, so an
+/// HTTP error whose body mentions a timeout is reported as a timeout.
+#[test]
+#[ignore = "errwise finding: an HTTP error mentioning 'timeout' is classified as a timeout"]
+fn an_http_error_that_mentions_a_timeout_is_an_http_error() {
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![(
+        400,
+        r#"{"error":{"message":"parameter request_timeout is not supported"}}"#.to_string(),
+    )]);
+    let output = health_command(Some(&url))
+        .env("THEGAN_RETRIES", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["failure"]["kind"], "http_status", "{stdout}");
+}
+
+/// src/main.rs:963. `curate --write` without `--rules` is refused only after
+/// the model was paid and the candidate file was written.
+#[test]
+#[ignore = "errwise finding: curate --write without --rules fails only after the model call"]
+fn curate_write_without_rules_fails_before_any_request() {
+    let (url, requests, _handle) = mock_server(vec![tool_call_round(
+        "submit_rules",
+        serde_json::json!({
+            "rules": [{
+                "id": "swallowed-commit-error",
+                "statement": "A commit failure must not be swallowed.",
+                "default": "blocking",
+                "observation_ids": ["findings/f-0001"]
+            }]
+        }),
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let output = errwise()
+        .args([
+            "curate",
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--write",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("--write needs --rules"), "{stderr}");
+    assert!(
+        requests
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "a model call was made before the arguments were refused"
+    );
+    assert!(!out.exists(), "a candidate was written before the refusal");
+}
+
+/// src/providers/mod.rs:1111. A key that is set but not UTF-8 is reported as
+/// "not set", which sends the user looking for a missing variable.
+#[cfg(unix)]
+#[test]
+#[ignore = "errwise finding: a non-UTF-8 API key is reported as not set"]
+fn a_malformed_api_key_is_not_reported_as_missing() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = mock_review("http://127.0.0.1:9/v1", repo.path(), output_dir.path())
+        .env(
+            "OPENAI_API_KEY",
+            std::ffi::OsStr::from_bytes(b"sk-\xff\xfe"),
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        !stderr.contains("OPENAI_API_KEY is not set"),
+        "the variable is set; the message says otherwise:\n{stderr}"
+    );
+}
+
+/// src/providers/openai.rs:36. `insecure_tls()` errors are swallowed. A
+/// spelling errwise rejects (`yes`) is still copied to Thegan, which accepts it
+/// and switches verification off, while errwise prints no warning and records
+/// `insecure_tls: false`. The finding understated it: verification is not left
+/// on, it is turned off without the record saying so.
+#[tokio::test]
+#[ignore = "errwise finding: ERRWISE_INSECURE_TLS=yes disables verification but is recorded as false"]
+async fn a_rejected_insecure_tls_spelling_cannot_switch_verification_off_silently() {
+    let server = tls_server::TlsServer::start_bodies(vec![read_body(), submission_body()]).await;
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().to_path_buf();
+    let output_path = output_dir.path().to_path_buf();
+    let url = server.url.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        mock_review(&url, &repo_path, &output_path)
+            .args(["--refute", "off"])
+            .env("ERRWISE_INSECURE_TLS", "yes")
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if server.seen().is_empty() {
+        // Refused before any request: the correct outcome.
+        return;
+    }
+    let record = read_json(&output_dir.path().join("run.json"));
+    assert_eq!(
+        record["provider_endpoint"]["insecure_tls"],
+        true,
+        "an unverified certificate was accepted ({} request(s)), but run.json says \
+         insecure_tls = {}\n{stderr}",
+        server.seen().len(),
+        record["provider_endpoint"]["insecure_tls"]
+    );
+}
+
+/// src/review.rs:1706. A counter-check with no verdict makes the run exit 2,
+/// but `run.json` and `progress.json` say "ok" and no `error.json` is written.
+#[test]
+#[ignore = "errwise finding: a failed counter-check leaves the run status ok"]
+fn a_failed_counter_check_is_visible_in_the_artefacts() {
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![
+        (200, read_body()),
+        (200, submission_body()),
+        (400, r#"{"error":{"message":"refute broke"}}"#.to_string()),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = mock_review(&url, repo.path(), output_dir.path())
+        .args(["--refute", "all"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let run = read_json(&output_dir.path().join("run.json"));
+    let progress = read_json(&output_dir.path().join("progress.json"));
+    assert!(
+        run["status"] != "ok"
+            || progress["status"] != "ok"
+            || output_dir.path().join("error.json").exists(),
+        "exit 2, yet run.json and progress.json say ok and there is no error.json"
+    );
+}
+
+/// src/review.rs:908. The stale-artefact cleanup removes top-level files only;
+/// a `units/` directory from an earlier, larger run survives into this one.
+#[test]
+#[ignore = "errwise finding: stale unit directories survive a rerun into the same output"]
+fn a_rerun_does_not_keep_stale_unit_directories() {
+    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let stale = output_dir.path().join("units/unit-007");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("error.json"), r#"{"status":"error"}"#).unwrap();
+    let output = mock_review(&url, repo.path(), output_dir.path())
+        .args(["--refute", "off"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("review complete"), "{stderr}");
+    assert!(
+        !stale.join("error.json").exists(),
+        "an earlier run's units/unit-007/error.json sits beside this run's results"
+    );
+}
+
+/// A repository with two files, so `--units pack --unit-files 1` makes two
+/// units: `a.py` first, `payment.py` second.
+fn two_file_repo() -> tempfile::TempDir {
+    let repo = single_file_repo();
+    std::fs::write(repo.path().join("a.py"), "def f():\n    return 1\n").unwrap();
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["add", "a.py"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-q", "-m", "second file"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    repo
+}
+
+/// Unit 1 (`a.py`) reads, then the provider answers 400; unit 2
+/// (`payment.py`) reads and submits. The run is partial.
+fn partial_run(output: &std::path::Path) -> (std::process::Output, usize) {
+    let read_a = tool_call_round(
+        "read",
+        serde_json::json!({"path": "a.py", "offset": 1, "limit": 2}),
+    );
+    let (url, requests, _handle) = mock_server_with_statuses(vec![
+        (200, read_a),
+        (
+            400,
+            r#"{"error":{"message":"unit one broke","type":"invalid_request_error"}}"#.to_string(),
+        ),
+        (200, read_body()),
+        (200, submission_body()),
+    ]);
+    let repo = two_file_repo();
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--runs",
+            "1",
+            "--units",
+            "pack",
+            "--unit-files",
+            "1",
+            "--unit-parallel",
+            "1",
+            "--refute",
+            "off",
+            "--output",
+            output.to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let served = requests.try_iter().count();
+    (output, served)
+}
+
+/// src/review.rs:934. The top-level `error.json` of a partial run drops the
+/// failed unit's structured provider error (kind, HTTP status) and attempts.
+#[test]
+#[ignore = "errwise finding: a partial run's error.json loses the provider error"]
+fn a_partial_run_keeps_the_provider_error_of_its_failed_unit() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let (output, _) = partial_run(output_dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let error = read_json(&output_dir.path().join("error.json"));
+    assert_eq!(error["status"], "partial", "{error:#}\n{stderr}");
+    assert_eq!(
+        error["provider_error"]["http_status"], 400,
+        "the HTTP 400 survives only in units/*/error.json: {error:#}"
+    );
+}
+
+/// src/review.rs:1201. The usage of a failed unit is dropped from `run.json`,
+/// so calls that were made (and billed) disappear from the run's accounting.
+#[test]
+#[ignore = "errwise finding: a failed unit's usage is missing from run.json"]
+fn a_partial_run_accounts_for_the_calls_of_its_failed_unit() {
+    let output_dir = tempfile::tempdir().unwrap();
+    let (output, served) = partial_run(output_dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let run = read_json(&output_dir.path().join("run.json"));
+    let calls: u64 = run["usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["calls"].as_u64().unwrap_or(0))
+        .sum();
+    // Four requests reached the provider; three of them were answered 200.
+    assert_eq!(served, 4, "{stderr}");
+    assert!(
+        calls >= 3,
+        "{calls} call(s) in run.json, but 3 answered calls were made\n{:#}",
+        run["usage"]
+    );
+}
+
+/// src/review.rs:931. A partial run writes `error.json` ("partial") before the
+/// result files; when writing a result then fails, `run_with` keeps the old
+/// `error.json`, so the error that aborted the run is missing from it.
+#[test]
+#[ignore = "errwise finding: error.json keeps the partial message when the run then aborts"]
+fn the_error_that_aborted_the_run_is_in_error_json() {
+    let output_dir = tempfile::tempdir().unwrap();
+    // A directory where `findings.json` goes: the cleanup removes only files,
+    // so writing the results fails after the partial error.json was written.
+    std::fs::create_dir_all(output_dir.path().join("findings.json")).unwrap();
+    let (output, _) = partial_run(output_dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let progress = read_json(&output_dir.path().join("progress.json"));
+    let error = read_json(&output_dir.path().join("error.json"));
+    assert_eq!(progress["status"], "error", "{progress:#}");
+    assert_eq!(
+        error["status"], "error",
+        "progress.json reports the fatal error, error.json still says: {error:#}"
+    );
+}
+
+/// src/review.rs:798. In diff mode a dirty context file is read from the work
+/// tree, but the revision fingerprint covers only the changed files: two runs
+/// that read different context share one `repo_tree`, and so one cache key.
+#[test]
+#[ignore = "errwise finding: the revision ignores dirty context files in diff mode"]
+fn a_changed_context_file_changes_the_revision() {
+    let (url, _requests, _handle) = mock_server(vec![
+        read_body(),
+        submission_body(),
+        read_body(),
+        submission_body(),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "errwise@example.invalid"]);
+    git(&["config", "user.name", "Errwise Test"]);
+    std::fs::write(dir.path().join("context.py"), "LIMIT = 1\n").unwrap();
+    git(&["add", "context.py"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let base = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    std::fs::copy(
+        fixture("tests/fixtures/source/payment.py"),
+        dir.path().join("payment.py"),
+    )
+    .unwrap();
+    git(&["add", "payment.py"]);
+    git(&["commit", "-q", "-m", "head"]);
+
+    let run = |output: &std::path::Path| {
+        let result = errwise()
+            .args([
+                "review",
+                "diff",
+                "--repo",
+                dir.path().to_str().unwrap(),
+                "--base",
+                &base,
+                "--head",
+                "HEAD",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.1",
+                "--runs",
+                "1",
+                "--refute",
+                "off",
+                "--output",
+                output.to_str().unwrap(),
+            ])
+            .env("ERRWISE_ENDPOINT_OPENAI", &url)
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr).to_string();
+        let record = read_json(&output.join("run.json"));
+        (record["repo_tree"].clone(), stderr)
+    };
+    let first_out = tempfile::tempdir().unwrap();
+    let (first, _) = run(first_out.path());
+    // The context file now reads differently, uncommitted.
+    std::fs::write(dir.path().join("context.py"), "LIMIT = 1000000\n").unwrap();
+    let second_out = tempfile::tempdir().unwrap();
+    let (second, stderr) = run(second_out.path());
+    assert!(
+        stderr.contains("context file(s) have local changes"),
+        "{stderr}"
+    );
+    assert!(first.is_string(), "{first}");
+    assert_ne!(
+        first, second,
+        "the model read a different context.py, yet the revision is the same"
+    );
+}
+
+/// src/review/agent.rs:229. A submission refused by the "read first" gate is
+/// not recorded, so the failure says the model never called the tool.
+#[test]
+#[ignore = "errwise finding: a gate refusal is reported as 'never called submit_findings'"]
+fn a_gate_refusal_is_not_reported_as_a_missing_submission() {
+    let (url, _requests, _handle) = mock_server(vec![submission_body(), text_body("I am done.")]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = mock_review(&url, repo.path(), output_dir.path())
+        .args(["--refute", "off"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let error = read_json(&output_dir.path().join("error.json"));
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.contains("never called submit_findings"),
+        "the model did call it, and was refused: {message}"
+    );
+}
+
+/// src/review/agent.rs:291. The gate opens on the *label* of a `read`, before
+/// its outcome: a read of a file that does not exist lets an empty submission
+/// through, with no source read at all.
+#[test]
+#[ignore = "errwise finding: a failed read opens the submission gate"]
+fn a_failed_read_does_not_open_the_submission_gate() {
+    let missing = tool_call_round(
+        "read",
+        serde_json::json!({"path": "does-not-exist.py", "offset": 1, "limit": 10}),
+    );
+    let empty = tool_call_round("submit_findings", serde_json::json!({"findings": []}));
+    let (url, requests, _handle) = mock_server(vec![missing, empty]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = mock_review(&url, repo.path(), output_dir.path())
+        .args(["--refute", "off"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let served = requests.try_iter().count();
+    assert!(
+        served > 2 || !output.status.success(),
+        "an empty submission after a failed read was accepted (exit {:?}, {served} request(s)):\n{stderr}",
+        output.status.code()
+    );
+}
+
+/// src/review/agent.rs:532. An earlier validation refusal wins over a later
+/// loop error, so a transport failure is reported as "never submitted findings
+/// that validate" and the HTTP error is lost.
+#[test]
+#[ignore = "errwise finding: a loop error is masked by an earlier validation refusal"]
+fn a_transport_failure_after_a_refusal_is_reported_as_such() {
+    let bad_quote = tool_call_round(
+        "submit_findings",
+        serde_json::json!({
+            "findings": [{
+                "rule_id": null,
+                "path": "payment.py",
+                "line_start": 17,
+                "line_end": 19,
+                "evidence": [{"path": "payment.py", "line": 19, "quote": "not this line"}],
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "confidence": 0.9
+            }]
+        }),
+    );
+    let (url, _requests, _handle) = mock_server_with_statuses(vec![
+        (200, read_body()),
+        (200, bad_quote),
+        (
+            400,
+            r#"{"error":{"message":"context length exceeded","type":"invalid_request_error"}}"#
+                .to_string(),
+        ),
+    ]);
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = mock_review(&url, repo.path(), output_dir.path())
+        .args(["--refute", "off"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let error = read_json(&output_dir.path().join("error.json"));
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("context length exceeded") || message.contains("400"),
+        "the run ended on an HTTP 400, but error.json says: {message}"
+    );
+}
+
+/// src/validate.rs:175. A read error, a missing file and invalid UTF-8 all
+/// collapse into "does not exist or is not readable".
+#[test]
+#[ignore = "errwise finding: a non-UTF-8 evidence file is reported as missing"]
+fn a_non_utf8_evidence_file_is_not_reported_as_missing() {
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("latin1.py"),
+        b"name = 'Gr\xfc\xdfe'\npass\n",
+    )
+    .unwrap();
+    let input = repo.path().join("findings.json");
+    std::fs::write(
+        &input,
+        serde_json::json!({
+            "findings": [{
+                "rule_id": null,
+                "path": "latin1.py",
+                "line_start": 2,
+                "line_end": 2,
+                "evidence": [{"path": "latin1.py", "line": 2, "quote": "pass"}],
+                "message": "m",
+                "suggestion": null,
+                "confidence": 0.5
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = errwise()
+        .args([
+            "validate",
+            "--input",
+            input.to_str().unwrap(),
+            "--repo",
+            repo.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("latin1.py"), "{stderr}");
+    assert!(
+        !stderr.contains("does not exist"),
+        "the file exists; it is not UTF-8:\n{stderr}"
+    );
+}
+
+/// src/scope.rs:263. The prompt-extension cap is checked after the whole file
+/// is read. `/dev/zero` never ends, so the read grows until memory runs out
+/// (here: a 2 GB address-space limit) instead of being refused at the cap.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "errwise finding: the prompt extension is read whole before the cap is checked"]
+fn an_endless_prompt_extension_is_refused_at_the_cap() {
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(
+            r#"ulimit -v 2000000; exec "$0" review repo --repo "$1" --provider openai \
+               --model gpt-5.1 --include payment.py --runs 1 --units off \
+               --extend-prompt /dev/zero --output "$2""#,
+        )
+        .arg(bin())
+        .arg(repo.path())
+        .arg(output_dir.path())
+        .env("OPENAI_API_KEY", "test-key")
+        .env("ERRWISE_ENDPOINT_OPENAI", "http://127.0.0.1:9/v1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the cap is"),
+        "after {:?}, exit {:?}, no cap refusal:\n{}",
+        started.elapsed(),
+        output.status,
+        stderr.chars().take(600).collect::<String>()
+    );
+}

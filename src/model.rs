@@ -543,4 +543,19 @@ mod tests {
         assert_eq!(no_rules.category(false), Category::Blocking);
         assert!(no_rules.blocks(false));
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/model.rs:118.
+    ///
+    /// `pattern_id` is documented as inert ("Nothing decides on it"), yet it is
+    /// part of the fingerprint: the same finding read from an old artefact and
+    /// produced by a new run has two fingerprints.
+    #[test]
+    #[ignore = "errwise finding: the inert pattern_id changes the fingerprint"]
+    fn the_legacy_pattern_does_not_change_the_fingerprint() {
+        let old = finding();
+        assert!(old.pattern_id.is_some());
+        let mut new = old.clone();
+        new.pattern_id = None;
+        assert_eq!(old.fingerprint(), new.fingerprint());
+    }
 }

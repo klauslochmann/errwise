@@ -3418,4 +3418,125 @@ mod tests {
             assert_eq!(record["advisory"], true);
         }
     }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:937.
+    ///
+    /// New findings carry no `pattern_id`, and `None == None`, so every pair in
+    /// a file is a candidate however far apart: the window does nothing.
+    #[test]
+    #[ignore = "errwise finding: patternless findings all pair up, ignoring the window"]
+    fn far_apart_findings_without_a_pattern_are_not_candidates() {
+        let mut near = finding(PatternId::EH02, 17, 19, "a");
+        let mut far = finding(PatternId::EH02, 900, 901, "b");
+        near.pattern_id = None;
+        far.pattern_id = None;
+        let entries = vec![entry(near, 1), entry(far, 2)];
+        let pairs = candidate_pairs(&entries, DEFAULT_DEDUP_WINDOW);
+        assert!(
+            pairs.is_empty(),
+            "lines 17 and 900 are far outside the window, yet paired: {pairs:?}"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:1344.
+    ///
+    /// Two conflicting verdicts for one pair are accepted, the last one winning,
+    /// although the contract is exactly one verdict per pair.
+    #[test]
+    #[ignore = "errwise finding: duplicate pair ids are accepted, last verdict wins"]
+    fn a_pair_judged_twice_is_refused() {
+        let pairs = vec![(0, 1)];
+        let duplicated = json!({"verdicts": [
+            {"pair_id": "p000", "verdict": "different", "reason": "x"},
+            {"pair_id": "p000", "verdict": "same", "reason": "y"}
+        ]});
+        let result = parse_verdicts(&duplicated, &pairs);
+        assert!(result.is_err(), "accepted as {result:?}");
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:617.
+    ///
+    /// `build_union` numbers runs by position among the successful outcomes. With
+    /// run 1 failed, the merged finding of runs 2 and 3 is recorded in
+    /// `dedup.jsonl` as found by runs 1 and 2.
+    #[tokio::test]
+    #[ignore = "errwise finding: union run numbers shift when an earlier run fails"]
+    async fn the_union_names_the_runs_that_reported_a_finding() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![payload(17, 19, "a"), payload(17, 19, "c")],
+                vec![json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "same", "reason": "same"}
+                ]})],
+            ),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // Run 1's first call fails; runs 2 and 3 survive.
+            fail_on: 1,
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run(&multi_options(
+                repo.path(),
+                output.path(),
+                3,
+                DedupMode::Llm,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.run.run_reports[0].status, "error");
+        let audit = std::fs::read_to_string(output.path().join("dedup.jsonl")).unwrap();
+        let clusters: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["record"] == "cluster")
+            .collect();
+        assert_eq!(clusters.len(), 1, "{audit}");
+        assert_eq!(
+            clusters[0]["runs"],
+            json!([2, 3]),
+            "the failed run 1 is credited with a finding"
+        );
+    }
+
+    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:806.
+    ///
+    /// When a later adjudication batch fails, the function returns before
+    /// `save_cache`: the verdicts of the batches that succeeded, already paid
+    /// for, are thrown away and are bought again on the next review.
+    #[tokio::test]
+    #[ignore = "errwise finding: a dedup fallback discards the verdicts already paid for"]
+    async fn verdicts_of_completed_batches_survive_a_later_failed_batch() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![
+                    payload(17, 19, "a"),
+                    payload(18, 19, "b"),
+                    payload(19, 19, "c"),
+                ],
+                vec![json!({"verdicts": [
+                    {"pair_id": "p000", "verdict": "same", "reason": "same"}
+                ]})],
+            ),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // Three runs of two calls each, then the first adjudication batch
+            // (call 7) succeeds and the second (call 8) fails.
+            fail_on: 8,
+        };
+        let mut options = multi_options(repo.path(), output.path(), 3, DedupMode::Llm);
+        options.dedup.batch = 1;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.dedup.status, "fallback");
+        // One batch answered and billed, the next one failed.
+        assert_eq!(outcome.run.dedup.usage.len(), 1);
+        assert_eq!(outcome.run.dedup.batches, 2);
+        let cache =
+            std::fs::read_to_string(output.path().join("dedup-cache.jsonl")).unwrap_or_default();
+        assert!(
+            !cache.trim().is_empty(),
+            "the verdict of the answered batch was not cached"
+        );
+    }
 }
