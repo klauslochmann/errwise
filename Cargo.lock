@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "errwise"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1740,8 +1740,8 @@ dependencies = [
 
 [[package]]
 name = "thegan"
-version = "0.8.0"
-source = "git+https://github.com/klauslochmann/thegan?branch=main#67914187f18a3e82fb521601aa59d01a8dbd5db6"
+version = "0.9.0"
+source = "git+https://github.com/klauslochmann/thegan?branch=main#ca8e72def3945cca79c8ee400f962471fb91ff78"
 dependencies = [
  "globset",
  "grep-regex",
