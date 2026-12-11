@@ -36,6 +36,7 @@ use crate::model::ScoredReport;
 use crate::rules::{BenignTwin, Disposition, EvidenceRef, Rule, RuleFile};
 
 pub mod dialog;
+pub mod guidance;
 pub mod parallel;
 pub mod pipeline;
 pub mod session;

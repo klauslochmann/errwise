@@ -2553,8 +2553,11 @@ fn answer(session: &std::path::Path, answers: &[(&str, &str)]) {
     std::fs::write(session, serde_yaml::to_string(&value).unwrap()).unwrap();
 }
 
-fn curate_command(args: &[&str], endpoint: &str) -> std::process::Output {
+/// Runs in `dir`, so the guidance file a curation reads and writes is the
+/// test's own.
+fn curate_command(dir: &std::path::Path, args: &[&str], endpoint: &str) -> std::process::Output {
     errwise()
+        .current_dir(dir)
         .arg("curate")
         .args(args)
         .args(["--provider", "openai", "--model", "gpt-5.1"])
@@ -2586,6 +2589,7 @@ fn curate_asks_and_a_resume_applies_chosen_options_without_a_model_call() {
     let session = dir.path().join("rules.next.session.yaml");
 
     let stdout = assert_ok(&curate_command(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2602,6 +2606,7 @@ fn curate_asks_and_a_resume_applies_chosen_options_without_a_model_call() {
     // Keep the backed rule; make the single-report one blocking anyway.
     answer(&session, &[("q1", "b"), ("q2", "b")]);
     let stdout = assert_ok(&curate_command(
+        dir.path(),
         &["--resume", session.to_str().unwrap()],
         NO_MODEL,
     ));
@@ -2632,6 +2637,7 @@ fn curate_resume_drops_a_rule_the_user_calls_a_one_off() {
     let out = dir.path().join("rules.next.yaml");
     let session = dir.path().join("rules.next.session.yaml");
     let stdout = assert_ok(&curate_command(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2643,6 +2649,7 @@ fn curate_resume_drops_a_rule_the_user_calls_a_one_off() {
     assert!(stdout.contains("1 question(s) open"), "{stdout}");
     answer(&session, &[("q1", "c")]);
     assert_ok(&curate_command(
+        dir.path(),
         &["--resume", session.to_str().unwrap()],
         NO_MODEL,
     ));
@@ -2659,6 +2666,7 @@ fn curate_resume_with_an_answer_in_own_words_curates_again_with_the_decision() {
     let out = dir.path().join("rules.next.yaml");
     let session = dir.path().join("rules.next.session.yaml");
     assert_ok(&curate_command(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2672,6 +2680,7 @@ fn curate_resume_with_an_answer_in_own_words_curates_again_with_the_decision() {
     answer(&session, &[("q1", "only outside of cleanup code")]);
     let (url, requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
     let stdout = assert_ok(&curate_command(
+        dir.path(),
         &["--resume", session.to_str().unwrap()],
         &url,
     ));
@@ -2693,9 +2702,15 @@ fn curate_resume_with_an_answer_in_own_words_curates_again_with_the_decision() {
 }
 
 /// Run `curate --dialog always`, typing `typed` into it.
-fn curate_dialog(args: &[&str], endpoint: &str, typed: &str) -> std::process::Output {
+fn curate_dialog(
+    dir: &std::path::Path,
+    args: &[&str],
+    endpoint: &str,
+    typed: &str,
+) -> std::process::Output {
     use std::io::Write;
     let mut child = errwise()
+        .current_dir(dir)
         .arg("curate")
         .args(args)
         .args([
@@ -2731,6 +2746,7 @@ fn curate_dialog_asks_fixed_effects_first_and_writes_the_candidate() {
     // First the single-report question (fixed effects): blocking. Then the
     // model's (it can rewrite): keep the rule.
     let stdout = assert_ok(&curate_dialog(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2768,6 +2784,7 @@ fn curate_dialog_rewrites_on_own_words_and_carries_on() {
     let out = dir.path().join("rules.next.yaml");
     // Drop the single-report rule, answer the model in own words.
     let stdout = assert_ok(&curate_dialog(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2797,6 +2814,7 @@ fn curate_dialog_quit_leaves_a_session_to_resume() {
     let out = dir.path().join("rules.next.yaml");
     let session = dir.path().join("rules.next.session.yaml");
     let stdout = assert_ok(&curate_dialog(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2816,6 +2834,53 @@ fn curate_dialog_quit_leaves_a_session_to_resume() {
 }
 
 #[test]
+fn curate_guidance_keeps_decisions_for_the_next_curation() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let guidance = dir.path().join("errwise-guidance.yaml");
+    let args = [
+        "--from",
+        from.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+
+    // First curation: drop the single-report rule, keep the backed one.
+    let (url, _requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let stdout = assert_ok(&curate_dialog(dir.path(), &args, &url, "c\nb\n"));
+    assert!(
+        stdout.contains("2 decision(s) added to the guidance"),
+        "{stdout}"
+    );
+    let kept = std::fs::read_to_string(&guidance).unwrap();
+    assert!(kept.contains("rule_id: single"), "{kept}");
+    assert!(kept.contains("effect: drop"), "{kept}");
+
+    // The next curation proposes the same, asks the same: the guidance
+    // answers it, so nothing is asked and the dropped rule stays dropped.
+    std::fs::remove_file(&out).unwrap();
+    let (url, requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let stdout = assert_ok(&curate_command(dir.path(), &args, &url));
+    assert!(!stdout.contains("question(s) open"), "{stdout}");
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(request.contains("Project guidance"), "{request}");
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("id: backed"), "{rules}");
+    assert!(!rules.contains("id: single"), "{rules}");
+
+    // `--no-guidance` forgets it: the question is asked again.
+    std::fs::remove_file(&out).unwrap();
+    let (url, _requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let mut no_guidance = args.to_vec();
+    no_guidance.push("--no-guidance");
+    let stdout = assert_ok(&curate_command(dir.path(), &no_guidance, &url));
+    assert!(stdout.contains("2 question(s) open"), "{stdout}");
+}
+
+#[test]
 fn curate_refuses_to_resume_when_the_material_changed() {
     let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
     let dir = tempfile::tempdir().unwrap();
@@ -2823,6 +2888,7 @@ fn curate_refuses_to_resume_when_the_material_changed() {
     let out = dir.path().join("rules.next.yaml");
     let session = dir.path().join("rules.next.session.yaml");
     assert_ok(&curate_command(
+        dir.path(),
         &[
             "--from",
             from.to_str().unwrap(),
@@ -2832,7 +2898,11 @@ fn curate_refuses_to_resume_when_the_material_changed() {
         &url,
     ));
     findings_file(dir.path());
-    let output = curate_command(&["--resume", session.to_str().unwrap()], NO_MODEL);
+    let output = curate_command(
+        dir.path(),
+        &["--resume", session.to_str().unwrap()],
+        NO_MODEL,
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_ne!(output.status.code(), Some(0));
     assert!(stderr.contains("material"), "{stderr}");

@@ -392,6 +392,13 @@ struct CurateArgs {
     /// to answer (CI) needs.
     #[arg(long)]
     no_questions: bool,
+    /// The project's guidance: what was decided in earlier curations. Read
+    /// by every curation, and a finished session's decisions are added to it.
+    #[arg(long, value_name = "FILE", default_value = "errwise-guidance.yaml")]
+    guidance: PathBuf,
+    /// Neither read nor add to the guidance file.
+    #[arg(long)]
+    no_guidance: bool,
     /// Whether open questions are asked in the terminal, one at a time.
     /// `auto` asks when both stdin and stdout are a terminal; otherwise the
     /// questions go to the session file only.
@@ -644,6 +651,11 @@ async fn curate(args: CurateArgs) -> Result<i32> {
     }
 
     let existing = errwise::curate::load_or_start(rules_path.as_deref(), scope)?;
+    let mut guidance = if args.no_guidance {
+        errwise::curate::guidance::Guidance::default()
+    } else {
+        errwise::curate::guidance::Guidance::load(&args.guidance)?
+    };
     let loaded = errwise::curate::load_observations(&sources)?;
     let loaded_count = loaded.len();
     let merged = errwise::curate::merge_duplicates(loaded);
@@ -787,12 +799,13 @@ async fn curate(args: CurateArgs) -> Result<i32> {
                     );
                 }
                 let final_note = format!(
-                    "{}{}",
+                    "{}{}{}",
                     if ask {
                         session::ASK_GUIDE
                     } else {
                         session::NO_ASK_GUIDE
                     },
+                    guidance.prompt(),
                     session::decisions_prompt(&decisions)
                 );
                 let proposal =
@@ -828,7 +841,7 @@ async fn curate(args: CurateArgs) -> Result<i32> {
                         proposal.submission.questions,
                         &rules,
                         &observations,
-                        &decisions,
+                        &[guidance.decisions(), decisions.clone()].concat(),
                         first,
                     );
                     if let Some(session) = &resumed {
@@ -848,7 +861,12 @@ async fn curate(args: CurateArgs) -> Result<i32> {
         // Checked whatever comes next: a session should never hold proposals
         // that could not become a rule file.
         let (decided, options) =
-            session::apply_decisions(proposals.clone(), &decisions, unmentioned);
+            // The guidance first, so a decision of this session wins.
+            session::apply_decisions(
+                proposals.clone(),
+                &[guidance.decisions(), decisions.clone()].concat(),
+                unmentioned,
+            );
         let curation = errwise::curate::Curation::apply_with(
             errwise::curate::Submission {
                 rules: decided,
@@ -924,6 +942,20 @@ async fn curate(args: CurateArgs) -> Result<i32> {
     let text = curation.render(&sources)?;
     std::fs::write(&candidate, &text).with_context(|| format!("write {}", candidate.display()))?;
     if let Some(mut done) = resumed.take() {
+        if !args.no_guidance {
+            let added = guidance.add(
+                &done.decisions,
+                &done.proposals,
+                &errwise::curate::guidance::today(),
+            );
+            if added > 0 {
+                guidance.save(&args.guidance)?;
+                println!(
+                    "errwise: {added} decision(s) added to the guidance — {}",
+                    args.guidance.display()
+                );
+            }
+        }
         // The session is done; it stays as the record of what was decided.
         done.questions.clear();
         done.write(&session_path)?;

@@ -1,7 +1,7 @@
 # Interactive curation — concept
 
-Status: concept. Phases 1–3 are implemented (`src/curate/parallel.rs`, `src/curate/session.rs`,
-`src/curate/dialog.rs`); phase 4 is not. Extends `errwise curate` (see `documentation.md`).
+Status: phases 1–4 are implemented (`src/curate/parallel.rs`, `session.rs`, `dialog.rs`,
+`guidance.rs`). Rule retirement is still open. Extends `errwise curate` (see `documentation.md`).
 
 ## Why
 
@@ -97,23 +97,25 @@ candidate rule file and the `CurationReport`.
 
 ## Guidance
 
-Answers and rejections are stored project-wide (not per scope) in `.errwise/guidance.yaml`, committed
-and reviewed like code:
+Answers and rejections are stored project-wide (not per scope) in `errwise-guidance.yaml`, committed
+and reviewed like code. (Not under `.errwise/`: that directory is git-ignored.)
 
 ```yaml
+kind: errwise-guidance
+version: 1
+entries:
 - id: g-0007
   decided: 2026-12-11
-  question: "Is best-effort cleanup of temp files an exception?"
-  answer: "yes — remove_file on a temp path may be ignored"
-  applies_to: [err-swallowed-io-result]
-- id: g-0008
-  rejected_pattern: "prefer expect() over unwrap()"
-  why: "style, not error handling"
+  rule_id: no-clobber-caller-supplied-input
+  statement: An operation must not overwrite a caller-supplied path with generated defaults …
+  question: "`no-clobber-caller-supplied-input` rests on a single report. Is it a practice …?"
+  answer: a one-off bug, drop the rule
+  effect: drop
 ```
 
-Every curation reads it, so a question is not asked twice and a rejected pattern is not proposed
-again. A rule the user dictates may cite `guidance/<id>` as evidence; a model-proposed rule still
-must cite observations.
+Every curation reads it, so a question is not asked twice and a dropped rule is not proposed
+again; the statement is kept because rule ids change between curations. Not yet built: a rule the
+user dictates, citing `guidance/<id>` as evidence.
 
 ## Interaction is a file
 
