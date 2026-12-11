@@ -118,7 +118,8 @@ export OPENROUTER_API_KEY=...            # or OPENAI_API_KEY
 errwise exploration repo --repo . --include 'src/**' \
   --provider openrouter --model <model> --output .errwise/exploration
 
-# 2. Curate: a model drafts rules from what was seen; you read the candidate.
+# 2. Curate: a model drafts rules from what was seen and asks you what the code
+#    does not settle; you read the candidate.
 errwise curate --from .errwise/exploration/exploration.json \
   --out errwise-rules.next.yaml --provider openrouter --model <model>
 mv errwise-rules.next.yaml errwise-rules.yaml      # accept it once you have read it
@@ -130,7 +131,13 @@ errwise review repo --rules errwise-rules.yaml \
 
 To revise an existing rule file later, pass it with `--rules errwise-rules.yaml`: the candidate is
 written to `errwise-rules.next.yaml`, and `--write` replaces the rule file with it instead.
-`--from` also takes the `findings.json` of a review, and repeats.
+`--from` also takes the `findings.json` of a review, takes several files, and expands a quoted
+pattern, so many review rounds can be curated together: `--from '.errwise/runs/*/findings.json'`.
+
+In a terminal, `curate` asks its questions one at a time. Elsewhere it writes them to
+`errwise-rules.next.session.yaml`: answer them there and run `errwise curate --resume
+errwise-rules.next.session.yaml`. `--no-questions` asks nothing, for unattended runs. Your answers
+are kept in `errwise-guidance.yaml`, which later curations read; commit it with the rules.
 
 `errwise review diff --base origin/main` reviews only the changed lines. `--head` (default `HEAD`)
 must be the checked-out commit, and the reviewed files must have no uncommitted changes; otherwise
@@ -149,9 +156,15 @@ The three commands answer three different questions:
    `exploration.json`, each with its refutation verdict. It carries no blocking decision, and a
    finding never makes it exit `1`, so it cannot be used as a gate by accident.
 2. **What is worth a rule?** `errwise curate` sends the observations to a model, which drafts a rule
-   file. Code then checks the draft: rule ids are unique, statements are not empty, a rule whose cited
-   observations were all refuted is dropped, and refuted observations are kept as `benign_twins`
-   (code that looks like the defect but is not). A human reads the candidate and accepts it.
+   file. The same report from several review rounds counts once, with how often it recurred; material
+   too large for one call is curated in parallel batches whose candidates one more call merges, with
+   every call cached. Code then checks the draft: every rule cites the observations it was learned
+   from, ids are unique, statements are not empty, a rule whose cited observations were all refuted is
+   dropped, refuted observations are kept as `benign_twins` (code that looks like the defect but is
+   not), and a rule resting on a single report may not block. Where the code does not settle a point,
+   the model asks you, and errwise asks about every single-report rule: a practice, or a one-off bug?
+   Your answers become the project's guidance, so a dropped rule does not come back. A human reads
+   the candidate and accepts it.
 3. **What blocks the build?** `errwise review` appends the rules to the prompt, runs the review, and
    gates as described above.
 
@@ -175,11 +188,14 @@ at a time (`--unit-parallel`), and the results are merged in plan order. A diff 
 
 ## Status
 
-Built: `exploration`, `curate`, `review` with the rule gate, the run quorum, the refutation pass and
-baselines, SARIF output, the GitHub Action and the gym.
+Built: `exploration`, `curate` with batched curation, questions, a terminal dialogue and project
+guidance, `review` with the rule gate, the run quorum, the refutation pass and baselines, SARIF
+output, the GitHub Action and the gym.
 
 Not built: any measured threshold a rule must meet before it may block. The gym measures, it does
-not decide; curation relies on a human reading the candidate.
+not decide; curation relies on a human reading the candidate. A batched curation keeps every existing rule
+its merge does not name, so it never retires one, and a rule cannot be dictated without observations
+behind it.
 
 ## A first case study: thegan
 
