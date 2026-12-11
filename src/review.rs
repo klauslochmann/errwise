@@ -2017,6 +2017,9 @@ fn summary_line(summary: &Value) -> String {
     let tokens = summary.get("tokens").and_then(Value::as_u64).unwrap_or(0);
     let cost = summary.get("cost").and_then(Value::as_f64);
     let mut line = format!(", {tokens} tokens");
+    if let Some(reasoning) = summary.get("reasoning_tokens").and_then(Value::as_u64) {
+        line.push_str(&format!(" ({reasoning} reasoning)"));
+    }
     if let Some(cost) = cost {
         line.push_str(&format!(", ${cost:.4}"));
     }
@@ -2126,6 +2129,7 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
     let mut tokens = 0u64;
     let mut cost = 0f64;
     let mut has_cost = false;
+    let mut reasoning: Option<u64> = None;
     for attempt in attempts {
         if let Some(usage) = &attempt.usage {
             if let Some(total) = usage.get("total_tokens").and_then(Value::as_u64) {
@@ -2134,6 +2138,9 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
             if let Some(reported) = usage.get("cost").and_then(Value::as_f64) {
                 cost += reported;
                 has_cost = true;
+            }
+            if let Some(reported) = usage.get("reasoning_tokens").and_then(Value::as_u64) {
+                reasoning = Some(reasoning.unwrap_or(0) + reported);
             }
         }
     }
@@ -2147,6 +2154,9 @@ fn round_summary(attempts: &[ModelAttempt]) -> Value {
     });
     if has_cost {
         summary["cost"] = json!(cost);
+    }
+    if let Some(reasoning) = reasoning {
+        summary["reasoning_tokens"] = json!(reasoning);
     }
     if !models.is_empty() {
         summary["models"] = json!(models);
@@ -3090,6 +3100,9 @@ mod tests {
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                     cost: usage.get("cost").and_then(Value::as_f64),
+                    reasoning_tokens: usage
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64),
                 },
             ))
         }
@@ -3575,6 +3588,37 @@ mod tests {
         assert_eq!(summary["tokens"], 0);
         // No cost key when the provider reported none, rather than a fake 0.0.
         assert!(summary.get("cost").is_none());
+        assert!(summary.get("reasoning_tokens").is_none());
+    }
+
+    #[test]
+    fn reasoning_tokens_are_summed_and_shown_only_when_reported() {
+        let attempt = |usage: Value| ModelAttempt {
+            attempt: 1,
+            purpose: "agentic".into(),
+            outcome: "valid".into(),
+            model: Some("m".into()),
+            usage: Some(usage),
+            metadata: None,
+            response_file: None,
+            payload_file: None,
+            provider_error: None,
+            validation_errors: Vec::new(),
+            raw_response: None,
+            payload: None,
+            agentic_steps: Vec::new(),
+        };
+        let summary = round_summary(&[
+            attempt(json!({"total_tokens": 100, "reasoning_tokens": 40})),
+            attempt(json!({"total_tokens": 50, "reasoning_tokens": 2})),
+        ]);
+        assert_eq!(summary["reasoning_tokens"], 42);
+        assert_eq!(summary_line(&summary), ", 150 tokens (42 reasoning)");
+
+        // A provider that does not report reasoning gets no figure, not a zero.
+        let summary = round_summary(&[attempt(json!({"total_tokens": 100}))]);
+        assert!(summary.get("reasoning_tokens").is_none());
+        assert_eq!(summary_line(&summary), ", 100 tokens");
     }
 
     #[tokio::test]

@@ -367,6 +367,11 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
             if stats.cost_known {
                 usage["cost"] = json!(stats.cost);
             }
+            // Only when the provider reported them: a model that does not
+            // report reasoning must not read as one that did not reason.
+            if stats.reasoning_known {
+                usage["reasoning_tokens"] = json!(stats.reasoning_tokens);
+            }
             usage
         })
         .into_iter()
