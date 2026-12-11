@@ -853,10 +853,22 @@ async fn run(cli: Cli) -> Result<i32> {
                     outcome.runs_completed
                 );
             }
+            if outcome.runs_partial > 0 {
+                eprintln!(
+                    "errwise: warning: {} of {} run(s) completed only partly (some units failed); their observations are those of the completed units",
+                    outcome.runs_partial,
+                    outcome.runs_requested
+                );
+            }
             // Exploration never gates: a finding is not a result here, it is raw
             // material for curation. The exit code says whether the exploration
-            // completed, and nothing else.
-            Ok(EXIT_OK)
+            // completed, and nothing else: a failed run or unit is exit 2, with
+            // `exploration.json` still written from what did complete.
+            if outcome.runs_failed > 0 || outcome.runs_partial > 0 {
+                Ok(EXIT_ERROR)
+            } else {
+                Ok(EXIT_OK)
+            }
         }
 
         Command::Curate(args) => {

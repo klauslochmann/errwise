@@ -2495,98 +2495,139 @@ mod tests {
         }
     }
 
+    /// A scripted provider whose `fail_on`-th call fails, as an HTTP error
+    /// would. Each turn is one read and one submission, so call 3 is the second
+    /// turn's first.
+    #[derive(Clone)]
+    struct FlakyProvider {
+        inner: ScriptedProvider,
+        calls: std::sync::Arc<std::sync::Mutex<usize>>,
+        /// The call (counted from 1) that fails with an HTTP error.
+        fail_on: usize,
+    }
+    #[async_trait::async_trait]
+    impl ReviewProvider for FlakyProvider {
+        async fn submit_contract(
+            &self,
+            contract: &ToolContract,
+            user_prompt: &str,
+        ) -> std::result::Result<Completion, ProviderError> {
+            self.inner.submit_contract(contract, user_prompt).await
+        }
+        fn name(&self) -> &'static str {
+            "openrouter"
+        }
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+
+        /// The review runs on Thegan's loop, so the failure is injected
+        /// there: the wrapper is the transport, and it counts the calls.
+        fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
+            Some(
+                thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
+                    .with_retries(0, 0),
+            )
+        }
+    }
+
+    impl thegan::agent::Transport for FlakyProvider {
+        fn label(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "deepseek/deepseek-v4.1-flash"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            tools: &'a [Value],
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move { self.round(messages, tools) })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            messages: &'a [thegan::agent::Message],
+            tools: &'a [Value],
+            on_text: &'a mut (dyn FnMut(&str) + Send),
+        ) -> thegan::agent::TurnFuture<'a> {
+            Box::pin(async move {
+                let (message, usage) = self.round(messages, tools)?;
+                let text = message.text_content();
+                if !text.is_empty() {
+                    on_text(&text);
+                }
+                Ok((message, usage))
+            })
+        }
+    }
+
+    impl FlakyProvider {
+        fn round(
+            &self,
+            incoming: &[thegan::agent::Message],
+            tools: &[Value],
+        ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String> {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            // The harness pins the retry policy to zero, so one failed call
+            // is enough to fail the turn it belongs to.
+            if call == self.fail_on {
+                // The shape a provider reports an HTTP failure in.
+                return Err("openrouter 500: upstream exploded".into());
+            }
+            self.inner.round(incoming, tools)
+        }
+    }
+    #[tokio::test]
+    async fn an_exploration_run_with_a_failed_unit_is_partial_and_keeps_its_findings() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut kernel = kernel_options(repo.path(), output.path());
+        // One file per unit, one at a time: `ledger.py`, then `payment.py`.
+        kernel.units = crate::units::UnitPlan {
+            mode: crate::units::UnitMode::Pack,
+            pack: crate::units::UnitOptions {
+                max_unit_bytes: 1_000_000,
+                max_files_per_unit: 1,
+            },
+            parallel: 1,
+            ..crate::units::UnitPlan::off()
+        };
+        let provider = FlakyProvider {
+            inner: ScriptedProvider::new(
+                vec![payload(17, 19, "commit failure is swallowed")],
+                vec![],
+            ),
+            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // The first unit's first call: `ledger.py` fails.
+            fail_on: 1,
+        };
+        let outcome = MultiReviewer::new(&provider)
+            .run_unscored(&kernel, &DedupOptions::default(), 1)
+            .await
+            .unwrap();
+        // The run completed partly: it is not a failed run, it is a partial
+        // one, and the multi-run exits 2 for it.
+        assert_eq!(outcome.run.runs_completed, 1);
+        assert_eq!(outcome.run.runs_failed, 0);
+        assert_eq!(outcome.run.run_reports[0].status, "partial");
+        assert_eq!(outcome.run.exit_code, crate::EXIT_ERROR);
+        // The completed unit's finding survives into the union.
+        assert_eq!(outcome.report.findings.len(), 1);
+        assert_eq!(outcome.report.findings[0].path, "payment.py");
+    }
+
     #[tokio::test]
     async fn a_failing_run_is_recorded_and_the_rest_still_merge() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
-        #[derive(Clone)]
-        struct FlakyProvider {
-            inner: ScriptedProvider,
-            calls: std::sync::Arc<std::sync::Mutex<usize>>,
-        }
-        #[async_trait::async_trait]
-        impl ReviewProvider for FlakyProvider {
-            async fn submit_contract(
-                &self,
-                contract: &ToolContract,
-                user_prompt: &str,
-            ) -> std::result::Result<Completion, ProviderError> {
-                self.inner.submit_contract(contract, user_prompt).await
-            }
-            fn name(&self) -> &'static str {
-                "openrouter"
-            }
-            fn model(&self) -> &str {
-                "deepseek/deepseek-v4.1-flash"
-            }
-
-            /// The review runs on Thegan's loop, so the failure is injected
-            /// there: the wrapper is the transport, and it counts the calls.
-            fn thegan_provider(&self) -> Option<thegan::agent::Provider> {
-                Some(
-                    thegan::agent::Provider::with_transport(std::sync::Arc::new(self.clone()))
-                        .with_retries(0, 0),
-                )
-            }
-        }
-
-        impl thegan::agent::Transport for FlakyProvider {
-            fn label(&self) -> &'static str {
-                "scripted"
-            }
-
-            fn model(&self) -> &str {
-                "deepseek/deepseek-v4.1-flash"
-            }
-
-            fn complete<'a>(
-                &'a self,
-                messages: &'a [thegan::agent::Message],
-                tools: &'a [Value],
-            ) -> thegan::agent::TurnFuture<'a> {
-                Box::pin(async move { self.round(messages, tools) })
-            }
-
-            fn stream<'a>(
-                &'a self,
-                messages: &'a [thegan::agent::Message],
-                tools: &'a [Value],
-                on_text: &'a mut (dyn FnMut(&str) + Send),
-            ) -> thegan::agent::TurnFuture<'a> {
-                Box::pin(async move {
-                    let (message, usage) = self.round(messages, tools)?;
-                    let text = message.text_content();
-                    if !text.is_empty() {
-                        on_text(&text);
-                    }
-                    Ok((message, usage))
-                })
-            }
-        }
-
-        impl FlakyProvider {
-            fn round(
-                &self,
-                incoming: &[thegan::agent::Message],
-                tools: &[Value],
-            ) -> std::result::Result<(thegan::agent::Message, thegan::agent::Usage), String>
-            {
-                let call = {
-                    let mut calls = self.calls.lock().unwrap();
-                    *calls += 1;
-                    *calls
-                };
-                // The third call is the second run's first: one read and one
-                // submission per run, so this kills run 2. The harness pins the
-                // retry policy to zero, so one failed call is enough — which is
-                // what lets run 3 (the fourth call) survive.
-                if call == 3 {
-                    // The shape a provider reports an HTTP failure in.
-                    return Err("openrouter 500: upstream exploded".into());
-                }
-                self.inner.round(incoming, tools)
-            }
-        }
         let provider = FlakyProvider {
             inner: ScriptedProvider::new(
                 vec![payload(17, 19, "a"), payload(17, 19, "c")],
@@ -2595,6 +2636,8 @@ mod tests {
                 ]})],
             ),
             calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            // The second run's first call: run 2 fails, run 3 survives.
+            fail_on: 3,
         };
         let outcome = MultiReviewer::new(&provider)
             .run(&multi_options(

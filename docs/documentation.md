@@ -105,6 +105,8 @@ the failed units, and the exit code is `2`. Only when nothing completed is there
 ### `errwise exploration repo|diff`
 
 Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.
+It exits `2` only for a technical failure: when a run or a unit failed, `exploration.json` is still
+written from what completed, and the exit code says the exploration is incomplete.
 
 ```sh
 errwise exploration repo --repo . --include 'src/**' \

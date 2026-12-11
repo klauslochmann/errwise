@@ -39,13 +39,17 @@ pub struct ExploreOptions {
 }
 
 /// What an exploration run produced: where the artefact is, and the counts a
-/// caller prints. No verdict, no exit code.
+/// caller prints. No verdict; whether it completed is `runs_failed` and
+/// `runs_partial`.
 #[derive(Debug, Clone)]
 pub struct ExploreOutcome {
     pub path: PathBuf,
     pub runs_requested: usize,
     pub runs_completed: usize,
     pub runs_failed: usize,
+    /// Runs that completed only partly: some of their units failed, and their
+    /// findings are those of the units that completed.
+    pub runs_partial: usize,
     pub observations: usize,
     pub findings_total_across_runs: usize,
     pub merged_away: usize,
@@ -89,6 +93,12 @@ pub async fn run(
         runs_requested: outcome.run.runs_requested,
         runs_completed: outcome.run.runs_completed,
         runs_failed: outcome.run.runs_failed,
+        runs_partial: outcome
+            .run
+            .run_reports
+            .iter()
+            .filter(|summary| summary.status == "partial")
+            .count(),
         observations: outcome.report.findings.len(),
         findings_total_across_runs: outcome.run.findings_total_across_runs,
         merged_away: outcome.run.dedup.merged_away,
