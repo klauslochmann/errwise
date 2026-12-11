@@ -112,6 +112,10 @@ impl TlsServer {
     /// repeats. A review needs at least a read round and a submission, and only
     /// the ordered form lets the run finish.
     pub async fn start_bodies(bodies: Vec<String>) -> Self {
+        assert!(
+            !bodies.is_empty(),
+            "the TLS test server needs at least one scripted response"
+        );
         // The certificate covers `127.0.0.1` and `localhost` by name, so a
         // failure later cannot be blamed on a name mismatch: the only reason
         // to refuse it is that it is self-signed.
@@ -176,25 +180,25 @@ impl TlsServer {
                     let mut body_bytes = raw[head_end..].to_vec();
                     while body_bytes.len() < length {
                         match tls.read(&mut buf).await {
-                            Ok(0) => break,
-                            Ok(n) => body_bytes.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
+                            Ok(n) if n > 0 => body_bytes.extend_from_slice(&buf[..n]),
+                            // The client went away before the body was whole:
+                            // that is not a request, so it is neither recorded
+                            // nor answered, and the script does not advance.
+                            _ => return,
                         }
                     }
+                    let request_body = String::from_utf8_lossy(&body_bytes).to_string();
+                    // Thegan's loop streams; answer the wire the request asked
+                    // for, so a streaming client is not handed a shape a real
+                    // provider would never send. Read from this request, not
+                    // the shared record another connection may have appended to.
+                    let streaming = request_body.contains("\"stream\":true");
                     seen.lock().unwrap().push(Seen {
                         head,
-                        body: String::from_utf8_lossy(&body_bytes).to_string(),
+                        body: request_body,
                     });
                     let index = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let body = bodies[index.min(bodies.len() - 1)].clone();
-                    // Thegan's loop streams; answer the wire the request asked
-                    // for, so a streaming client is not handed a shape a real
-                    // provider would never send.
-                    let streaming = seen
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .is_some_and(|request| request.body.contains("\"stream\":true"));
                     let (content_type, body) = if streaming {
                         ("text/event-stream", as_sse(&body))
                     } else {

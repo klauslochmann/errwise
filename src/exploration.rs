@@ -267,7 +267,7 @@ impl ExplorationDocument {
         let path = dir.join(ARTIFACT);
         let mut bytes = serde_json::to_vec_pretty(self).context("serialize exploration.json")?;
         bytes.push(b'\n');
-        std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        crate::atomic::write(&path, bytes)?;
         Ok(path)
     }
 }

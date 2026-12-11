@@ -128,6 +128,10 @@ pub struct DedupReport {
     pub schema_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Verdicts or audit lines that could not be saved. The run still has its
+    /// verdicts; the next run will pay for them again, and the audit is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persist_errors: Vec<String>,
 }
 
 /// The agreement gate as it was applied to this union.
@@ -820,8 +824,8 @@ async fn adjudicate(
                 eprintln!("errwise: dedup fell back to exact keys: {error:#}");
                 // The batches answered before this one were paid for: their
                 // verdicts are kept for the next review, and audited.
-                save_cache(&cache_path, &cache).ok();
-                write_audit(output, &audit, entries, exact).ok();
+                record_persist(&mut report, save_cache(&cache_path, &cache));
+                record_persist(&mut report, write_audit(output, &audit, entries, exact));
                 return (exact.to_vec(), exact.to_vec(), report);
             }
         }
@@ -834,7 +838,7 @@ async fn adjudicate(
             _ => report.unsure += 1,
         }
     }
-    save_cache(&cache_path, &cache).ok();
+    record_persist(&mut report, save_cache(&cache_path, &cache));
 
     // Union-find over the `same` edges. `unsure` is deliberately not a
     // merge edge: a wrong merge hides a finding, a missed merge only adds
@@ -842,8 +846,18 @@ async fn adjudicate(
     // probably saw the same defect is exactly the agreement it measures.
     let clusters = components(entries.len(), &edges);
     let agreement_clusters = components(entries.len(), &agreement_edges);
-    write_audit(output, &audit, entries, &clusters).ok();
+    record_persist(&mut report, write_audit(output, &audit, entries, &clusters));
     (clusters, agreement_clusters, report)
+}
+
+/// A dedup verdict that cannot be saved does not change the merge, so the run
+/// goes on — but the failure is warned about and kept in the report rather than
+/// dropped.
+fn record_persist(report: &mut DedupReport, result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("errwise: warning: dedup could not save its record: {error:#}");
+        report.persist_errors.push(format!("{error:#}"));
+    }
 }
 
 /// One adjudication: Thegan's loop, one round, and one more for a refused
@@ -1433,7 +1447,7 @@ fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
         }))?);
         out.push('\n');
     }
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+    crate::atomic::write(path, out)
 }
 
 /// Cache key for a pair: the content hash of both findings, order-independent.
@@ -1616,14 +1630,21 @@ fn clean_stale(output: &Path) -> Result<()> {
                 .with_context(|| format!("remove stale {}", path.display()))?;
         }
     }
-    if let Ok(entries) = std::fs::read_dir(output) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy().to_string();
-            if name.starts_with("run-") && entry.path().is_dir() {
-                std::fs::remove_dir_all(entry.path())
-                    .with_context(|| format!("remove stale {}", entry.path().display()))?;
-            }
+    let entries = match std::fs::read_dir(output) {
+        Ok(entries) => entries,
+        // Nothing has been written yet, so nothing is stale.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("list {}", output.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", output.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy().to_string();
+        if name.starts_with("run-") && entry.path().is_dir() {
+            std::fs::remove_dir_all(entry.path())
+                .with_context(|| format!("remove stale {}", entry.path().display()))?;
         }
     }
     Ok(())
@@ -1663,6 +1684,7 @@ impl DedupReport {
                 crate::hash::sha256_hex(crate::validate::DEDUP_SCHEMA.as_bytes())
             ),
             reason: None,
+            persist_errors: Vec::new(),
         }
     }
 }

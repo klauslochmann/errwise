@@ -104,10 +104,12 @@ fn git_output_with_timeout(
     };
     let stdout = out_receiver
         .recv_timeout(remaining(deadline))
-        .map_err(|_| unfinished())?;
+        .map_err(|_| unfinished())?
+        .with_context(|| format!("read the output of {what}"))?;
     let stderr = err_receiver
         .recv_timeout(remaining(deadline))
-        .map_err(|_| unfinished())?;
+        .map_err(|_| unfinished())?
+        .with_context(|| format!("read the error output of {what}"))?;
     Ok(std::process::Output {
         status,
         stdout,
@@ -133,12 +135,25 @@ fn stop(child: &mut std::process::Child) {
     }
 }
 
-/// Read a child pipe to the end, discarding read errors: the exit status is the
-/// signal that matters, and a pipe that broke means the child died anyway.
-fn drain(mut pipe: impl std::io::Read) -> Vec<u8> {
+/// Read a child pipe to the end. A read error is returned, not swallowed: the
+/// child can exit successfully while its output was cut short, and the bytes
+/// read so far are not the whole diff or file list.
+fn drain(mut pipe: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    let _ = pipe.read_to_end(&mut buffer);
-    buffer
+    pipe.read_to_end(&mut buffer)?;
+    Ok(buffer)
+}
+
+/// A path git reported, as a string. Errwise names files by `String`, so a path
+/// that is not UTF-8 cannot be carried without changing it; changing it would
+/// name a different file, so it is an error instead.
+fn utf8_path(bytes: &[u8]) -> Result<String> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        anyhow::anyhow!(
+            "git reported a path that is not UTF-8, which errwise cannot name: {}",
+            String::from_utf8_lossy(bytes)
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -303,8 +318,8 @@ impl GitRepo {
             .stdout
             .split(|byte| *byte == 0)
             .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part).into_owned())
-            .collect();
+            .map(utf8_path)
+            .collect::<Result<_>>()?;
         files.sort();
         Ok(files)
     }
@@ -331,9 +346,7 @@ impl GitRepo {
             if record.is_empty() {
                 continue;
             }
-            let Ok(line) = std::str::from_utf8(record) else {
-                continue;
-            };
+            let line = utf8_path(record)?;
             // "<mode> <type> <oid> <size>\t<path>"; a non-blob size is "-".
             let Some((meta, path)) = line.split_once('\t') else {
                 continue;
@@ -353,15 +366,6 @@ impl GitRepo {
         Ok(sizes)
     }
 
-    /// Read the blob at `revision:path`.
-    ///
-    /// Returns `Ok(None)` only when the path is genuinely absent from that
-    /// revision, or names a tree rather than a blob. Anything that makes `git`
-    /// itself fail — an unresolvable revision or a damaged object store — is an
-    /// error, because `git cat-file blob` reports those with the same non-zero
-    /// exit status as a missing path: the previous implementation mapped every
-    /// failure to `Ok(None)`, so a corrupt repository was indistinguishable
-    /// from a file that had been deleted. `git ls-tree` separates the two.
     /// The size of one blob at `revision`, without reading it. `None` when the
     /// path is absent or not a blob.
     pub fn blob_size(&self, revision: &str, path: &str) -> Result<Option<u64>> {
@@ -384,9 +388,21 @@ impl GitRepo {
         if fields.nth(1) != Some("blob") {
             return Ok(None);
         }
-        Ok(fields.nth(1).and_then(|size| size.parse().ok()))
+        let size = fields.nth(1).unwrap_or_default();
+        size.parse().map(Some).with_context(|| {
+            format!("git ls-tree -l {revision} -- {path} gave an unreadable size {size:?}")
+        })
     }
 
+    /// Read the blob at `revision:path`.
+    ///
+    /// Returns `Ok(None)` only when the path is genuinely absent from that
+    /// revision, or names a tree rather than a blob. Anything that makes `git`
+    /// itself fail — an unresolvable revision or a damaged object store — is an
+    /// error, because `git cat-file blob` reports those with the same non-zero
+    /// exit status as a missing path: the previous implementation mapped every
+    /// failure to `Ok(None)`, so a corrupt repository was indistinguishable
+    /// from a file that had been deleted. `git ls-tree` separates the two.
     pub fn blob(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
         let entry = git_output(
             git(

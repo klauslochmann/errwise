@@ -203,7 +203,7 @@ pub async fn refute_findings(
         .cache_path
         .clone()
         .unwrap_or_else(|| output.join("refute-cache.jsonl"));
-    let mut cache = load_cache(&cache_path);
+    let mut cache = load_cache(&cache_path)?;
     let mode = match options.mode {
         RefuteMode::All => "all",
         _ => "blocking",
@@ -652,10 +652,16 @@ struct CacheEntry {
     source_revision: String,
 }
 
-fn load_cache(path: &Path) -> BTreeMap<String, CacheEntry> {
+/// A missing cache is an empty one; a cache that exists but cannot be read is
+/// an error, not a reason to pay for every verdict again.
+fn load_cache(path: &Path) -> Result<BTreeMap<String, CacheEntry>> {
     let mut cache = BTreeMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return cache;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(cache),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read {}", path.display()));
+        }
     };
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<CacheEntry>(line) else {
@@ -663,7 +669,7 @@ fn load_cache(path: &Path) -> BTreeMap<String, CacheEntry> {
         };
         cache.insert(entry.key.clone(), entry);
     }
-    cache
+    Ok(cache)
 }
 
 fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
@@ -672,7 +678,7 @@ fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
         out.push_str(&serde_json::to_string(entry)?);
         out.push('\n');
     }
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+    crate::atomic::write(path, out)
 }
 
 /// Append-only progress log for the counter-check. One JSON object per line,
