@@ -25,6 +25,9 @@ pub struct OpenAiCompatible {
     /// Endpoint and header-name record for `run.json`, resolved once when the
     /// provider is built so a run records what it was configured with.
     endpoint_record: ProviderEndpoint,
+    /// Retries pinned for this provider alone, instead of Thegan's
+    /// `THEGAN_RETRIES` default, which is process-wide.
+    retries: Option<u32>,
 }
 
 impl OpenAiCompatible {
@@ -56,7 +59,15 @@ impl OpenAiCompatible {
             sampling,
             key,
             endpoint_record,
+            retries: None,
         })
+    }
+
+    /// Make one attempt per call, with no retry after a transient failure. This
+    /// provider only: other providers in the process keep their retries.
+    pub fn without_retries(mut self) -> Self {
+        self.retries = Some(0);
+        self
     }
 
     /// Endpoint and header names, for `run.json`.
@@ -92,10 +103,11 @@ impl ReviewProvider for OpenAiCompatible {
             Some(true) => std::env::set_var(thegan::agent::REASONING_ENV, "on"),
             None => {}
         }
-        Some(thegan::agent::Provider::new(
-            thegan_api(self.kind),
-            &self.key,
-            &self.model,
-        ))
+        let provider = thegan::agent::Provider::new(thegan_api(self.kind), &self.key, &self.model);
+        Some(match self.retries {
+            // With no retry the backoff base is never used.
+            Some(retries) => provider.with_retries(retries, 0),
+            None => provider,
+        })
     }
 }

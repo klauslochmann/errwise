@@ -1610,8 +1610,24 @@ impl<'a> Reviewer<'a> {
             merged.absorb(turn);
         }
         if completed_units == 0 && !failed_units.is_empty() {
-            let (_, error) = failed_units.swap_remove(0);
-            return Err(error);
+            // The first failure stays the error (its type is still there to
+            // downcast); the others are named in its context so none is lost.
+            let others = failed_units
+                .iter()
+                .skip(1)
+                .map(|(index, error)| format!("unit {}/{}: {error:#}", index + 1, plans.len()))
+                .collect::<Vec<_>>();
+            let (index, error) = failed_units.swap_remove(0);
+            if others.is_empty() {
+                return Err(error);
+            }
+            return Err(error.context(format!(
+                "all {} units failed; unit {}/{} shown below, the others: {}",
+                plans.len(),
+                index + 1,
+                plans.len(),
+                others.join("; ")
+            )));
         }
         // Files no completed unit covered were not reviewed, and the coverage
         // has to say so. A file split into pieces is still counted as reviewed
@@ -2498,7 +2514,7 @@ fn write_findings_jsonl(
         out.push_str(&serde_json::to_string(&finding_record(finding, extra))?);
         out.push('\n');
     }
-    std::fs::write(path, out).with_context(|| format!("write {}", path.display()))
+    crate::atomic::write(path, out)
 }
 
 /// The flat, analysis-friendly line for a single scored finding. `extra` carries

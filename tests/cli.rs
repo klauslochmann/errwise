@@ -254,10 +254,16 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
             break;
         }
         request.extend_from_slice(&buffer[..read]);
+        if request.len() > 1_000_000 {
+            break;
+        }
         let text = String::from_utf8_lossy(&request).to_string();
-        let Some(head) = text.split("\r\n\r\n").next() else {
+        // Until the blank line arrives the headers are not complete, and the
+        // body length is not known yet.
+        let Some(head_end) = text.find("\r\n\r\n") else {
             continue;
         };
+        let head = &text[..head_end];
         let length: usize = head
             .lines()
             .find_map(|line| {
@@ -266,11 +272,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
                     .then(|| value.trim().parse().ok())?
             })
             .unwrap_or(0);
-        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
-        if request.len() >= body_start + length {
-            break;
-        }
-        if request.len() > 1_000_000 {
+        if request.len() >= head_end + 4 + length {
             break;
         }
     }
@@ -1310,13 +1312,32 @@ fn health_reports_a_model_that_answers_in_prose() {
 fn health_accepts_a_complete_tool_call() {
     // The answer is a complete tool call; `finish_reason` is the transport's
     // business now. The old probe second-guessed it and called this truncated.
-    let (url, _requests, _handle) =
-        mock_server(vec![health_body("length", serde_json::json!({"ok": true}))]);
+    let (url, _requests, _handle) = mock_server(vec![health_body(
+        "length",
+        serde_json::json!({"ok": true, "answer": "errwise"}),
+    )]);
     let output = health_command(Some(&url)).output().unwrap();
     let report: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
     assert_eq!(report["ok"], true, "{report}");
     assert!(report["failure"].is_null(), "{report}");
+}
+
+#[test]
+fn health_fails_a_tool_call_with_the_wrong_answer() {
+    let (url, _requests, _handle) = mock_server(vec![health_body(
+        "stop",
+        serde_json::json!({"ok": false, "answer": "errwise"}),
+    )]);
+    let output = health_command(Some(&url)).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(
+        report["failure"]["kind"], "invalid_tool_arguments",
+        "{report}"
+    );
 }
 
 #[test]

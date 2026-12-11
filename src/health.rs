@@ -444,13 +444,6 @@ fn provider_error(body: &str) -> Option<Value> {
 /// the exit code from `check.ok`.
 pub async fn check(options: &HealthOptions) -> HealthCheck {
     let started = Instant::now();
-    // One probe call, as the command promises: a retried TLS or HTTP failure
-    // would only spend the `--timeout` budget and then be reported as a
-    // timeout instead of the failure it was. An explicit `THEGAN_RETRIES` is
-    // left as the caller set it.
-    if std::env::var_os("THEGAN_RETRIES").is_none() {
-        std::env::set_var("THEGAN_RETRIES", "0");
-    }
     let env_var = options.kind.api_key_env().to_string();
 
     let mut record = HealthCheck {
@@ -539,6 +532,13 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
         options.model.clone(),
         options.sampling.clone(),
     ) {
+        // One probe call, as the command promises: a retried TLS or HTTP
+        // failure would only spend the `--timeout` budget and then be reported
+        // as a timeout instead of the failure it was. An explicit
+        // `THEGAN_RETRIES` is left as the caller set it. Pinned on this provider
+        // rather than in the environment, so nothing else in the process loses
+        // its retries.
+        Ok(provider) if std::env::var_os("THEGAN_RETRIES").is_none() => provider.without_retries(),
         Ok(provider) => provider,
         Err(error) => {
             record.failure = Some(Failure {
@@ -597,8 +597,23 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
             // that fact belonged to the raw response, and the raw response is
             // Thegan's now.
             record.reported_model = None;
+            // A tool call that arrived is not yet a probe that passed: the
+            // model has to have given the answer it was asked for.
+            if let Some(message) = wrong_answer(&arguments) {
+                record.failure = Some(Failure {
+                    kind: FailureKind::InvalidToolArguments,
+                    next_steps: next_steps(
+                        FailureKind::InvalidToolArguments,
+                        &env_var,
+                        &record.endpoint,
+                    ),
+                    body_excerpt: Some(excerpt(&arguments.to_string())),
+                    message,
+                });
+            } else {
+                record.ok = true;
+            }
             record.tool_arguments = Some(arguments);
-            record.ok = true;
             record
         }
         Err(error) => {
@@ -615,6 +630,25 @@ pub async fn check(options: &HealthOptions) -> HealthCheck {
             record
         }
     }
+}
+
+/// Why the probe's tool arguments are not the answer it asked for, or `None`
+/// when they are: `ok` must be `true` and `answer` the word `errwise`.
+fn wrong_answer(arguments: &Value) -> Option<String> {
+    if arguments.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Some(format!(
+            "the model answered ok={}, not ok=true",
+            arguments.get("ok").unwrap_or(&Value::Null)
+        ));
+    }
+    let answer = arguments.get("answer").and_then(Value::as_str);
+    if !answer.is_some_and(|answer| answer.trim().eq_ignore_ascii_case("errwise")) {
+        return Some(format!(
+            "the model answered {}, not \"errwise\"",
+            arguments.get("answer").unwrap_or(&Value::Null)
+        ));
+    }
+    None
 }
 
 /// Which failure a one-shot error is. Thegan reports a provider failure as
@@ -761,6 +795,22 @@ pub fn render_json(check: &HealthCheck) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_requested_answer_passes_the_probe() {
+        assert_eq!(
+            wrong_answer(&json!({"ok": true, "answer": "errwise"})),
+            None
+        );
+        assert_eq!(
+            wrong_answer(&json!({"ok": true, "answer": " Errwise\n"})),
+            None
+        );
+        assert!(wrong_answer(&json!({"ok": false, "answer": "errwise"})).is_some());
+        assert!(wrong_answer(&json!({"ok": true, "answer": "hello"})).is_some());
+        assert!(wrong_answer(&json!({"answer": "errwise"})).is_some());
+        assert!(wrong_answer(&json!({"ok": true})).is_some());
+    }
 
     /// A health check with everything filled in except what a test sets, so a
     /// test only has to name the field it is about.

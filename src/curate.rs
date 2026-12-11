@@ -420,13 +420,39 @@ impl Curation {
                 });
             }
 
+            // What the counter-check broke is not evidence for the rule; it is
+            // code that looked like the defect and was not — a benign twin.
+            let (broken, standing): (Vec<&ObservationRef>, Vec<&ObservationRef>) =
+                refs.iter().partition(|observation| observation.refuted());
+            let mut benign_twins = proposed.benign_twins;
+            for observation in broken {
+                let lines = Some(format!(
+                    "{}-{}",
+                    observation.line_start, observation.line_end
+                ));
+                if benign_twins
+                    .iter()
+                    .any(|twin| twin.path == observation.path && twin.lines == lines)
+                {
+                    continue;
+                }
+                benign_twins.push(BenignTwin {
+                    path: observation.path.clone(),
+                    lines,
+                    why: format!(
+                        "the counter-check refuted this observation: {}",
+                        observation.note.trim()
+                    ),
+                });
+            }
+
             rules.push(Rule {
                 id: proposed.id.clone(),
                 statement: proposed.statement.trim().to_string(),
                 disposition,
                 gym_labels: dedup(proposed.gym_labels),
-                evidence: evidence_from(&refs),
-                benign_twins: proposed.benign_twins,
+                evidence: evidence_from(&standing),
+                benign_twins,
             });
         }
 
@@ -606,6 +632,35 @@ mod tests {
         assert!(curation.file.rules.is_empty());
         assert_eq!(curation.report.dropped.len(), 1);
         assert_eq!(curation.report.dropped[0].kind, "refuted");
+    }
+
+    #[test]
+    fn a_partly_refuted_rule_carries_the_refuted_citation_as_a_benign_twin() {
+        let (stands_key, stands) = observation("a/obs-0001", Some("stands"));
+        let (refuted_key, mut refuted) = observation("a/obs-0002", Some("refuted"));
+        refuted.path = "src/other.rs".into();
+        let observations: BTreeMap<_, _> = [(stands_key, stands), (refuted_key, refuted)]
+            .into_iter()
+            .collect();
+        let curation = Curation::apply(
+            Submission {
+                rules: vec![proposed(
+                    "R1",
+                    Disposition::Advisory,
+                    &["a/obs-0001", "a/obs-0002"],
+                )],
+            },
+            &existing(),
+            &observations,
+        )
+        .unwrap();
+        let rule = &curation.file.rules[0];
+        let evidence: Vec<_> = rule.evidence.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(evidence, vec!["src/config.rs"]);
+        assert_eq!(rule.benign_twins.len(), 1);
+        assert_eq!(rule.benign_twins[0].path, "src/other.rs");
+        assert_eq!(rule.benign_twins[0].lines.as_deref(), Some("561-563"));
+        assert_eq!(curation.report.corrected[0].kind, "partly_refuted");
     }
 
     #[test]
