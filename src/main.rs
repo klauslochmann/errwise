@@ -383,9 +383,20 @@ struct CurateArgs {
     provider_slug: Option<String>,
     #[arg(long = "no-reasoning", default_value_t = false)]
     no_reasoning: bool,
-    /// Largest material one curation call may send, in bytes.
+    /// Largest material one curation call may send, in bytes. Material over
+    /// it is split into batches, curated in parallel and merged.
     #[arg(long, default_value_t = errwise::curate::MAX_MATERIAL_BYTES)]
     max_material_bytes: usize,
+    /// How many batches are curated at once.
+    #[arg(long, default_value_t = 4)]
+    jobs: usize,
+    /// Model for the per-batch calls; defaults to `--model`. The merge always
+    /// uses `--model`.
+    #[arg(long, value_name = "MODEL")]
+    map_model: Option<String>,
+    /// Where batch results are cached, so a rerun pays only for what changed.
+    #[arg(long, value_name = "DIR", default_value = ".errwise/curate-cache")]
+    cache_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -887,14 +898,37 @@ async fn run(cli: Cli) -> Result<i32> {
                 anyhow::bail!("--write needs --rules: there is no rule file to replace");
             }
             let existing = errwise::curate::load_or_start(args.rules.as_deref(), args.scope)?;
-            let material = errwise::curate::load_material(&args.sources, args.max_material_bytes)?;
+            let loaded = errwise::curate::load_observations(&args.sources)?;
+            let loaded_count = loaded.len();
+            let merged = errwise::curate::merge_duplicates(loaded);
             // The cheap check the curation job runs first: no material, no call.
-            if material.observations.is_empty() {
+            if merged.is_empty() {
                 println!(
                     "errwise: nothing to curate — the {} material file(s) carry no observation",
                     args.sources.len()
                 );
                 return Ok(EXIT_OK);
+            }
+            if merged.len() < loaded_count {
+                println!(
+                    "errwise: {loaded_count} observation(s), {} after merging the same report \
+                     from different material files",
+                    merged.len()
+                );
+            }
+            let plan = errwise::curate::parallel::plan(&merged, args.max_material_bytes);
+            if plan.batches.is_empty() {
+                anyhow::bail!(
+                    "every one of the {} observation(s) alone exceeds --max-material-bytes {}",
+                    merged.len(),
+                    args.max_material_bytes
+                );
+            }
+            if plan.omitted > 0 {
+                eprintln!(
+                    "errwise: {} observation(s) left out: each alone exceeds --max-material-bytes",
+                    plan.omitted
+                );
             }
 
             let sampling = errwise::providers::sampling_from_env(
@@ -903,39 +937,96 @@ async fn run(cli: Cli) -> Result<i32> {
                 args.provider_slug.clone(),
                 args.no_reasoning,
             )?;
-            let provider =
-                errwise::providers::make_provider(args.provider, args.model.clone(), sampling)?;
-            let contract = errwise::providers::curation_contract()?;
-            let prompt = errwise::curate::prompt(&existing, &material, &args.sources)?;
-            let (payload, usage) = errwise::review::one_shot(
-                &provider,
-                contract.system_prompt,
-                &prompt,
-                contract.tool_name,
-                contract.description,
-                contract.parameters,
-                // One round, and one more for a refused submission.
-                2,
-            )
-            .await?;
-            let submission: errwise::curate::Submission = serde_json::from_value(payload.clone())
-                .with_context(|| {
-                format!(
-                    "curation submission is not a rule set: {}",
-                    serde_json::to_string(&payload)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(400)
-                        .collect::<String>()
-                )
-            })?;
+            let provider = errwise::providers::make_provider(
+                args.provider,
+                args.model.clone(),
+                sampling.clone(),
+            )?;
 
-            let observations: std::collections::BTreeMap<_, _> = material
-                .observations
-                .iter()
+            let (submission, unmentioned, usage) = if plan.batches.len() == 1 {
+                // Everything fits one call: the whole rule set is rewritten at
+                // once, as it always was.
+                let material = errwise::curate::Material {
+                    observations: plan.batches[0].clone(),
+                    omitted: plan.omitted,
+                };
+                let contract = errwise::providers::curation_contract()?;
+                let prompt = errwise::curate::prompt(&existing, &material, &args.sources)?;
+                let (payload, usage) = errwise::review::one_shot(
+                    &provider,
+                    contract.system_prompt,
+                    &prompt,
+                    contract.tool_name,
+                    contract.description,
+                    contract.parameters,
+                    // One round, and one more for a refused submission.
+                    2,
+                )
+                .await?;
+                let submission: errwise::curate::Submission =
+                    serde_json::from_value(payload.clone()).with_context(|| {
+                        format!(
+                            "curation submission is not a rule set: {}",
+                            serde_json::to_string(&payload)
+                                .unwrap_or_default()
+                                .chars()
+                                .take(400)
+                                .collect::<String>()
+                        )
+                    })?;
+                (submission, errwise::curate::Unmentioned::Retire, usage)
+            } else {
+                let map_provider = match &args.map_model {
+                    Some(model) => Some(errwise::providers::make_provider(
+                        args.provider,
+                        model.clone(),
+                        sampling,
+                    )?),
+                    None => None,
+                };
+                println!(
+                    "errwise: {} observation(s) in {} batches, {} at a time; batches on {}, \
+                     merge on {}",
+                    plan.observations().count(),
+                    plan.batches.len(),
+                    args.jobs.max(1),
+                    args.map_model.as_deref().unwrap_or(&args.model),
+                    args.model
+                );
+                let outcome = errwise::curate::parallel::curate(
+                    &existing,
+                    &plan,
+                    map_provider.as_ref().unwrap_or(&provider),
+                    &provider,
+                    &errwise::curate::parallel::Options {
+                        jobs: args.jobs,
+                        cache_dir: Some(args.cache_dir.clone()),
+                    },
+                )
+                .await?;
+                println!(
+                    "errwise: {} candidate rule(s) from {} batches, {} call(s) from the cache",
+                    outcome.candidates,
+                    plan.batches.len(),
+                    outcome.cache_hits
+                );
+                (
+                    outcome.submission,
+                    errwise::curate::Unmentioned::Keep,
+                    outcome.usage,
+                )
+            };
+
+            let observations: std::collections::BTreeMap<_, _> = plan
+                .observations()
                 .map(|observation| (observation.key.clone(), observation.clone()))
                 .collect();
-            let curation = errwise::curate::Curation::apply(submission, &existing, &observations)?;
+            let curation = errwise::curate::Curation::apply_with(
+                submission,
+                &existing,
+                &observations,
+                unmentioned,
+            )?;
             let text = curation.render(&args.sources)?;
 
             let candidate = args.out.clone().unwrap_or_else(|| match &args.rules {
