@@ -408,11 +408,12 @@ pub fn questions_for(
             rule_id: Some(rule.id.clone()),
             kind: QuestionKind::Scope,
             asked_by: "errwise".into(),
+            // The statement is in the session's proposals, and the dialogue
+            // shows it above the question; the question need not repeat it.
             question: format!(
-                "`{}` rests on a single report: \"{}\" Is that a practice for the whole project, \
-                 or a one-off bug?",
-                rule.id,
-                rule.statement.trim()
+                "`{}` rests on a single report. Is it a practice for the whole project, or a \
+                 one-off bug?",
+                rule.id
             ),
             options: vec![
                 QuestionOption {

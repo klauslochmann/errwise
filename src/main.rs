@@ -351,6 +351,13 @@ struct ExplorationArgs {
     output: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum DialogMode {
+    Auto,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Args)]
 struct CurateArgs {
     /// The rule file to revise. Omitted starts an empty one.
@@ -385,6 +392,11 @@ struct CurateArgs {
     /// to answer (CI) needs.
     #[arg(long)]
     no_questions: bool,
+    /// Whether open questions are asked in the terminal, one at a time.
+    /// `auto` asks when both stdin and stdout are a terminal; otherwise the
+    /// questions go to the session file only.
+    #[arg(long, value_enum, default_value_t = DialogMode::Auto)]
+    dialog: DialogMode,
     /// Accept the candidate in place: replace the rule file with it. Without
     /// this the candidate is written but the rule file is left alone.
     #[arg(long)]
@@ -695,179 +707,219 @@ async fn curate(args: CurateArgs) -> Result<i32> {
         .map(|observation| (observation.key.clone(), observation.clone()))
         .collect();
 
-    // A resume calls the model again only when an answer asks for a rewrite.
-    let new_decisions = match resumed.as_mut() {
-        Some(session) => session.record_answers(),
-        None => Vec::new(),
-    };
-    let decisions: Vec<session::Decision> = resumed
-        .as_ref()
-        .map(|session| session.decisions.clone())
-        .unwrap_or_default();
-    let revise = new_decisions
-        .iter()
-        .any(|decision| decision.effect == session::Effect::Revise);
-    let ask = !args.no_questions;
-
     let mut usage = Vec::new();
-    let (proposals, unmentioned, open_questions) = match resumed.as_ref() {
-        Some(session) if !revise => {
-            if !new_decisions.is_empty() {
-                println!(
-                    "errwise: {} answer(s) applied, no model call needed",
-                    new_decisions.len()
-                );
-            }
-            let open = if ask {
-                session.questions.clone()
-            } else {
-                Vec::new()
-            };
-            (session.proposals.clone(), session.unmentioned, open)
+    let dialog = match args.dialog {
+        DialogMode::Always => true,
+        DialogMode::Never => false,
+        DialogMode::Auto => {
+            use std::io::IsTerminal;
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
         }
-        _ => {
-            let sampling = errwise::providers::sampling_from_env(
-                args.provider,
-                args.temperature,
-                args.provider_slug.clone(),
-                args.no_reasoning,
-            )?;
-            let provider = errwise::providers::make_provider(
-                args.provider,
-                args.model.clone(),
-                sampling.clone(),
-            )?;
-            let map_provider = match &args.map_model {
-                Some(model) => Some(errwise::providers::make_provider(
-                    args.provider,
-                    model.clone(),
-                    sampling,
-                )?),
-                None => None,
-            };
-            if plan.batches.len() > 1 {
-                println!(
-                    "errwise: {} observation(s) in {} batches, {} at a time; batches on {}, \
-                     merge on {}",
-                    plan.observations().count(),
-                    plan.batches.len(),
-                    args.jobs.max(1),
-                    args.map_model.as_deref().unwrap_or(&args.model),
-                    args.model
-                );
-            }
-            if revise {
-                println!(
-                    "errwise: {} answer(s) ask for a rewrite; curating again with every decision",
-                    new_decisions
-                        .iter()
-                        .filter(|decision| decision.effect == session::Effect::Revise)
-                        .count()
-                );
-            }
-            let final_note = format!(
-                "{}{}",
-                if ask {
-                    session::ASK_GUIDE
+    } && !args.no_questions;
+    let curation = loop {
+        // A resume calls the model again only when an answer asks for a rewrite.
+        let new_decisions = match resumed.as_mut() {
+            Some(session) => session.record_answers(),
+            None => Vec::new(),
+        };
+        let decisions: Vec<session::Decision> = resumed
+            .as_ref()
+            .map(|session| session.decisions.clone())
+            .unwrap_or_default();
+        let revise = new_decisions
+            .iter()
+            .any(|decision| decision.effect == session::Effect::Revise);
+        let ask = !args.no_questions;
+
+        let (proposals, unmentioned, open_questions) = match resumed.as_ref() {
+            Some(session) if !revise => {
+                if !new_decisions.is_empty() {
+                    println!(
+                        "errwise: {} answer(s) applied, no model call needed",
+                        new_decisions.len()
+                    );
+                }
+                let open = if ask {
+                    session.questions.clone()
                 } else {
-                    session::NO_ASK_GUIDE
-                },
-                session::decisions_prompt(&decisions)
-            );
-            let proposal = errwise::curate::pipeline::propose(errwise::curate::pipeline::Request {
-                existing: &existing,
-                plan: &plan,
-                sources: &sources,
-                provider: &provider,
-                map_provider: map_provider.as_ref().unwrap_or(&provider),
-                options: &errwise::curate::parallel::Options {
-                    jobs: args.jobs,
-                    cache_dir: Some(args.cache_dir.clone()),
-                },
-                final_note: &final_note,
-            })
-            .await?;
-            if let Some(batched) = &proposal.batched {
-                println!(
-                    "errwise: {} candidate rule(s) from {} batches, {} call(s) from the cache",
-                    batched.candidates,
-                    plan.batches.len(),
-                    batched.cache_hits
-                );
+                    Vec::new()
+                };
+                (session.proposals.clone(), session.unmentioned, open)
             }
-            usage = proposal.usage;
-            let rules = proposal.submission.rules;
-            let open = if ask {
-                // Questions left open from before a rewrite are not carried
-                // over: they were about rules that were rewritten, and the
-                // model asks again what still needs an answer.
-                let first = resumed.as_ref().map_or(1, Session::next_question_number);
-                let (mut questions, warnings) = session::questions_for(
-                    proposal.submission.questions,
-                    &rules,
-                    &observations,
-                    &decisions,
-                    first,
+            _ => {
+                let sampling = errwise::providers::sampling_from_env(
+                    args.provider,
+                    args.temperature,
+                    args.provider_slug.clone(),
+                    args.no_reasoning,
+                )?;
+                let provider = errwise::providers::make_provider(
+                    args.provider,
+                    args.model.clone(),
+                    sampling.clone(),
+                )?;
+                let map_provider = match &args.map_model {
+                    Some(model) => Some(errwise::providers::make_provider(
+                        args.provider,
+                        model.clone(),
+                        sampling,
+                    )?),
+                    None => None,
+                };
+                if plan.batches.len() > 1 {
+                    println!(
+                        "errwise: {} observation(s) in {} batches, {} at a time; batches on {}, \
+                         merge on {}",
+                        plan.observations().count(),
+                        plan.batches.len(),
+                        args.jobs.max(1),
+                        args.map_model.as_deref().unwrap_or(&args.model),
+                        args.model
+                    );
+                }
+                if revise {
+                    println!(
+                        "errwise: {} answer(s) ask for a rewrite; curating again with every decision",
+                        new_decisions
+                            .iter()
+                            .filter(|decision| decision.effect == session::Effect::Revise)
+                            .count()
+                    );
+                }
+                let final_note = format!(
+                    "{}{}",
+                    if ask {
+                        session::ASK_GUIDE
+                    } else {
+                        session::NO_ASK_GUIDE
+                    },
+                    session::decisions_prompt(&decisions)
                 );
-                if let Some(session) = &resumed {
-                    session::carry_ids(&mut questions, &session.questions);
+                let proposal =
+                    errwise::curate::pipeline::propose(errwise::curate::pipeline::Request {
+                        existing: &existing,
+                        plan: &plan,
+                        sources: &sources,
+                        provider: &provider,
+                        map_provider: map_provider.as_ref().unwrap_or(&provider),
+                        options: &errwise::curate::parallel::Options {
+                            jobs: args.jobs,
+                            cache_dir: Some(args.cache_dir.clone()),
+                        },
+                        final_note: &final_note,
+                    })
+                    .await?;
+                if let Some(batched) = &proposal.batched {
+                    println!(
+                        "errwise: {} candidate rule(s) from {} batches, {} call(s) from the cache",
+                        batched.candidates,
+                        plan.batches.len(),
+                        batched.cache_hits
+                    );
                 }
-                for warning in warnings {
-                    eprintln!("errwise: {warning}");
-                }
-                questions
-            } else {
-                Vec::new()
+                usage.extend(proposal.usage);
+                let rules = proposal.submission.rules;
+                let open = if ask {
+                    // Questions left open from before a rewrite are not carried
+                    // over: they were about rules that were rewritten, and the
+                    // model asks again what still needs an answer.
+                    let first = resumed.as_ref().map_or(1, Session::next_question_number);
+                    let (mut questions, warnings) = session::questions_for(
+                        proposal.submission.questions,
+                        &rules,
+                        &observations,
+                        &decisions,
+                        first,
+                    );
+                    if let Some(session) = &resumed {
+                        session::carry_ids(&mut questions, &session.questions);
+                    }
+                    for warning in warnings {
+                        eprintln!("errwise: {warning}");
+                    }
+                    questions
+                } else {
+                    Vec::new()
+                };
+                (rules, proposal.unmentioned, open)
+            }
+        };
+
+        // Checked whatever comes next: a session should never hold proposals
+        // that could not become a rule file.
+        let (decided, options) =
+            session::apply_decisions(proposals.clone(), &decisions, unmentioned);
+        let curation = errwise::curate::Curation::apply_with(
+            errwise::curate::Submission {
+                rules: decided,
+                questions: Vec::new(),
+            },
+            &existing,
+            &observations,
+            &options,
+        )?;
+
+        if open_questions.is_empty() {
+            break curation;
+        }
+        {
+            let mut session = Session {
+                kind: session::KIND.into(),
+                version: session::VERSION,
+                inputs: inputs.clone(),
+                unmentioned,
+                proposals,
+                decisions,
+                questions: open_questions,
             };
-            (rules, proposal.unmentioned, open)
+            session.write(&session_path)?;
+            println!(
+                "errwise: {} rule(s) proposed, {} question(s) open — {}",
+                curation.file.rules.len(),
+                session.questions.len(),
+                session_path.display()
+            );
+            if dialog {
+                let stdin = std::io::stdin();
+                let outcome = errwise::curate::dialog::run(
+                    &mut session,
+                    &observations,
+                    &mut stdin.lock(),
+                    &mut std::io::stdout(),
+                    &mut |session: &Session| session.write(&session_path),
+                )?;
+                if outcome.answered > 0 && !outcome.quit {
+                    // Apply the answers as a resume would, and go on with
+                    // whatever the next round asks.
+                    resumed = Some(session);
+                    continue;
+                }
+                if !usage.is_empty() {
+                    println!("errwise: curation {}", usage_summary(&usage));
+                }
+                println!(
+                    "errwise: {} question(s) still open; continue with `errwise curate --resume {}`",
+                    session.questions.iter().filter(|q| q.answer.is_none()).count(),
+                    session_path.display()
+                );
+                return Ok(EXIT_OK);
+            }
+            for question in &session.questions {
+                println!("errwise:   {} {}", question.id, question.question);
+                for option in &question.options {
+                    println!("errwise:       {}) {}", option.key, option.label);
+                }
+            }
+            if !usage.is_empty() {
+                println!("errwise: curation {}", usage_summary(&usage));
+            }
+            println!(
+                "errwise: answer them in the session file, then run `errwise curate --resume {}`",
+                session_path.display()
+            );
+            return Ok(EXIT_OK);
         }
     };
-
-    // Checked whatever comes next: a session should never hold proposals
-    // that could not become a rule file.
-    let (decided, options) = session::apply_decisions(proposals.clone(), &decisions, unmentioned);
-    let curation = errwise::curate::Curation::apply_with(
-        errwise::curate::Submission {
-            rules: decided,
-            questions: Vec::new(),
-        },
-        &existing,
-        &observations,
-        &options,
-    )?;
-
-    if !open_questions.is_empty() {
-        let session = Session {
-            kind: session::KIND.into(),
-            version: session::VERSION,
-            inputs,
-            unmentioned,
-            proposals,
-            decisions,
-            questions: open_questions,
-        };
-        session.write(&session_path)?;
-        println!(
-            "errwise: {} rule(s) proposed, {} question(s) open — {}",
-            curation.file.rules.len(),
-            session.questions.len(),
-            session_path.display()
-        );
-        for question in &session.questions {
-            println!("errwise:   {} {}", question.id, question.question);
-            for option in &question.options {
-                println!("errwise:       {}) {}", option.key, option.label);
-            }
-        }
-        if !usage.is_empty() {
-            println!("errwise: curation {}", usage_summary(&usage));
-        }
-        println!(
-            "errwise: answer them in the session file, then run `errwise curate --resume {}`",
-            session_path.display()
-        );
-        return Ok(EXIT_OK);
-    }
 
     let text = curation.render(&sources)?;
     std::fs::write(&candidate, &text).with_context(|| format!("write {}", candidate.display()))?;

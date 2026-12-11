@@ -2692,6 +2692,129 @@ fn curate_resume_with_an_answer_in_own_words_curates_again_with_the_decision() {
     assert_eq!(saved["questions"][0]["id"], "q2");
 }
 
+/// Run `curate --dialog always`, typing `typed` into it.
+fn curate_dialog(args: &[&str], endpoint: &str, typed: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = errwise()
+        .arg("curate")
+        .args(args)
+        .args([
+            "--dialog",
+            "always",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", endpoint)
+        .env("OPENAI_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(typed.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn curate_dialog_asks_fixed_effects_first_and_writes_the_candidate() {
+    let (url, requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    // First the single-report question (fixed effects): blocking. Then the
+    // model's (it can rewrite): keep the rule.
+    let stdout = assert_ok(&curate_dialog(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+        "b\nb\n",
+    ));
+    let first = stdout.find("[1/2] q2").expect(&stdout);
+    let second = stdout.find("[2/2] q1").expect(&stdout);
+    assert!(first < second, "{stdout}");
+    assert!(stdout.contains("no model call needed"), "{stdout}");
+    assert_eq!(
+        requests.try_iter().count(),
+        1,
+        "one call for the whole dialogue"
+    );
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("id: single"), "{rules}");
+    assert!(
+        !rules.contains("single_report"),
+        "the user's blocking answer was demoted anyway:\n{rules}"
+    );
+}
+
+#[test]
+fn curate_dialog_rewrites_on_own_words_and_carries_on() {
+    let (url, requests, _handle) = mock_server(vec![
+        two_rules(model_question()),
+        two_rules(serde_json::json!([])),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    // Drop the single-report rule, answer the model in own words.
+    let stdout = assert_ok(&curate_dialog(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+        "c\nonly outside cleanup code\n",
+    ));
+    assert!(stdout.contains("ask for a rewrite"), "{stdout}");
+    let sent: Vec<String> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 2, "{stdout}");
+    assert!(sent[1].contains("only outside cleanup code"));
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("id: backed"), "{rules}");
+    assert!(
+        !rules.contains("id: single"),
+        "the dropped rule came back:\n{rules}"
+    );
+}
+
+#[test]
+fn curate_dialog_quit_leaves_a_session_to_resume() {
+    let (url, _requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let session = dir.path().join("rules.next.session.yaml");
+    let stdout = assert_ok(&curate_dialog(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+        "b\nq\n",
+    ));
+    assert!(stdout.contains("--resume"), "{stdout}");
+    assert!(!out.exists());
+    let saved = std::fs::read_to_string(&session).unwrap();
+    assert!(
+        saved.contains("answer: b"),
+        "the given answer was not saved:\n{saved}"
+    );
+}
+
 #[test]
 fn curate_refuses_to_resume_when_the_material_changed() {
     let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
