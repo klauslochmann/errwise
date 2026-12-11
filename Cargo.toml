@@ -33,7 +33,7 @@ sha2 = "0.10"
 # `thegan-main` workflow tests the current `main` weekly, so a break shows up
 # before the bump.
 thegan = { git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

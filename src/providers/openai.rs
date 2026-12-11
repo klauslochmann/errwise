@@ -18,6 +18,10 @@ pub struct OpenAiCompatible {
     kind: ProviderKind,
     model: String,
     sampling: SamplingOptions,
+    /// The key, read and validated once when the provider is built, so the
+    /// Thegan provider is made from the same value instead of a re-read that
+    /// could fail without a reason.
+    key: String,
     /// Endpoint and header-name record for `run.json`, resolved once when the
     /// provider is built so a run records what it was configured with.
     endpoint_record: ProviderEndpoint,
@@ -29,11 +33,14 @@ impl OpenAiCompatible {
     pub fn new(kind: ProviderKind, model: String, sampling: SamplingOptions) -> Result<Self> {
         // `api_key` fails when the variable is unset, which is the whole point:
         // a run must say so before it opens a connection.
-        super::api_key(kind)?;
+        let key = super::api_key(kind)?;
         let mut endpoint_record = endpoint_record(kind)?;
         // A run that skipped certificate verification is not the same evidence
-        // as one that did not, so the record says so.
-        endpoint_record.insecure_tls = super::insecure_tls().unwrap_or(false);
+        // as one that did not, so the record says so. A value errwise does not
+        // accept is refused here, before the first request: it is copied to
+        // Thegan, which reads more spellings as "on", so a value errwise ignored
+        // could switch verification off without the record saying so.
+        endpoint_record.insecure_tls = super::insecure_tls()?;
         if endpoint_record.insecure_tls {
             // The same warning Thegan prints, under errwise's own variable name:
             // a run that skipped verification should not be silent about it.
@@ -47,6 +54,7 @@ impl OpenAiCompatible {
             kind,
             model,
             sampling,
+            key,
             endpoint_record,
         })
     }
@@ -84,10 +92,9 @@ impl ReviewProvider for OpenAiCompatible {
             Some(true) => std::env::set_var(thegan::agent::REASONING_ENV, "on"),
             None => {}
         }
-        let key = super::api_key(self.kind).ok()?;
         Some(thegan::agent::Provider::new(
             thegan_api(self.kind),
-            &key,
+            &self.key,
             &self.model,
         ))
     }

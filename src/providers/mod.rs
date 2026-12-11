@@ -310,6 +310,20 @@ impl ProviderError {
         }
     }
 
+    /// The HTTP failure inside a Thegan loop error, which Thegan renders as
+    /// `"<provider> <status> <reason>: <body>"`. `None` for anything else — a
+    /// transport failure, a budget, a refusal — which has no status to report.
+    pub fn from_thegan_error(text: &str) -> Option<Self> {
+        let (_, rest) = text.split_once(' ')?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if digits.len() != 3 {
+            return None;
+        }
+        let status: u16 = digits.parse().ok()?;
+        let body = rest.split_once(": ").map_or("", |(_, body)| body);
+        Some(Self::http(status, body.to_string()))
+    }
+
     pub fn invalid_json(body: String, error: impl fmt::Display) -> Self {
         Self {
             kind: ProviderErrorKind::InvalidJson,
@@ -679,10 +693,15 @@ pub fn extract_any_tool_call(response: &Value) -> Result<ToolCall, ProviderError
         let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
             continue;
         };
+        // The raw string is passed on as the model sent it, malformed or not;
+        // a call that carries no string at all is a malformed response, as it
+        // is for `extract_tool_payload`.
         let arguments = call
             .pointer("/function/arguments")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                ProviderError::invalid_tool_arguments(response, "tool call has no string arguments")
+            })?;
         return Ok(ToolCall {
             name: name.to_string(),
             arguments: arguments.to_string(),
@@ -1110,7 +1129,8 @@ fn apply_sampling_to_request(
 
 pub fn api_key(kind: ProviderKind) -> Result<String> {
     let var = kind.api_key_env();
-    std::env::var(var).map_err(|_| anyhow::anyhow!("{var} is not set"))
+    // A key that is set but unreadable is a different fix from a missing one.
+    env_value(var)?.ok_or_else(|| anyhow::anyhow!("{var} is not set"))
 }
 
 /// Generic endpoint override, used by every provider unless the
@@ -1911,13 +1931,23 @@ mod reliability_schema_tests {
     /// schema nests its evidence objects.
     fn check_strict_object(tool: &str, node: &Value, path: &str) {
         if let Some(object) = node.as_object() {
-            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-                let context = format!("{tool}{path}");
+            // Every object, with or without a `properties` map: an open object
+            // with no properties is exactly what a strict provider rejects.
+            let is_object = object.get("type").is_some_and(|kind| {
+                kind == "object"
+                    || kind
+                        .as_array()
+                        .is_some_and(|kinds| kinds.contains(&json!("object")))
+            });
+            if is_object || object.contains_key("properties") {
                 assert_eq!(
                     object.get("additionalProperties"),
                     Some(&json!(false)),
-                    "{context} must set additionalProperties: false"
+                    "{tool}{path} must set additionalProperties: false"
                 );
+            }
+            if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+                let context = format!("{tool}{path}");
                 let required: Vec<&str> = object
                     .get("required")
                     .and_then(Value::as_array)
@@ -2329,7 +2359,6 @@ mod reliability_schema_tests {
     /// A tool call without `function.arguments` becomes an empty argument
     /// string instead of an error; the sibling `extract_tool_payload` rejects it.
     #[test]
-    #[ignore = "errwise finding: a missing arguments field becomes an empty string"]
     fn a_tool_call_without_arguments_is_an_error() {
         let response = serde_json::json!({
             "choices": [{"message": {"tool_calls": [
@@ -2350,7 +2379,6 @@ mod reliability_schema_tests {
     /// object has a `properties` map, so an open object without one passes.
     #[test]
     #[should_panic(expected = "additionalProperties")]
-    #[ignore = "errwise finding: the strict-schema check skips objects without properties"]
     fn the_strict_check_rejects_an_open_object_without_properties() {
         check_strict_object(
             "probe",
