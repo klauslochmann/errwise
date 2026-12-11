@@ -2325,6 +2325,7 @@ fn curate_learns_from_a_findings_file() {
             from.to_str().unwrap(),
             "--out",
             out.to_str().unwrap(),
+            "--no-questions",
             "--provider",
             "openai",
             "--model",
@@ -2475,6 +2476,243 @@ fn curate_splits_material_over_the_budget_into_batches_and_merges_them() {
     );
     assert!(stdout.contains("3 call(s) from the cache"), "{stdout}");
     assert_eq!(rules, std::fs::read_to_string(&out).unwrap());
+}
+
+/// A findings file with three findings, in three places.
+fn three_findings_file(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("findings.json");
+    let finding = |file: &str, quote: &str| {
+        serde_json::json!({
+            "fingerprint": file,
+            "path": file,
+            "line_start": 17,
+            "line_end": 19,
+            "message": "commit failure is swallowed",
+            "suggestion": null,
+            "evidence": [{"path": file, "line": 19, "quote": quote}],
+            "confidence": 0.9
+        })
+    };
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "findings": [
+                finding("a.py", "pass"),
+                finding("b.py", "except: pass"),
+                finding("c.py", "return None")
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+/// The rules a curation call submits for `three_findings_file`: one backed by
+/// two reports, one by a single report.
+fn two_rules(questions: serde_json::Value) -> String {
+    let rule = |id: &str, keys: &[&str]| {
+        serde_json::json!({
+            "id": id, "statement": format!("Rule {id}."), "default": "blocking",
+            "gym_labels": [], "idiom_hints": [], "observation_ids": keys, "benign_twins": []
+        })
+    };
+    tool_call_round(
+        "submit_rules",
+        serde_json::json!({
+            "rules": [
+                rule("backed", &["findings/f-0001", "findings/f-0002"]),
+                rule("single", &["findings/f-0003"])
+            ],
+            "questions": questions
+        }),
+    )
+}
+
+fn model_question() -> serde_json::Value {
+    serde_json::json!([{
+        "rule_id": "backed", "kind": "intent",
+        "question": "Is a swallowed error in cleanup code intended?",
+        "options": [
+            {"label": "yes, narrow the rule", "effect": "revise"},
+            {"label": "no, keep the rule", "effect": "accept"}
+        ]
+    }])
+}
+
+/// Set the answers of a session file, by question id.
+fn answer(session: &std::path::Path, answers: &[(&str, &str)]) {
+    let mut value: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(session).unwrap()).unwrap();
+    for question in value["questions"].as_sequence_mut().unwrap() {
+        let id = question["id"].as_str().unwrap().to_string();
+        if let Some((_, answer)) = answers.iter().find(|(key, _)| *key == id) {
+            question["answer"] = serde_yaml::Value::String((*answer).to_string());
+        }
+    }
+    std::fs::write(session, serde_yaml::to_string(&value).unwrap()).unwrap();
+}
+
+fn curate_command(args: &[&str], endpoint: &str) -> std::process::Output {
+    errwise()
+        .arg("curate")
+        .args(args)
+        .args(["--provider", "openai", "--model", "gpt-5.1"])
+        .env("ERRWISE_ENDPOINT_OPENAI", endpoint)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap()
+}
+
+fn assert_ok(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    stdout
+}
+
+const NO_MODEL: &str = "http://127.0.0.1:9/v1/chat/completions";
+
+#[test]
+fn curate_asks_and_a_resume_applies_chosen_options_without_a_model_call() {
+    let (url, _requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let session = dir.path().join("rules.next.session.yaml");
+
+    let stdout = assert_ok(&curate_command(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+    ));
+    // The model's question, and the harness's own about the single report.
+    assert!(stdout.contains("2 question(s) open"), "{stdout}");
+    assert!(session.exists(), "no session written:\n{stdout}");
+    assert!(!out.exists(), "a candidate was written with questions open");
+
+    // Keep the backed rule; make the single-report one blocking anyway.
+    answer(&session, &[("q1", "b"), ("q2", "b")]);
+    let stdout = assert_ok(&curate_command(
+        &["--resume", session.to_str().unwrap()],
+        NO_MODEL,
+    ));
+    assert!(stdout.contains("no model call needed"), "{stdout}");
+    let rules: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let disposition = |id: &str| {
+        rules["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["id"] == id)
+            .map(|rule| rule["default"].as_str().unwrap().to_string())
+    };
+    assert_eq!(disposition("backed").as_deref(), Some("blocking"));
+    assert_eq!(
+        disposition("single").as_deref(),
+        Some("blocking"),
+        "the user's decision outranks the single-report demotion"
+    );
+}
+
+#[test]
+fn curate_resume_drops_a_rule_the_user_calls_a_one_off() {
+    let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let session = dir.path().join("rules.next.session.yaml");
+    let stdout = assert_ok(&curate_command(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+    ));
+    assert!(stdout.contains("1 question(s) open"), "{stdout}");
+    answer(&session, &[("q1", "c")]);
+    assert_ok(&curate_command(
+        &["--resume", session.to_str().unwrap()],
+        NO_MODEL,
+    ));
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("id: backed"), "{rules}");
+    assert!(!rules.contains("id: single"), "{rules}");
+}
+
+#[test]
+fn curate_resume_with_an_answer_in_own_words_curates_again_with_the_decision() {
+    let (url, _requests, _handle) = mock_server(vec![two_rules(model_question())]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let session = dir.path().join("rules.next.session.yaml");
+    assert_ok(&curate_command(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+    ));
+
+    // Only one of two answered, in the user's own words: a rewrite.
+    answer(&session, &[("q1", "only outside of cleanup code")]);
+    let (url, requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
+    let stdout = assert_ok(&curate_command(
+        &["--resume", session.to_str().unwrap()],
+        &url,
+    ));
+    assert!(stdout.contains("ask for a rewrite"), "{stdout}");
+    let request = requests
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        request.contains("only outside of cleanup code"),
+        "the decision never reached the prompt:\n{request}"
+    );
+    // The single-report question was not answered, so it is asked again.
+    assert!(stdout.contains("1 question(s) open"), "{stdout}");
+    assert!(!out.exists());
+    let saved: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&session).unwrap()).unwrap();
+    assert_eq!(saved["decisions"].as_sequence().unwrap().len(), 1);
+    assert_eq!(saved["questions"][0]["id"], "q2");
+}
+
+#[test]
+fn curate_refuses_to_resume_when_the_material_changed() {
+    let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
+    let dir = tempfile::tempdir().unwrap();
+    let from = three_findings_file(dir.path());
+    let out = dir.path().join("rules.next.yaml");
+    let session = dir.path().join("rules.next.session.yaml");
+    assert_ok(&curate_command(
+        &[
+            "--from",
+            from.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        &url,
+    ));
+    findings_file(dir.path());
+    let output = curate_command(&["--resume", session.to_str().unwrap()], NO_MODEL);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(stderr.contains("material"), "{stderr}");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 # Interactive curation — concept
 
-Status: concept. Phase 1 is implemented (`src/curate/parallel.rs`); phases 2–4 are not. Extends
-`errwise curate` (see `documentation.md`).
+Status: concept. Phases 1 and 2 are implemented (`src/curate/parallel.rs`, `src/curate/session.rs`);
+phases 3 and 4 are not. Extends `errwise curate` (see `documentation.md`).
 
 ## Why
 
@@ -120,8 +120,9 @@ must cite observations.
 Open questions and pending proposals are written to a session file (`curation-session.yaml`). The
 terminal dialogue is one front end to it:
 
-- `errwise curate --answers session.yaml` replays answers without a terminal (CI, tests);
-- `--resume` continues a session, including proposals marked "later";
+- `errwise curate --resume session.yaml` applies the answers in the file, without a terminal
+  (CI, tests), and continues the session; one flag serves both, as answering and resuming turned
+  out to be the same step;
 - when stdin is not a terminal, the session file is written and the command exits.
 
 Dialogue starts as line prompts, not a full-screen TUI. Before step 2 the command prints the number
