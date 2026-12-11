@@ -1,6 +1,6 @@
 [package]
 name = "errwise"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.96"
 description = "LLM review of error handling and reliability, gated by a rule file you accept"
@@ -9,6 +9,8 @@ repository = "https://github.com/klauslochmann/errwise"
 readme = "README.md"
 keywords = ["code-review", "error-handling", "static-analysis", "sarif"]
 categories = ["development-tools", "command-line-utilities"]
+# What the crate needs to build and test; experiments, docs and CI stay in git.
+include = ["src/**", "prompts/**", "schemas/**", "tests/**", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"
@@ -32,7 +34,11 @@ sha2 = "0.10"
 # with `cargo update -p thegan` in a pull request before a release; the
 # `thegan-main` workflow tests the current `main` weekly, so a break shows up
 # before the bump.
-thegan = { git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
+#
+# `version` is what crates.io resolves: a published errwise ignores the git
+# source, so raise it (and publish Thegan first) when errwise needs a newer
+# Thegan API.
+thegan = { version = "0.9.0", git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]

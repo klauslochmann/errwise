@@ -41,7 +41,13 @@ to `~/.local/bin`. `ERRWISE_INSTALL_DIR` changes the directory, `ERRWISE_VERSION
 missing or mismatched checksum aborts the install; there is no unverified fallback. The Linux
 binaries are statically linked against musl.
 
-From source needs Rust 1.85+:
+From crates.io or from source needs Rust 1.96+:
+
+```sh
+cargo install errwise
+```
+
+or
 
 ```sh
 git clone https://github.com/klauslochmann/errwise.git

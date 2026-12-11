@@ -104,12 +104,12 @@ curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/instal
 ```
 
 The installer picks the binary for your machine from the latest release, verifies its SHA-256 and
-installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.5.2`);
+installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.6.0`);
 `ERRWISE_INSTALL_DIR` changes the directory.
 
 Release binaries: Linux x86_64, aarch64 and armv7 (static musl), macOS x86_64 and aarch64, and
 Windows x86_64 (download it from the release page; the installer covers Linux and macOS). From
-source, with Rust 1.96 or newer: `cargo install --path .`
+crates.io, with Rust 1.96 or newer: `cargo install errwise`.
 
 There is also a GitHub Action ([action.yml](action.yml)); an example workflow is in
 [docs/examples/errwise-review.yml](docs/examples/errwise-review.yml).
