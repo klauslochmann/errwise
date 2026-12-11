@@ -7,10 +7,10 @@
 //! into budget-sized units, so the partition, the ceiling and the oversized flag
 //! stay in deterministic code.
 //!
-//! This module is the pure half. It renders the model's input (a tree of paths
-//! with a size per file), checks the model's submit, and turns a checked submit
-//! into units. The model call itself happens where the other calls happen, in
-//! the binary; see `examples/units_plan.rs`.
+//! This module renders the model's input (a tree of paths with a size per file),
+//! checks the model's submit, and turns a checked submit into units.
+//! [`plan_with_model`] ties these to the model call; a review run uses it and
+//! falls back to the packer alone when it fails.
 //!
 //! The state is not kept: a plan is not written to an artefact another run reads
 //! back. Two runs of the same commit may group differently, which makes them
