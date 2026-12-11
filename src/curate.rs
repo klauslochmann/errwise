@@ -238,6 +238,144 @@ pub fn load_observations(paths: &[PathBuf]) -> Result<Vec<ObservationRef>> {
     Ok(observations)
 }
 
+/// `--from` values expanded to files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sources {
+    /// Every file, once, in the order the values named them; the matches of
+    /// one pattern sorted.
+    pub paths: Vec<PathBuf>,
+    /// Directories a pattern could not look into.
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// Whether a `--from` value is a pattern rather than a path.
+fn is_pattern(text: &str) -> bool {
+    text.contains(['*', '?', '[', '{'])
+}
+
+/// Expand `--from` values into material files.
+///
+/// A value without `*`, `?`, `[` or `{` is a path, taken as is. A pattern is
+/// matched against the files below its literal prefix: `*` stays within one
+/// directory, `**` crosses any number, `{a,b}` names alternatives — so
+/// `'runs/*/findings.json'` finds the findings of every run directory. A
+/// leading `~/` is the home directory, as a quoted pattern does not get it
+/// from the shell. A pattern that matches nothing is an error: material that
+/// silently goes missing curates a sample.
+pub fn expand_sources(values: &[PathBuf]) -> Result<Sources> {
+    let mut sources = Sources::default();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for value in values {
+        let value = home_expanded(value);
+        let matches = match value.to_str() {
+            Some(text) if is_pattern(text) => expand_pattern(text, &mut sources.unreadable)?,
+            _ => vec![value],
+        };
+        for path in matches {
+            if seen.insert(path.clone()) {
+                sources.paths.push(path);
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn home_expanded(value: &Path) -> PathBuf {
+    match (value.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => value.to_path_buf(),
+    }
+}
+
+fn expand_pattern(pattern: &str, unreadable: &mut Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    // The literal prefix is walked from; the rest is matched, relative to it.
+    let mut base = PathBuf::new();
+    let mut rest: Vec<String> = Vec::new();
+    for component in Path::new(pattern).components() {
+        let text = component.as_os_str().to_string_lossy();
+        if rest.is_empty() && !is_pattern(&text) {
+            base.push(component);
+        } else {
+            rest.push(text.into_owned());
+        }
+    }
+    let relative = rest.join("/");
+    let matcher = globset::GlobBuilder::new(&relative)
+        .literal_separator(true)
+        .build()
+        .with_context(|| format!("`--from {pattern}` is not a valid pattern"))?
+        .compile_matcher();
+    // Without `**`, a match is exactly as deep as the pattern: no need to
+    // walk below that, which matters for a pattern rooted at a large tree.
+    let max_depth = if rest.iter().any(|part| part.contains("**")) {
+        usize::MAX
+    } else {
+        rest.len()
+    };
+    let root = if base.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        base.clone()
+    };
+    let mut found = Vec::new();
+    let entries = std::fs::read_dir(&root)
+        .with_context(|| format!("`--from {pattern}`: read {}", root.display()))?;
+    walk(
+        entries, &root, &base, 1, max_depth, &matcher, &mut found, unreadable,
+    )?;
+    if found.is_empty() {
+        bail!("`--from {pattern}` matches no file");
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Collect the files below `root` whose path relative to it matches.
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    entries: std::fs::ReadDir,
+    root: &Path,
+    base: &Path,
+    depth: usize,
+    max_depth: usize,
+    matcher: &globset::GlobMatcher,
+    found: &mut Vec<PathBuf>,
+    unreadable: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", root.display()))?;
+        let path = entry.path();
+        // Not followed: a link to a directory could loop.
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("inspect {}", path.display()))?;
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        if kind.is_dir() {
+            if depth < max_depth {
+                match std::fs::read_dir(&path) {
+                    Ok(inner) => walk(
+                        inner,
+                        root,
+                        base,
+                        depth + 1,
+                        max_depth,
+                        matcher,
+                        found,
+                        unreadable,
+                    )?,
+                    Err(_) => unreadable.push(path.clone()),
+                }
+            }
+            continue;
+        }
+        // A link to a file counts as the file.
+        if (kind.is_file() || (kind.is_symlink() && path.is_file())) && matcher.is_match(relative) {
+            found.push(base.join(relative));
+        }
+    }
+    Ok(())
+}
+
 /// The bytes one observation costs in a prompt: compact JSON, as the prompt
 /// embeds it.
 pub(crate) fn charged_size(observation: &ObservationRef) -> usize {
@@ -1179,6 +1317,50 @@ mod tests {
         one.quote = String::new();
         two.quote = " ".into();
         assert_eq!(merge_duplicates(vec![one, two]).len(), 2);
+    }
+
+    fn touch(root: &Path, relative: &str) -> PathBuf {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_pattern_expands_to_its_files_sorted_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let b = touch(root, "runs/b/findings.json");
+        let a = touch(root, "runs/a/findings.json");
+        touch(root, "runs/a/findings.raw.json");
+        let deep = touch(root, "runs/a/units/u1/findings.json");
+        let literal = touch(root, "extra.json");
+        let pattern = |text: &str| PathBuf::from(format!("{}/{text}", root.display()));
+
+        let sources = expand_sources(&[
+            literal.clone(),
+            pattern("runs/*/findings.json"),
+            // `a` again, through another pattern: once.
+            pattern("runs/{a,b}/findings.json"),
+        ])
+        .unwrap();
+        assert_eq!(sources.paths, vec![literal, a.clone(), b.clone()]);
+
+        // `*` stays in one directory; `**` crosses them.
+        let sources = expand_sources(&[pattern("runs/**/findings.json")]).unwrap();
+        assert_eq!(sources.paths, vec![a, deep, b]);
+    }
+
+    #[test]
+    fn a_pattern_that_matches_nothing_is_an_error_and_a_path_is_taken_as_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = PathBuf::from(format!("{}/*/findings.json", dir.path().display()));
+        let error = expand_sources(&[pattern]).unwrap_err().to_string();
+        assert!(error.contains("matches no file"), "{error}");
+
+        let missing = dir.path().join("missing.json");
+        let sources = expand_sources(std::slice::from_ref(&missing)).unwrap();
+        assert_eq!(sources.paths, vec![missing], "checked when it is read");
     }
 
     /// Write one material file and hand back its path.

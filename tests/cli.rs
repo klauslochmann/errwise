@@ -2881,6 +2881,58 @@ fn curate_guidance_keeps_decisions_for_the_next_curation() {
 }
 
 #[test]
+fn curate_from_takes_a_pattern_and_several_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for (run, path, quote) in [("a", "a.py", "pass"), ("b", "b.py", "except: pass")] {
+        let run_dir = dir.path().join("runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        one_finding_file(&run_dir, "findings.json", path, quote);
+    }
+    let rule = serde_json::json!({"rules": [{
+        "id": "swallowed", "statement": "A failure must not be swallowed.",
+        "default": "blocking", "gym_labels": [], "idiom_hints": [],
+        "observation_ids": ["findings/f-0001", "findings-2/f-0001"], "benign_twins": []
+    }]});
+    let out = dir.path().join("rules.next.yaml");
+    let pattern = format!("{}/runs/*/findings.json", dir.path().display());
+    let a = dir.path().join("runs/a/findings.json");
+    let b = dir.path().join("runs/b/findings.json");
+
+    // A pattern errwise expands, and two files after one `--from`, as an
+    // unquoted shell glob passes them.
+    for from in [
+        vec![pattern.as_str()],
+        vec![a.to_str().unwrap(), b.to_str().unwrap()],
+    ] {
+        let (url, requests, _handle) =
+            mock_server(vec![tool_call_round("submit_rules", rule.clone())]);
+        let mut args = vec!["--from"];
+        args.extend(from);
+        args.extend(["--out", out.to_str().unwrap(), "--no-questions"]);
+        assert_ok(&curate_command(dir.path(), &args, &url));
+        let request = requests
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            request.contains("findings/f-0001") && request.contains("findings-2/f-0001"),
+            "both files reach the prompt"
+        );
+        let rules = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            rules.contains("path: a.py") && rules.contains("path: b.py"),
+            "{rules}"
+        );
+        std::fs::remove_file(&out).unwrap();
+    }
+
+    let missing = format!("{}/nothing/*/findings.json", dir.path().display());
+    let output = curate_command(dir.path(), &["--from", &missing], NO_MODEL);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(stderr.contains("nothing"), "{stderr}");
+}
+
+#[test]
 fn curate_refuses_to_resume_when_the_material_changed() {
     let (url, _requests, _handle) = mock_server(vec![two_rules(serde_json::json!([]))]);
     let dir = tempfile::tempdir().unwrap();

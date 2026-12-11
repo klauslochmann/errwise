@@ -363,10 +363,14 @@ struct CurateArgs {
     /// The rule file to revise. Omitted starts an empty one.
     #[arg(long, value_name = "FILE", conflicts_with = "resume")]
     rules: Option<PathBuf>,
-    /// Exploration or findings files to learn from. Repeatable.
+    /// Exploration or findings files to learn from: one or more after each
+    /// `--from`, repeatable. A quoted pattern is expanded by errwise:
+    /// `--from '~/runs/*/findings.json'` (`*` within a directory, `**` across
+    /// directories, `{a,b}` alternatives).
     #[arg(
         long = "from",
         value_name = "FILE",
+        num_args = 1..,
         required_unless_present = "resume",
         conflicts_with = "resume"
     )]
@@ -631,12 +635,25 @@ async fn curate(args: CurateArgs) -> Result<i32> {
                 Some(path) => path.with_extension("next.yaml"),
                 None => PathBuf::from(format!("{}.rules.next.yaml", args.scope.as_str())),
             });
-            (
-                args.sources.clone(),
-                args.rules.clone(),
-                args.scope,
-                candidate,
-            )
+            let expanded = errwise::curate::expand_sources(&args.sources)?;
+            for directory in &expanded.unreadable {
+                eprintln!(
+                    "errwise: --from could not look into {}; files there were not matched",
+                    directory.display()
+                );
+            }
+            let patterns = args.sources.iter().any(|value| {
+                value
+                    .to_str()
+                    .is_some_and(|text| text.contains(['*', '?', '[', '{']))
+            });
+            if patterns || expanded.paths.len() != args.sources.len() {
+                println!(
+                    "errwise: --from names {} material file(s)",
+                    expanded.paths.len()
+                );
+            }
+            (expanded.paths, args.rules.clone(), args.scope, candidate)
         }
     };
     let session_path = args

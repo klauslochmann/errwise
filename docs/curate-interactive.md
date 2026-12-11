@@ -37,7 +37,8 @@ What stays as it is:
 
 ### 1. Gather
 
-- Load every `--from` file. Glob support is still open: today each file needs its own `--from`.
+- Load every `--from` file; `--from` takes several files and expands a quoted pattern
+  (`'runs/*/findings.json'`).
 - Merge observations that share path, overlapping lines and normalised quote. A merged observation
   keeps every source key and carries cross-round statistics: in how many of the loaded rounds it
   was seen, how often it was refuted.

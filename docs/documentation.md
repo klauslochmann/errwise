@@ -18,7 +18,10 @@ Three commands, three artefacts:
 | curation | `errwise curate` | a rule file (candidate; a human accepts it) | no |
 | review | `errwise review repo\|diff` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
 
-`curate` reads either artefact back: an `exploration.json` or the `findings.json` a review writes.
+`curate` reads either artefact back: an `exploration.json` or the `findings.json` a review writes. `--from` takes
+one or more files and repeats; a quoted pattern is expanded by errwise (`--from
+'~/runs/*/findings.json'`: `*` within one directory, `**` across directories, `{a,b}` alternatives).
+A pattern that matches nothing is an error.
 
 `exploration` and `review` share a decision-free kernel — file selection, the agent turn, the union of
 several runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`). They differ above it:
