@@ -471,6 +471,7 @@ fn print_refutation(summary: &errwise::review::RefutationSummary) {
 fn usage_summary(usage: &[serde_json::Value]) -> String {
     let calls = usage.len();
     let mut tokens = 0u64;
+    let mut counted = 0usize;
     let mut cost = 0f64;
     let mut has_cost = false;
     for entry in usage {
@@ -479,13 +480,21 @@ fn usage_summary(usage: &[serde_json::Value]) -> String {
             .and_then(serde_json::Value::as_u64)
         {
             tokens += total;
+            counted += 1;
         }
         if let Some(reported) = entry.get("cost").and_then(serde_json::Value::as_f64) {
             cost += reported;
             has_cost = true;
         }
     }
-    let mut text = format!("{calls} call(s), {tokens} tokens");
+    let mut text = format!("{calls} call(s)");
+    // A sum over some of the calls is labelled as such, and no reported count
+    // at all leaves the line at the call count.
+    if counted == calls && calls > 0 {
+        text.push_str(&format!(", {tokens} tokens"));
+    } else if counted > 0 {
+        text.push_str(&format!(", {tokens} tokens in {counted} of them"));
+    }
     if has_cost {
         text.push_str(&format!(", ${cost:.5}"));
     }
@@ -872,6 +881,11 @@ async fn run(cli: Cli) -> Result<i32> {
         }
 
         Command::Curate(args) => {
+            // Checked before anything is paid for: `--write` replaces a rule
+            // file, and without `--rules` there is none to replace.
+            if args.write && args.rules.is_none() {
+                anyhow::bail!("--write needs --rules: there is no rule file to replace");
+            }
             let existing = errwise::curate::load_or_start(args.rules.as_deref(), args.scope)?;
             let material = errwise::curate::load_material(&args.sources, args.max_material_bytes)?;
             // The cheap check the curation job runs first: no material, no call.
@@ -962,9 +976,12 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if args.write {
                 let Some(path) = &args.rules else {
+                    // Refused before the model call; kept so this arm stands alone.
                     anyhow::bail!("--write needs --rules: there is no rule file to replace");
                 };
-                std::fs::copy(&candidate, path)
+                // Replaced atomically: a copy that stops part-way would leave
+                // the accepted rule file truncated, and the gate without rules.
+                errwise::atomic::write(path, &text)
                     .with_context(|| format!("replace {}", path.display()))?;
                 println!("errwise: accepted — {} replaced", path.display());
             } else {
@@ -1157,7 +1174,6 @@ mod tests {
     /// The doc says a provider that omits token counts "leaves the line at the
     /// call count rather than inventing a number", but the line says `0 tokens`.
     #[test]
-    #[ignore = "errwise finding: usage_summary invents 0 tokens when none are reported"]
     fn usage_without_token_counts_does_not_report_zero_tokens() {
         let usage = vec![
             serde_json::json!({"calls": 1}),

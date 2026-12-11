@@ -119,7 +119,8 @@ impl Baseline {
 
     pub fn write(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)? + "\n";
-        std::fs::write(path, text).with_context(|| format!("write baseline {}", path.display()))
+        crate::atomic::write(path, text)
+            .with_context(|| format!("write baseline {}", path.display()))
     }
 
     /// Match the report's findings against the baseline and mark each one.

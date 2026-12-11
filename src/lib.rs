@@ -1,3 +1,4 @@
+pub mod atomic;
 pub mod baseline;
 pub mod blocks;
 pub mod curate;
