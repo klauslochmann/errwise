@@ -266,13 +266,18 @@ pub fn budget(observations: Vec<ObservationRef>, max_bytes: usize) -> Material {
     }
 }
 
+/// How far apart, in lines, two reports of the same quote in one file may be and
+/// still be one report. Rounds run on different revisions, and an edit above a
+/// defect moves it; an exact overlap would miss most repeats across rounds.
+pub const MERGE_LINE_DISTANCE: usize = 20;
+
 /// Merge observations that report the same code from different material files.
 ///
 /// Many review rounds over one repository report the same defect again and
 /// again; sent as is, it would take the budget many times over and look like
 /// many observations. Two observations are the same when they name the same
-/// path, their line ranges overlap and their quotes agree once whitespace is
-/// collapsed. An observation without a quote is never merged: there is nothing
+/// path, their line ranges are at most [`MERGE_LINE_DISTANCE`] lines apart and
+/// their quotes agree once whitespace is collapsed. An observation without a quote is never merged: there is nothing
 /// to tell two places in one range apart.
 ///
 /// The first one stays and records the others' keys in `merged`; its `seen`
@@ -307,7 +312,8 @@ pub fn merge_duplicates(observations: Vec<ObservationRef>) -> Vec<ObservationRef
                 .or_default();
             let found = slots.iter().copied().find(|&slot| {
                 let kept = &out[slot].0;
-                kept.line_start <= observation.line_end && observation.line_start <= kept.line_end
+                kept.line_start <= observation.line_end + MERGE_LINE_DISTANCE
+                    && observation.line_start <= kept.line_end + MERGE_LINE_DISTANCE
             });
             if let Some(slot) = found {
                 let (kept, verdicts) = &mut out[slot];
@@ -358,7 +364,11 @@ pub(crate) const GUIDE: &str = "\
          when the new observations add nothing.\n\
          4. A rule is `blocking` only if this project would not ship the defect it describes. \
          Otherwise `advisory`. Blocking is the default, so `advisory` is the deliberate exception.\n\
-         5. Write every statement in English, in the terms of the code, not of the observation.\n";
+         5. Write every statement in English, in the terms of the code, not of the observation.\n\
+         6. A rule states a practice, not a bug: name the kind of code it applies to, not one \
+         function or one variable. One observation alone rarely shows a practice; a rule learned \
+         from a single report is `advisory`, and when you cannot state the practice it shows in \
+         general terms, leave it out.\n";
 
 /// The user prompt of one curation call.
 pub fn prompt(
@@ -543,7 +553,25 @@ impl Curation {
                 continue;
             }
 
-            let disposition = proposed.default;
+            // One report shows a bug, not yet a practice the project holds to:
+            // it may not block until more material backs it. Counted in
+            // reports, so the same defect seen in several rounds counts as
+            // often as it was seen.
+            let reports: usize = refs
+                .iter()
+                .filter(|observation| !observation.refuted())
+                .map(|observation| 1 + observation.merged.len())
+                .sum();
+            let disposition = if proposed.default == Disposition::Blocking && reports < 2 {
+                report.corrected.push(Correction {
+                    rule_id: proposed.id.clone(),
+                    kind: "single_report".into(),
+                    detail: "learned from one report; advisory until more material backs it".into(),
+                });
+                Disposition::Advisory
+            } else {
+                proposed.default
+            };
             if refuted > 0 {
                 report.corrected.push(Correction {
                     rule_id: proposed.id.clone(),
@@ -816,12 +844,19 @@ mod tests {
 
     #[test]
     fn a_blocking_rule_survives_and_carries_evidence() {
-        let observations: BTreeMap<_, _> = [observation("a/obs-0001", Some("stands"))]
-            .into_iter()
-            .collect();
+        let observations: BTreeMap<_, _> = [
+            observation("a/obs-0001", Some("stands")),
+            observation("a/obs-0002", Some("stands")),
+        ]
+        .into_iter()
+        .collect();
         let curation = Curation::apply(
             Submission {
-                rules: vec![proposed("R1", Disposition::Blocking, &["a/obs-0001"])],
+                rules: vec![proposed(
+                    "R1",
+                    Disposition::Blocking,
+                    &["a/obs-0001", "a/obs-0002"],
+                )],
             },
             &existing(),
             &observations,
@@ -958,6 +993,33 @@ mod tests {
     }
 
     #[test]
+    fn a_blocking_rule_from_one_report_becomes_advisory() {
+        let (key, mut repeated) = observation("a/obs-0002", Some("stands"));
+        repeated.merged = vec!["b/obs-0007".into()];
+        let observations: BTreeMap<_, _> =
+            [observation("a/obs-0001", Some("stands")), (key, repeated)]
+                .into_iter()
+                .collect();
+        let curation = Curation::apply(
+            Submission {
+                rules: vec![
+                    proposed("single", Disposition::Blocking, &["a/obs-0001"]),
+                    // One observation, but reported in two rounds.
+                    proposed("repeated", Disposition::Blocking, &["a/obs-0002"]),
+                ],
+            },
+            &existing(),
+            &observations,
+        )
+        .unwrap();
+        assert_eq!(curation.file.rules[0].disposition, Disposition::Advisory);
+        assert_eq!(curation.file.rules[1].disposition, Disposition::Blocking);
+        assert_eq!(curation.report.corrected.len(), 1);
+        assert_eq!(curation.report.corrected[0].kind, "single_report");
+        assert_eq!(curation.report.corrected[0].rule_id, "single");
+    }
+
+    #[test]
     fn a_rule_the_submission_does_not_name_is_kept_when_asked() {
         let observations: BTreeMap<_, _> = [observation("a/obs-0001", Some("stands"))]
             .into_iter()
@@ -1025,6 +1087,20 @@ mod tests {
             "two stood, one refuted"
         );
         assert!(merged[1].merged.is_empty());
+    }
+
+    #[test]
+    fn a_report_moved_by_an_edit_is_still_the_same_report() {
+        let (_, first) = observation("r1/f-0001", None);
+        let (_, mut moved) = observation("r2/f-0001", None);
+        moved.line_start = 561 + 9;
+        moved.line_end = 563 + 9;
+        let (_, mut far) = observation("r3/f-0001", None);
+        far.line_start = 563 + MERGE_LINE_DISTANCE + 1;
+        far.line_end = far.line_start;
+        let merged = merge_duplicates(vec![first, moved, far]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].merged, vec!["r2/f-0001"]);
     }
 
     #[test]
