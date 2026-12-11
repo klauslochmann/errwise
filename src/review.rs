@@ -1489,8 +1489,22 @@ impl<'a> Reviewer<'a> {
         outcomes.sort_by_key(|(index, _)| *index);
 
         let mut merged = UnitTurn::empty();
+        // A unit that failed must not throw away the units that completed: a
+        // late failure in a long run would otherwise lose every finding the run
+        // already paid for. The completed units are reported and the run exits
+        // 2. Only when no unit completed is there nothing to keep, and the
+        // failure is returned as before.
+        let mut failed_units: Vec<(usize, anyhow::Error)> = Vec::new();
+        let mut completed_units = 0usize;
         for (index, turn) in outcomes {
-            let turn = turn?;
+            let turn = match turn {
+                Ok(turn) => turn,
+                Err(error) => {
+                    failed_units.push((index, error));
+                    continue;
+                }
+            };
+            completed_units += 1;
             if multiple {
                 merged.warnings.push(format!(
                     "unit {}/{} read {} file(s)",
@@ -1501,6 +1515,55 @@ impl<'a> Reviewer<'a> {
             }
             merged.absorb(turn);
         }
+        if completed_units == 0 && !failed_units.is_empty() {
+            let (_, error) = failed_units.swap_remove(0);
+            return Err(error);
+        }
+        // Files no completed unit covered were not reviewed, and the coverage
+        // has to say so. A file split into pieces is still counted as reviewed
+        // when any piece completed; `complete` is false either way.
+        let failed_message = failed_units
+            .iter()
+            .map(|(index, error)| format!("unit {}/{}: {error:#}", index + 1, plans.len()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !failed_units.is_empty() {
+            let failed: std::collections::BTreeSet<usize> =
+                failed_units.iter().map(|(index, _)| *index).collect();
+            let covered: std::collections::BTreeSet<&String> = plans
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !failed.contains(index))
+                .flat_map(|(_, plan)| plan.1.paths.iter())
+                .collect();
+            let unreviewed: std::collections::BTreeSet<String> = plans
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| failed.contains(index))
+                .flat_map(|(_, plan)| plan.1.paths.iter())
+                .filter(|path| !covered.contains(path))
+                .cloned()
+                .collect();
+            let mut kept = Vec::new();
+            for file in selected.drain(..) {
+                if unreviewed.contains(&file.path) {
+                    skipped.push(SkippedFile {
+                        path: file.path,
+                        reason: "the review of its unit failed".into(),
+                    });
+                } else {
+                    kept.push(file);
+                }
+            }
+            selected = kept;
+            eprintln!(
+                "errwise: error: {} of {} unit(s) failed; reporting the findings of the {} completed unit(s) and exiting 2",
+                failed_units.len(),
+                plans.len(),
+                completed_units
+            );
+        }
+        let units_failed = failed_units.len();
         let UnitTurn {
             raw,
             infos,
@@ -1514,6 +1577,12 @@ impl<'a> Reviewer<'a> {
         if nothing_selected {
             warnings
                 .push("no files matched the include and exclude filters; nothing to review".into());
+        }
+        if units_failed > 0 {
+            warnings.push(format!(
+                "{units_failed} of {} unit(s) failed; the findings are those of the completed unit(s): {failed_message}",
+                plans.len()
+            ));
         }
 
         let mut report = ScoredReport::unscored(&raw.findings);
@@ -1573,7 +1642,7 @@ impl<'a> Reviewer<'a> {
                 refutation.errors
             );
         }
-        let exit_code = if refutation.errors > 0 {
+        let exit_code = if refutation.errors > 0 || units_failed > 0 {
             crate::EXIT_ERROR
         } else if blocking {
             1
@@ -1581,7 +1650,7 @@ impl<'a> Reviewer<'a> {
             0
         };
         let coverage = (mode == "repo").then_some(CoverageReport {
-            complete: planner_dropped == 0,
+            complete: planner_dropped == 0 && units_failed == 0,
             reviewed_files: reviewed_paths,
             skipped,
             review: infos.clone(),
@@ -1632,7 +1701,9 @@ impl<'a> Reviewer<'a> {
         let mut run = RunReport {
             tool: "errwise".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            status: "ok".into(),
+            // `partial`: some units failed, and the findings are those of the
+            // units that completed. The exit code is 2.
+            status: if units_failed > 0 { "partial" } else { "ok" }.into(),
             mode: mode.into(),
             provider: self.provider.name().into(),
             model: if observed_models.is_empty() {
@@ -1670,9 +1741,28 @@ impl<'a> Reviewer<'a> {
             repair_attempts,
             protocol_retries,
             started,
-            "ok",
-            None,
+            if units_failed > 0 { "partial" } else { "ok" },
+            (units_failed > 0).then(|| failed_message.clone()),
         )?;
+        if units_failed > 0 {
+            // Written beside the results, so a reader looking for an error
+            // finds one; the findings of the completed units are in the
+            // ordinary result files.
+            let error_report = ErrorReport {
+                status: "partial".into(),
+                stage: "review".into(),
+                message: format!(
+                    "{units_failed} of {} unit(s) failed: {failed_message}",
+                    plans.len()
+                ),
+                provider_error: None,
+                validation_errors: Vec::new(),
+                attempts: Vec::new(),
+                findings: raw.findings.len(),
+                duration_ms: started.elapsed().as_millis(),
+            };
+            write_json(&options.output_dir.join("error.json"), &error_report)?;
+        }
         write_run_report(
             options,
             &raw,
@@ -2929,6 +3019,63 @@ mod tests {
         assert!(progress.error.is_some());
         assert!(output.path().join("findings.raw.partial.json").is_file());
         assert!(!output.path().join("findings.scored.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_unit_keeps_the_findings_of_the_completed_units() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let mut options = test_options(repo.path(), output.path());
+        // One file per unit, one unit at a time: `ledger.py` first, then
+        // `payment.py`. The first unit fails, the second reports a finding.
+        options.units = UnitPlan {
+            mode: UnitMode::Pack,
+            pack: crate::units::UnitOptions {
+                max_unit_bytes: 1_000_000,
+                max_files_per_unit: 1,
+            },
+            parallel: 1,
+            ..UnitPlan::off()
+        };
+        let provider = ScriptedProvider::new(vec![
+            Err(missing_tool_error("the ledger unit fails")),
+            Ok(tool_round(crate::providers::TOOL_NAME, valid_payload())),
+        ]);
+        let outcome = Reviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.run.exit_code, crate::EXIT_ERROR);
+        assert_eq!(outcome.run.status, "partial");
+        assert_eq!(outcome.report.findings.len(), 1);
+        assert_eq!(outcome.report.findings[0].path, "payment.py");
+        let coverage = outcome.coverage.as_ref().unwrap();
+        assert!(!coverage.complete);
+        assert_eq!(coverage.reviewed_files, vec!["payment.py".to_string()]);
+        assert!(coverage
+            .skipped
+            .iter()
+            .any(|file| file.path == "ledger.py" && file.reason.contains("failed")));
+
+        // The ordinary result files are written, and an error report beside them.
+        let findings: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("findings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(findings["findings"].as_array().unwrap().len(), 1);
+        assert!(output.path().join("review.md").is_file());
+        let run: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run["exit_code"], crate::EXIT_ERROR);
+        let error_report: Value = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("error.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(error_report["status"], "partial");
+        assert_eq!(error_report["findings"], 1);
+        let progress: ProgressReport = serde_json::from_str(
+            &std::fs::read_to_string(output.path().join("progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.status, "partial");
     }
 
     #[tokio::test]
