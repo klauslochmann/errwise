@@ -1197,6 +1197,39 @@ pub const ENDPOINT_ENV: &str = "ERRWISE_ENDPOINT";
 /// `Name: value` pairs, for example
 /// `ERRWISE_HEADERS='X-Api-Version: 2025-11-01; CF-Access-Client-Id: abc'`.
 pub const HEADERS_ENV: &str = "ERRWISE_HEADERS";
+/// Set to anything but `0`, `false`, `no` or `off` to stop errwise naming
+/// itself to OpenRouter.
+pub const NO_ATTRIBUTION_ENV: &str = "ERRWISE_NO_ATTRIBUTION";
+
+/// The app attribution OpenRouter documents: the app's URL and name, which it
+/// uses to list the app in its rankings. Sent to OpenRouter only, and only
+/// these two values — nothing about the user, the repository or the code. A
+/// header of the same name in `ERRWISE_HEADERS` or `ERRWISE_HEADERS_OPENROUTER`
+/// replaces it, and `ERRWISE_NO_ATTRIBUTION` turns it off.
+pub fn attribution(kind: ProviderKind) -> Vec<(&'static str, &'static str)> {
+    attribution_for(kind, std::env::var(NO_ATTRIBUTION_ENV).ok().as_deref())
+}
+
+fn attribution_for(
+    kind: ProviderKind,
+    no_attribution: Option<&str>,
+) -> Vec<(&'static str, &'static str)> {
+    let off = no_attribution.is_some_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    });
+    if kind != ProviderKind::Openrouter || off {
+        return Vec::new();
+    }
+    vec![
+        // Lowercase: header names are case-insensitive, and `HeaderName`
+        // takes a static name only in this form.
+        ("http-referer", "https://github.com/klauslochmann/errwise"),
+        ("x-title", "errwise"),
+    ]
+}
 
 /// Opt-in switch that stops verifying TLS certificates. A name that says what
 /// it costs, because there is no harmless reason to set it.
@@ -1243,10 +1276,17 @@ fn bridge_provider_env(kind: ProviderKind) {
     // into Thegan's list, generic first — a per-provider entry then wins,
     // because a later pair with the same name replaces an earlier one.
     if std::env::var_os(thegan::agent::HEADERS_ENV).is_none() {
-        let parts: Vec<String> = [HEADERS_ENV, kind.headers_env()]
-            .iter()
-            .filter_map(|var| std::env::var(var).ok())
-            .filter(|value| !value.trim().is_empty())
+        // The attribution first, so a header of the same name the user set
+        // replaces it.
+        let parts: Vec<String> = attribution(kind)
+            .into_iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .chain(
+                [HEADERS_ENV, kind.headers_env()]
+                    .iter()
+                    .filter_map(|var| std::env::var(var).ok())
+                    .filter(|value| !value.trim().is_empty()),
+            )
             .collect();
         if !parts.is_empty() {
             std::env::set_var(thegan::agent::HEADERS_ENV, parts.join(";"));
@@ -1442,11 +1482,19 @@ fn parse_header_pairs(var: &str, spec: &str) -> Result<Vec<(HeaderName, HeaderVa
 /// provider-specific value wins — a header can be set once and still be
 /// overridden for a single provider.
 pub fn extra_headers(kind: ProviderKind) -> Result<HeaderMap> {
-    resolve_extra_headers(
+    let mut headers = HeaderMap::new();
+    for (name, value) in attribution(kind) {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    headers.extend(resolve_extra_headers(
         kind,
         env_value(HEADERS_ENV)?,
         env_value(kind.headers_env())?,
-    )
+    )?);
+    Ok(headers)
 }
 
 /// The merge rule of `extra_headers`, without the environment: the generic list
@@ -2150,6 +2198,26 @@ mod reliability_schema_tests {
                 "{value:?}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn only_openrouter_gets_the_attribution_and_it_can_be_turned_off() {
+        let names = |kind, off| -> Vec<&str> {
+            attribution_for(kind, off)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(
+            names(ProviderKind::Openrouter, None),
+            vec!["http-referer", "x-title"]
+        );
+        assert_eq!(
+            names(ProviderKind::Openrouter, Some("0")),
+            vec!["http-referer", "x-title"]
+        );
+        assert!(names(ProviderKind::Openrouter, Some("1")).is_empty());
+        assert!(names(ProviderKind::Openai, None).is_empty());
     }
 
     #[test]

@@ -445,8 +445,14 @@ digest with the built-in run of the same scope.
 | `ERRWISE_INSECURE_TLS` | `1`/`true`/`on` to skip certificate verification (recorded as weaker evidence); `0`/`false`/`off` or unset to keep it. Any other value is refused before the first request |
 | `ERRWISE_REASONING_EFFORT` / `ERRWISE_REASONING_EFFORT_OPENROUTER` | reasoning effort, provider-specific |
 | `ERRWISE_DEBUG_DIR` | dump every request and response for debugging |
+| `ERRWISE_NO_ATTRIBUTION` | `1` to stop naming errwise to OpenRouter (see below) |
 
 Header values are never written to a record — they may be credentials. Header *names* are recorded.
+
+To OpenRouter only, errwise sends the app attribution OpenRouter documents: `HTTP-Referer:
+https://github.com/klauslochmann/errwise` and `X-Title: errwise`, which OpenRouter uses to list apps.
+Nothing about you, the repository or the code is in them. A header of the same name in
+`ERRWISE_HEADERS` replaces it; `ERRWISE_NO_ATTRIBUTION=1` turns both off.
 
 ## Artefacts
 

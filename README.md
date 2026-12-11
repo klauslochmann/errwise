@@ -10,6 +10,11 @@ which kinds of finding fail the build.
 It is an LLM reviewer with guard rails, not a static analyser. Read [What it does not
 promise](#what-it-does-not-promise) before you make it a required check.
 
+![errwise reviewing a small payments module: three findings, each through a refutation attempt, two blocking, exit 1](docs/demo/demo.svg)
+
+*A real run on [the demo project](docs/demo) with `deepseek/deepseek-v4.1-flash`: 13 seconds, under
+a cent. [Try it yourself](#try-it-in-a-minute).*
+
 ## How it differs from a general AI reviewer
 
 - **One defect class.** It looks only at error handling and reliability, not at style, naming or
@@ -108,6 +113,26 @@ source, with Rust 1.96 or newer: `cargo install --path .`
 
 There is also a GitHub Action ([action.yml](action.yml)); an example workflow is in
 [docs/examples/errwise-review.yml](docs/examples/errwise-review.yml).
+
+## Try it in a minute
+
+The repository has a small payments module with three planted defects and a rule file with two
+blocking rules and one advisory ([docs/demo](docs/demo)). With an OpenRouter key:
+
+```sh
+git clone https://github.com/klauslochmann/errwise && cd errwise
+export OPENROUTER_API_KEY=...
+errwise review repo --repo . --include 'docs/demo/payments/**' \
+  --rules docs/demo/errwise-rules.yaml --runs 1 \
+  --provider openrouter --model deepseek/deepseek-v4.1-flash
+```
+
+It finds the swallowed charge failure and the ledger that is truncated in place (both blocking, exit
+`1`) and the unreadable limits file that silently becomes `{}` (advisory). Each finding has been
+through a refutation attempt; `.errwise/review.md` shows why it stands. On our run this took 14
+seconds and cost $0.004. Cost grows with the code, the model and the number of runs: the [thegan
+case study](#a-first-case-study-thegan) (22,800 lines, `amazon/ergo-1.0`, every finding refuted)
+cost $8.61.
 
 ## Quick start
 

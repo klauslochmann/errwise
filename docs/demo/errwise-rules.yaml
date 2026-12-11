@@ -1,0 +1,15 @@
+kind: errwise-rules
+version: 1
+scope: error-handling
+applies_to:
+- "**/*.py"
+rules:
+- id: swallowed-failure
+  statement: A failed operation must not be swallowed or reported as success.
+  default: blocking
+- id: partial-write
+  statement: A file that holds state must be replaced atomically, never truncated in place.
+  default: blocking
+- id: silent-default
+  statement: An unreadable or invalid input must not silently turn into a default value.
+  default: advisory
