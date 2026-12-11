@@ -2354,6 +2354,129 @@ fn curate_learns_from_a_findings_file() {
     assert!(rules.contains("learned_in: findings"), "{rules}");
 }
 
+/// A findings file with one finding at `path`, quoting `quote`.
+fn one_finding_file(dir: &std::path::Path, name: &str, path: &str, quote: &str) -> PathBuf {
+    let file = dir.join(name);
+    std::fs::write(
+        &file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "findings": [{
+                "fingerprint": name,
+                "path": path,
+                "line_start": 17,
+                "line_end": 19,
+                "message": "commit failure is swallowed",
+                "suggestion": null,
+                "evidence": [{"path": path, "line": 19, "quote": quote}],
+                "confidence": 0.9
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    file
+}
+
+#[test]
+fn curate_splits_material_over_the_budget_into_batches_and_merges_them() {
+    // Two findings, a budget that holds one: two map calls, each citing only
+    // its own batch, then one reduce call that merges both candidates.
+    let rule = |id: &str, keys: &[&str]| {
+        serde_json::json!({
+            "id": id, "statement": "A commit failure must not be swallowed.",
+            "default": "blocking", "gym_labels": [], "idiom_hints": ["pass"],
+            "observation_ids": keys, "benign_twins": []
+        })
+    };
+    let (url, requests, _handle) = mock_server(vec![
+        tool_call_round(
+            "submit_rules",
+            serde_json::json!({"rules": [rule("swallowed-a", &["a/f-0001"])]}),
+        ),
+        tool_call_round(
+            "submit_rules",
+            serde_json::json!({"rules": [rule("swallowed-b", &["b/f-0001"])]}),
+        ),
+        tool_call_round(
+            "submit_merged_rules",
+            serde_json::json!({"rules": [{
+                "id": "swallowed-commit-error",
+                "statement": "A commit failure must not be swallowed.",
+                "default": "blocking", "gym_labels": [], "idiom_hints": ["pass"],
+                "candidate_ids": ["c01-01", "c02-01"], "benign_twins": []
+            }]}),
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let a = one_finding_file(dir.path(), "a.json", "a.py", "pass");
+    let b = one_finding_file(dir.path(), "b.json", "b.py", "except: pass");
+    let out = dir.path().join("rules.next.yaml");
+    let cache = dir.path().join("cache");
+    let run = |endpoint: &str| {
+        errwise()
+            .args([
+                "curate",
+                "--from",
+                a.to_str().unwrap(),
+                "--from",
+                b.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--max-material-bytes",
+                "250",
+                "--jobs",
+                "1",
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.1",
+            ])
+            .env("ERRWISE_ENDPOINT_OPENAI", endpoint)
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap()
+    };
+    let output = run(&url);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("in 2 batches"), "{stdout}");
+
+    let sent: Vec<String> = requests.try_iter().collect();
+    assert_eq!(sent.len(), 3, "two map calls and one reduce call");
+    assert!(sent[0].contains("a/f-0001") && !sent[0].contains("b/f-0001"));
+    assert!(sent[1].contains("b/f-0001") && !sent[1].contains("a/f-0001"));
+    assert!(sent[2].contains("c01-01") && sent[2].contains("c02-01"));
+
+    let rules = std::fs::read_to_string(&out).unwrap();
+    assert!(rules.contains("swallowed-commit-error"), "{rules}");
+    assert!(rules.contains("path: a.py"), "{rules}");
+    assert!(rules.contains("path: b.py"), "{rules}");
+    assert!(
+        !rules.contains("swallowed-a"),
+        "a candidate id leaked: {rules}"
+    );
+
+    // Every call was cached: a second run reaches no model at all.
+    std::fs::remove_file(&out).unwrap();
+    let output = run("http://127.0.0.1:9/v1/chat/completions");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("3 call(s) from the cache"), "{stdout}");
+    assert_eq!(rules, std::fs::read_to_string(&out).unwrap());
+}
+
 #[test]
 fn curate_refuses_a_run_record() {
     // A run record is not material: it carries counts, not findings. The run

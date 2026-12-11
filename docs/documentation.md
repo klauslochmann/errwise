@@ -121,8 +121,20 @@ as a gate — anything that carries a verdict will eventually be used as one.
 
 Turns one or more exploration or findings files plus the current rule file into a **candidate**
 rule file. `--from` takes either kind and repeats, so a batch mixes what an exploration saw and what
-a review reported; the findings of many runs are one curation's material. One
-model call, capped material; the model rewrites the file whole rather than proposing a diff.
+a review reported; the findings of many runs are one curation's material.
+
+The same report from different material files (same path, overlapping lines, same quote) is merged
+into one observation that records how often it recurred. When the material fits `--max-material-bytes`
+(64 KB), one model call rewrites the file whole. When it does not, it is split into batches:
+
+- one call per batch (`--jobs` at a time, on `--map-model` if given) proposes candidate rules,
+  citing only observations of its own batch;
+- one call on `--model` merges the candidates into rules, citing candidates, never observations;
+  the harness expands each rule into the observations of the candidates it merges;
+- an existing rule the merge does not name is kept as it is.
+
+Every accepted call is cached in `--cache-dir` (`.errwise/curate-cache`), so a rerun after a
+failed batch pays only for that batch.
 
 ```sh
 errwise curate --rules errwise-rules.next.yaml \

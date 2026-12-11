@@ -1,6 +1,7 @@
 # Interactive curation — concept
 
-Status: concept, not implemented. Extends `errwise curate` (see `documentation.md`).
+Status: concept. Phase 1 is implemented (`src/curate/parallel.rs`); phases 2–4 are not. Extends
+`errwise curate` (see `documentation.md`).
 
 ## Why
 
@@ -36,7 +37,7 @@ What stays as it is:
 
 ### 1. Gather
 
-- Load every `--from` file in parallel; `--from` accepts globs (`'runs/*/findings.json'`).
+- Load every `--from` file. Glob support is still open: today each file needs its own `--from`.
 - Merge observations that share path, overlapping lines and normalised quote. A merged observation
   keeps every source key and carries cross-round statistics: in how many of the loaded rounds it
   was seen, how often it was refuted.

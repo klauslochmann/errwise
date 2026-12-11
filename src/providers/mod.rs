@@ -22,6 +22,9 @@ pub const DEDUP_SYSTEM_PROMPT: &str = include_str!("../../prompts/dedup.md");
 pub const DEDUP_SCHEMA: &str = include_str!("../../schemas/dedup.schema.json");
 /// The schema a curation call submits its rule set against.
 pub const CURATION_SCHEMA: &str = include_str!("../../schemas/rules.schema.json");
+/// The schema the reduce step of a batched curation submits against: rules
+/// that cite candidate rules, never observations.
+pub const CURATION_REDUCE_SCHEMA: &str = include_str!("../../schemas/curation-reduce.schema.json");
 /// The third, independent model contract: the adversarial counter-check of a
 /// blocking finding. Kept in its own tool so a refutation call can never submit
 /// a finding or a severity.
@@ -563,6 +566,19 @@ pub fn curation_contract() -> Result<ToolContract> {
         description: "Submit the curated rule set. Cite the observations each rule was learned \
                       from. Never invent an observation, never assign severity.",
         parameters: schema_parameters(CURATION_SCHEMA)?,
+    })
+}
+
+/// The reduce step of a batched curation: merge the candidate rules of every
+/// batch into the rule set. It cites candidates, so it can only merge what a
+/// batch learned, never invent a citation.
+pub fn curation_reduce_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: crate::curate::SYSTEM_PROMPT,
+        tool_name: crate::curate::parallel::REDUCE_TOOL_NAME,
+        description: "Submit the merged rule set. Cite the candidate rules each rule merges. \
+                      Never invent a candidate, never assign severity.",
+        parameters: schema_parameters(CURATION_REDUCE_SCHEMA)?,
     })
 }
 
@@ -1917,6 +1933,7 @@ mod reliability_schema_tests {
                 findings_contract_for(&profile).unwrap(),
                 dedup_contract().unwrap(),
                 curation_contract().unwrap(),
+                curation_reduce_contract().unwrap(),
             ] {
                 check_strict_object(contract.tool_name, &contract.parameters, "parameters");
                 checked += 1;
