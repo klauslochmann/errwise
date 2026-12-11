@@ -185,13 +185,15 @@ pub fn prepare_repo_for_scope(dir: &Path, _scope: ReviewScope) -> Result<()> {
         }
         Ok(())
     };
-    let fresh = !dir.join(".git").is_dir();
-    if fresh {
+    // Each step is decided by the state it leaves, not by whether `.git`
+    // existed when this call began: an earlier attempt that failed after
+    // `git init` must not leave a repository this call then takes as done.
+    if !dir.join(".git").is_dir() {
         git(&["init", "-q"])?;
-        git(&["config", "user.email", "gym@errwise.invalid"])?;
-        git(&["config", "user.name", "Errwise Gym"])?;
-        git(&["config", "commit.gpgsign", "false"])?;
     }
+    git(&["config", "user.email", "gym@errwise.invalid"])?;
+    git(&["config", "user.name", "Errwise Gym"])?;
+    git(&["config", "commit.gpgsign", "false"])?;
     for (relative, text) in FIXTURE_FILES {
         let path = dir.join(relative);
         if let Some(parent) = path.parent() {
@@ -199,8 +201,22 @@ pub fn prepare_repo_for_scope(dir: &Path, _scope: ReviewScope) -> Result<()> {
         }
         std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
     }
-    std::fs::write(dir.join("cases.json"), DEFAULT_CASES)?;
-    if fresh {
+    // The bundled answer key is written once. A `cases.json` already there may
+    // be the caller's own `--cases`, and is not overwritten.
+    let cases = dir.join("cases.json");
+    if !cases.exists() {
+        std::fs::write(&cases, DEFAULT_CASES)
+            .with_context(|| format!("write {}", cases.display()))?;
+    }
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .context("run git rev-parse")?
+        .status
+        .success();
+    if !committed {
         git(&["add", "."])?;
         git(&[
             "commit",
@@ -854,19 +870,20 @@ mod tests {
             .args(["status", "--porcelain"])
             .output()
             .unwrap();
+        // A failed git prints nothing on stdout either, so the status is
+        // checked before its output is read as "clean".
+        assert!(status.status.success(), "git status failed");
         assert_eq!(String::from_utf8_lossy(&status.stdout), "");
         // Re-running is idempotent: it refreshes files without a new commit.
         let head = |path: &Path| {
-            String::from_utf8(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(path)
-                    .args(["rev-parse", "HEAD"])
-                    .output()
-                    .unwrap()
-                    .stdout,
-            )
-            .unwrap()
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git rev-parse HEAD failed");
+            String::from_utf8(output.stdout).unwrap()
         };
         let first = head(dir.path());
         prepare_repo(dir.path()).unwrap();
@@ -893,7 +910,6 @@ mod tests {
     /// first attempt that failed after `git init` leaves `.git` behind, and the
     /// next attempt skips the commit and still returns `Ok`, with nothing tracked.
     #[test]
-    #[ignore = "errwise finding: prepare_repo is not retry-safe after a failed setup"]
     fn a_retry_after_a_failed_setup_still_commits_the_fixture() {
         let dir = tempfile::tempdir().unwrap();
         // The state a failed first attempt leaves: `git init` ran, nothing after.
@@ -926,7 +942,6 @@ mod tests {
     /// writes the bundled cases to `<repo>/cases.json`. Custom cases kept at that
     /// path are overwritten, and the defaults are scored without a word.
     #[test]
-    #[ignore = "errwise finding: gym run overwrites <repo>/cases.json before loading --cases"]
     fn custom_cases_at_the_repo_path_survive_preparation() {
         let dir = tempfile::tempdir().unwrap();
         prepare_repo(dir.path()).unwrap();
@@ -947,37 +962,5 @@ mod tests {
             expected.cases.len(),
             "the custom cases were replaced by the bundled ones"
         );
-    }
-
-    /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/gym.rs:851.
-    ///
-    /// `preparing_the_repo_writes_a_clean_git_tree` checks only stdout of
-    /// `git status --porcelain` and `git rev-parse HEAD`, never their exit
-    /// status. Outside a repository both fail with empty stdout, which is
-    /// exactly what the test's assertions accept as "clean and unchanged".
-    #[test]
-    fn the_clean_tree_check_cannot_tell_a_failed_git_from_a_clean_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        // `.git` is a broken pointer, so git fails here even if the temp
-        // directory sits inside some other work tree.
-        std::fs::write(dir.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["status", "--porcelain"])
-            .output()
-            .unwrap();
-        let head = Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap();
-        assert!(!status.status.success() && !head.status.success());
-        // What the existing test asserts, satisfied by two failed commands:
-        // an empty porcelain status, and an empty HEAD that equals itself on
-        // the second call.
-        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
-        assert!(head.stdout.is_empty());
     }
 }
