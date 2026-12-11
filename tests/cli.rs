@@ -2058,11 +2058,19 @@ fn three_file_repo() -> tempfile::TempDir {
 #[test]
 fn units_split_a_repo_run_into_one_turn_per_unit() {
     // One read and one submission per unit: three files, one file per unit.
+    // Each unit reads its own file — a unit's reads are confined to it, and a
+    // refused read does not count as having read anything. The units run one
+    // at a time so the scripted answers reach them in plan order.
     let mut bodies = Vec::new();
-    for _ in 0..3 {
-        bodies.push(read_body());
+    for file in ["alpha.py", "beta.py"] {
+        bodies.push(tool_call_round(
+            "read",
+            serde_json::json!({"path": file, "offset": 1, "limit": 2}),
+        ));
         bodies.push(submission_body());
     }
+    bodies.push(read_body());
+    bodies.push(submission_body());
     let (url, _requests, _handle) = mock_server(bodies);
     let repo = three_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
@@ -2079,6 +2087,8 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
             "--units",
             "pack",
             "--unit-files",
+            "1",
+            "--unit-parallel",
             "1",
             "--runs",
             "1",
@@ -2432,7 +2442,6 @@ fn a_turn_that_stops_without_submitting_is_nudged() {
 /// the new one, only a truncated file that the next run cannot parse.
 #[cfg(unix)]
 #[test]
-#[ignore = "errwise finding: a failed baseline write destroys the previous baseline"]
 fn a_failed_baseline_write_keeps_the_previous_baseline() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("baseline.json");
@@ -2499,7 +2508,6 @@ fn a_failed_baseline_write_keeps_the_previous_baseline() {
 /// while `runs[].index` keeps the real run number. With run 1 failed, the
 /// observation run 2 made is credited to run 1, a run that reported nothing.
 #[test]
-#[ignore = "errwise finding: support.runs is renumbered when an earlier run fails"]
 fn support_names_the_run_that_reported_the_observation() {
     // Run 1: a 400 the client does not retry, so the run fails.
     // Run 2: read, then submit one finding.
@@ -2571,8 +2579,8 @@ fn support_names_the_run_that_reported_the_observation() {
 // ---------------------------------------------------------------------------
 // Errwise review findings (amazon/ergo-1.0, 2026-12-11), part 2.
 //
-// Each test states the behaviour the code or its documentation promises and is
-// `#[ignore]`d because it fails today. Run them with `cargo test -- --ignored`.
+// Each test reproduced a defect an errwise review of its own code reported,
+// and states the behaviour the code or its documentation promises.
 // ---------------------------------------------------------------------------
 
 /// A plain answer with no tool call: the model ends its turn in prose.
@@ -2627,7 +2635,6 @@ fn read_json(path: &std::path::Path) -> serde_json::Value {
 /// awaited without a deadline. A server that accepts and never answers holds
 /// the probe far past `--timeout 2`.
 #[test]
-#[ignore = "errwise finding: health --timeout is never applied"]
 fn the_health_probe_honours_its_timeout() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!(
@@ -2676,7 +2683,6 @@ fn the_health_probe_honours_its_timeout() {
 /// src/health.rs:568. The whole rendered error is parsed as JSON, so the
 /// provider's own error object is never extracted from an ordinary HTTP error.
 #[test]
-#[ignore = "errwise finding: health never extracts provider_error from an HTTP error"]
 fn the_health_report_carries_the_provider_error_object() {
     let (url, _requests, _handle) = mock_server_with_statuses(vec![(
         400,
@@ -2698,7 +2704,6 @@ fn the_health_report_carries_the_provider_error_object() {
 /// src/health.rs:584. Timeout matching runs before the status check, so an
 /// HTTP error whose body mentions a timeout is reported as a timeout.
 #[test]
-#[ignore = "errwise finding: an HTTP error mentioning 'timeout' is classified as a timeout"]
 fn an_http_error_that_mentions_a_timeout_is_an_http_error() {
     let (url, _requests, _handle) = mock_server_with_statuses(vec![(
         400,
@@ -2716,7 +2721,6 @@ fn an_http_error_that_mentions_a_timeout_is_an_http_error() {
 /// src/main.rs:963. `curate --write` without `--rules` is refused only after
 /// the model was paid and the candidate file was written.
 #[test]
-#[ignore = "errwise finding: curate --write without --rules fails only after the model call"]
 fn curate_write_without_rules_fails_before_any_request() {
     let (url, requests, _handle) = mock_server(vec![tool_call_round(
         "submit_rules",
@@ -2765,7 +2769,6 @@ fn curate_write_without_rules_fails_before_any_request() {
 /// "not set", which sends the user looking for a missing variable.
 #[cfg(unix)]
 #[test]
-#[ignore = "errwise finding: a non-UTF-8 API key is reported as not set"]
 fn a_malformed_api_key_is_not_reported_as_missing() {
     use std::os::unix::ffi::OsStrExt;
     let repo = single_file_repo();
@@ -2791,7 +2794,6 @@ fn a_malformed_api_key_is_not_reported_as_missing() {
 /// `insecure_tls: false`. The finding understated it: verification is not left
 /// on, it is turned off without the record saying so.
 #[tokio::test]
-#[ignore = "errwise finding: ERRWISE_INSECURE_TLS=yes disables verification but is recorded as false"]
 async fn a_rejected_insecure_tls_spelling_cannot_switch_verification_off_silently() {
     let server = tls_server::TlsServer::start_bodies(vec![read_body(), submission_body()]).await;
     let repo = single_file_repo();
@@ -2827,7 +2829,6 @@ async fn a_rejected_insecure_tls_spelling_cannot_switch_verification_off_silentl
 /// src/review.rs:1706. A counter-check with no verdict makes the run exit 2,
 /// but `run.json` and `progress.json` say "ok" and no `error.json` is written.
 #[test]
-#[ignore = "errwise finding: a failed counter-check leaves the run status ok"]
 fn a_failed_counter_check_is_visible_in_the_artefacts() {
     let (url, _requests, _handle) = mock_server_with_statuses(vec![
         (200, read_body()),
@@ -2855,7 +2856,6 @@ fn a_failed_counter_check_is_visible_in_the_artefacts() {
 /// src/review.rs:908. The stale-artefact cleanup removes top-level files only;
 /// a `units/` directory from an earlier, larger run survives into this one.
 #[test]
-#[ignore = "errwise finding: stale unit directories survive a rerun into the same output"]
 fn a_rerun_does_not_keep_stale_unit_directories() {
     let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
     let repo = single_file_repo();
@@ -2948,7 +2948,6 @@ fn partial_run(output: &std::path::Path) -> (std::process::Output, usize) {
 /// src/review.rs:934. The top-level `error.json` of a partial run drops the
 /// failed unit's structured provider error (kind, HTTP status) and attempts.
 #[test]
-#[ignore = "errwise finding: a partial run's error.json loses the provider error"]
 fn a_partial_run_keeps_the_provider_error_of_its_failed_unit() {
     let output_dir = tempfile::tempdir().unwrap();
     let (output, _) = partial_run(output_dir.path());
@@ -2965,7 +2964,6 @@ fn a_partial_run_keeps_the_provider_error_of_its_failed_unit() {
 /// src/review.rs:1201. The usage of a failed unit is dropped from `run.json`,
 /// so calls that were made (and billed) disappear from the run's accounting.
 #[test]
-#[ignore = "errwise finding: a failed unit's usage is missing from run.json"]
 fn a_partial_run_accounts_for_the_calls_of_its_failed_unit() {
     let output_dir = tempfile::tempdir().unwrap();
     let (output, served) = partial_run(output_dir.path());
@@ -2990,7 +2988,6 @@ fn a_partial_run_accounts_for_the_calls_of_its_failed_unit() {
 /// result files; when writing a result then fails, `run_with` keeps the old
 /// `error.json`, so the error that aborted the run is missing from it.
 #[test]
-#[ignore = "errwise finding: error.json keeps the partial message when the run then aborts"]
 fn the_error_that_aborted_the_run_is_in_error_json() {
     let output_dir = tempfile::tempdir().unwrap();
     // A directory where `findings.json` goes: the cleanup removes only files,
@@ -3012,7 +3009,6 @@ fn the_error_that_aborted_the_run_is_in_error_json() {
 /// tree, but the revision fingerprint covers only the changed files: two runs
 /// that read different context share one `repo_tree`, and so one cache key.
 #[test]
-#[ignore = "errwise finding: the revision ignores dirty context files in diff mode"]
 fn a_changed_context_file_changes_the_revision() {
     let (url, _requests, _handle) = mock_server(vec![
         read_body(),
@@ -3106,7 +3102,6 @@ fn a_changed_context_file_changes_the_revision() {
 /// src/review/agent.rs:229. A submission refused by the "read first" gate is
 /// not recorded, so the failure says the model never called the tool.
 #[test]
-#[ignore = "errwise finding: a gate refusal is reported as 'never called submit_findings'"]
 fn a_gate_refusal_is_not_reported_as_a_missing_submission() {
     let (url, _requests, _handle) = mock_server(vec![submission_body(), text_body("I am done.")]);
     let repo = single_file_repo();
@@ -3129,7 +3124,6 @@ fn a_gate_refusal_is_not_reported_as_a_missing_submission() {
 /// its outcome: a read of a file that does not exist lets an empty submission
 /// through, with no source read at all.
 #[test]
-#[ignore = "errwise finding: a failed read opens the submission gate"]
 fn a_failed_read_does_not_open_the_submission_gate() {
     let missing = tool_call_round(
         "read",
@@ -3156,7 +3150,6 @@ fn a_failed_read_does_not_open_the_submission_gate() {
 /// loop error, so a transport failure is reported as "never submitted findings
 /// that validate" and the HTTP error is lost.
 #[test]
-#[ignore = "errwise finding: a loop error is masked by an earlier validation refusal"]
 fn a_transport_failure_after_a_refusal_is_reported_as_such() {
     let bad_quote = tool_call_round(
         "submit_findings",
@@ -3201,7 +3194,6 @@ fn a_transport_failure_after_a_refusal_is_reported_as_such() {
 /// src/validate.rs:175. A read error, a missing file and invalid UTF-8 all
 /// collapse into "does not exist or is not readable".
 #[test]
-#[ignore = "errwise finding: a non-UTF-8 evidence file is reported as missing"]
 fn a_non_utf8_evidence_file_is_not_reported_as_missing() {
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -3250,7 +3242,6 @@ fn a_non_utf8_evidence_file_is_not_reported_as_missing() {
 /// (here: a 2 GB address-space limit) instead of being refused at the cap.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "errwise finding: the prompt extension is read whole before the cap is checked"]
 fn an_endless_prompt_extension_is_refused_at_the_cap() {
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();

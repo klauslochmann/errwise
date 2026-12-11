@@ -201,7 +201,8 @@ errwise health --provider openrouter --model deepseek/deepseek-v4.1-flash
 ```
 
 The API key is reported by variable name, length and a truncated SHA-256 — never by value. Exit `0`
-when the probe answered, `2` otherwise.
+when the probe answered, `2` otherwise. `--timeout` (default 60 s) bounds the whole probe. The probe
+is one call: it does not retry unless `THEGAN_RETRIES` is set.
 
 ## The rule file
 
@@ -303,8 +304,10 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
   that would gate, `--refute off` skips it.
 - It can only ever **remove** a block. A `refuted` finding becomes a likely false positive; an
   `unsure` finding is reported and does not gate. A counter-check that ends without a validated
-  verdict (a provider error, no submission, a rejected answer) is a technical failure: it counts
-  under `refutation.errors` in `run.json`, and the run exits `2`.
+  verdict (a provider error, no submission, a rejected answer) is a technical failure, not a
+  verdict: the finding's refutation is recorded as `error` and the finding **keeps its block**, so a
+  provider outage cannot open the gate. It counts under `refutation.errors` in `run.json`, the run's
+  `status` is `partial`, `error.json` says why, and the run exits `2`.
 
 Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
 (default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).
@@ -377,7 +380,7 @@ digest with the built-in run of the same scope.
 | `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | the credential |
 | `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_OPENAI`, `ERRWISE_ENDPOINT_OPENROUTER` | override the endpoint |
 | `ERRWISE_HEADERS`, `…_OPENAI`, `…_OPENROUTER` | extra headers (`Name: value; …`) |
-| `ERRWISE_INSECURE_TLS` | `1`/`true`/`on` to skip certificate verification (recorded as weaker evidence) |
+| `ERRWISE_INSECURE_TLS` | `1`/`true`/`on` to skip certificate verification (recorded as weaker evidence); `0`/`false`/`off` or unset to keep it. Any other value is refused before the first request |
 | `ERRWISE_REASONING_EFFORT` / `ERRWISE_REASONING_EFFORT_OPENROUTER` | reasoning effort, provider-specific |
 | `ERRWISE_DEBUG_DIR` | dump every request and response for debugging |
 

@@ -66,7 +66,8 @@ A finding one run saw is reported as a hint and does not block. With `--runs 1` 
 **Refutation.** A bounded agentic pass reads the caller, the configuration and the surrounding code
 and returns `refuted`, `stands` or `unsure`. Only `stands` keeps a block; `refuted` and `unsure`
 remove it. The pass never adds a block. Its verdict is the model's: the quotes it gives are recorded,
-not verified. By default (`--refute all`) up to 50 findings per review are checked, the ones that
+not verified. A check that returns no verdict at all (a provider error, an exhausted budget) removes
+nothing: the finding keeps its block and the run exits `2`. By default (`--refute all`) up to 50 findings per review are checked, the ones that
 would block first; any beyond that keep their decision unchecked, and stderr says so.
 
 **Rules.** Blocking is the default. A finding blocks unless the rule it names is marked `advisory`.
