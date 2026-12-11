@@ -354,18 +354,37 @@ struct ExplorationArgs {
 #[derive(Debug, Args)]
 struct CurateArgs {
     /// The rule file to revise. Omitted starts an empty one.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "resume")]
     rules: Option<PathBuf>,
     /// Exploration or findings files to learn from. Repeatable.
-    #[arg(long = "from", value_name = "FILE", required = true)]
+    #[arg(
+        long = "from",
+        value_name = "FILE",
+        required_unless_present = "resume",
+        conflicts_with = "resume"
+    )]
     sources: Vec<PathBuf>,
     /// Scope the curated rule file is written for.
     #[arg(long, value_enum, default_value_t = ReviewScope::ErrorHandling)]
     scope: ReviewScope,
     /// Where the candidate rule file is written. Defaults to `<rules>.next.yaml`,
     /// or `<scope>.rules.next.yaml` when there is no rule file yet.
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "resume")]
     out: Option<PathBuf>,
+    /// Continue a curation session: apply the answers given in it, and write
+    /// the candidate once no question is left open. The material, rule file,
+    /// scope and candidate path are the session's.
+    #[arg(long, value_name = "SESSION")]
+    resume: Option<PathBuf>,
+    /// Where a curation with open questions writes its session. Defaults to
+    /// the candidate path with `.session.yaml`; on `--resume`, the session
+    /// resumed.
+    #[arg(long, value_name = "FILE")]
+    session: Option<PathBuf>,
+    /// Ask nothing: write the candidate in one go, as a run without a person
+    /// to answer (CI) needs.
+    #[arg(long)]
+    no_questions: bool,
     /// Accept the candidate in place: replace the rule file with it. Without
     /// this the candidate is written but the rule file is left alone.
     #[arg(long)]
@@ -570,6 +589,337 @@ fn unit_plan(common: &ReviewCommon) -> errwise::units::UnitPlan {
         },
         parallel: common.unit_parallel,
     }
+}
+
+/// `errwise curate`: a fresh curation, or the resumption of a session.
+async fn curate(args: CurateArgs) -> Result<i32> {
+    use errwise::curate::session::{self, Session};
+
+    let mut resumed = match &args.resume {
+        Some(path) => Some(Session::read(path)?),
+        None => None,
+    };
+    let (sources, rules_path, scope, candidate) = match &resumed {
+        Some(session) => (
+            session.inputs.sources.clone(),
+            session.inputs.rules.clone(),
+            <ReviewScope as clap::ValueEnum>::from_str(&session.inputs.scope, false)
+                .map_err(|error| anyhow::anyhow!("session scope: {error}"))?,
+            session.inputs.out.clone(),
+        ),
+        None => {
+            let candidate = args.out.clone().unwrap_or_else(|| match &args.rules {
+                Some(path) => path.with_extension("next.yaml"),
+                None => PathBuf::from(format!("{}.rules.next.yaml", args.scope.as_str())),
+            });
+            (
+                args.sources.clone(),
+                args.rules.clone(),
+                args.scope,
+                candidate,
+            )
+        }
+    };
+    let session_path = args
+        .session
+        .clone()
+        .or_else(|| args.resume.clone())
+        .unwrap_or_else(|| candidate.with_extension("session.yaml"));
+    // Checked before anything is paid for: `--write` replaces a rule file, and
+    // without one there is none to replace.
+    if args.write && rules_path.is_none() {
+        anyhow::bail!("--write needs --rules: there is no rule file to replace");
+    }
+
+    let existing = errwise::curate::load_or_start(rules_path.as_deref(), scope)?;
+    let loaded = errwise::curate::load_observations(&sources)?;
+    let loaded_count = loaded.len();
+    let merged = errwise::curate::merge_duplicates(loaded);
+    // The cheap check the curation job runs first: no material, no call.
+    if merged.is_empty() {
+        println!(
+            "errwise: nothing to curate — the {} material file(s) carry no observation",
+            sources.len()
+        );
+        return Ok(EXIT_OK);
+    }
+    let inputs = session::Inputs {
+        sources: sources.clone(),
+        rules: rules_path.clone(),
+        scope: scope.as_str().to_string(),
+        out: candidate.clone(),
+        material_sha256: errwise::hash::sha256_hex(serde_json::to_string(&merged)?.as_bytes()),
+        rules_sha256: errwise::hash::sha256_hex(
+            serde_yaml::to_string(&existing)
+                .context("render the current rule file")?
+                .as_bytes(),
+        ),
+    };
+    if let Some(session) = &resumed {
+        if session.inputs.material_sha256 != inputs.material_sha256 {
+            anyhow::bail!(
+                "the material of {} changed since the session started; start a new curation",
+                session_path.display()
+            );
+        }
+        if session.inputs.rules_sha256 != inputs.rules_sha256 {
+            anyhow::bail!(
+                "the rule file of {} changed since the session started; start a new curation",
+                session_path.display()
+            );
+        }
+    }
+    if resumed.is_none() && merged.len() < loaded_count {
+        println!(
+            "errwise: {loaded_count} observation(s), {} after merging the same report from \
+             different material files",
+            merged.len()
+        );
+    }
+    let plan = errwise::curate::parallel::plan(&merged, args.max_material_bytes);
+    if plan.batches.is_empty() {
+        anyhow::bail!(
+            "every one of the {} observation(s) alone exceeds --max-material-bytes {}",
+            merged.len(),
+            args.max_material_bytes
+        );
+    }
+    if plan.omitted > 0 && resumed.is_none() {
+        eprintln!(
+            "errwise: {} observation(s) left out: each alone exceeds --max-material-bytes",
+            plan.omitted
+        );
+    }
+    let observations: std::collections::BTreeMap<_, _> = plan
+        .observations()
+        .map(|observation| (observation.key.clone(), observation.clone()))
+        .collect();
+
+    // A resume calls the model again only when an answer asks for a rewrite.
+    let new_decisions = match resumed.as_mut() {
+        Some(session) => session.record_answers(),
+        None => Vec::new(),
+    };
+    let decisions: Vec<session::Decision> = resumed
+        .as_ref()
+        .map(|session| session.decisions.clone())
+        .unwrap_or_default();
+    let revise = new_decisions
+        .iter()
+        .any(|decision| decision.effect == session::Effect::Revise);
+    let ask = !args.no_questions;
+
+    let mut usage = Vec::new();
+    let (proposals, unmentioned, open_questions) = match resumed.as_ref() {
+        Some(session) if !revise => {
+            if !new_decisions.is_empty() {
+                println!(
+                    "errwise: {} answer(s) applied, no model call needed",
+                    new_decisions.len()
+                );
+            }
+            let open = if ask {
+                session.questions.clone()
+            } else {
+                Vec::new()
+            };
+            (session.proposals.clone(), session.unmentioned, open)
+        }
+        _ => {
+            let sampling = errwise::providers::sampling_from_env(
+                args.provider,
+                args.temperature,
+                args.provider_slug.clone(),
+                args.no_reasoning,
+            )?;
+            let provider = errwise::providers::make_provider(
+                args.provider,
+                args.model.clone(),
+                sampling.clone(),
+            )?;
+            let map_provider = match &args.map_model {
+                Some(model) => Some(errwise::providers::make_provider(
+                    args.provider,
+                    model.clone(),
+                    sampling,
+                )?),
+                None => None,
+            };
+            if plan.batches.len() > 1 {
+                println!(
+                    "errwise: {} observation(s) in {} batches, {} at a time; batches on {}, \
+                     merge on {}",
+                    plan.observations().count(),
+                    plan.batches.len(),
+                    args.jobs.max(1),
+                    args.map_model.as_deref().unwrap_or(&args.model),
+                    args.model
+                );
+            }
+            if revise {
+                println!(
+                    "errwise: {} answer(s) ask for a rewrite; curating again with every decision",
+                    new_decisions
+                        .iter()
+                        .filter(|decision| decision.effect == session::Effect::Revise)
+                        .count()
+                );
+            }
+            let final_note = format!(
+                "{}{}",
+                if ask {
+                    session::ASK_GUIDE
+                } else {
+                    session::NO_ASK_GUIDE
+                },
+                session::decisions_prompt(&decisions)
+            );
+            let proposal = errwise::curate::pipeline::propose(errwise::curate::pipeline::Request {
+                existing: &existing,
+                plan: &plan,
+                sources: &sources,
+                provider: &provider,
+                map_provider: map_provider.as_ref().unwrap_or(&provider),
+                options: &errwise::curate::parallel::Options {
+                    jobs: args.jobs,
+                    cache_dir: Some(args.cache_dir.clone()),
+                },
+                final_note: &final_note,
+            })
+            .await?;
+            if let Some(batched) = &proposal.batched {
+                println!(
+                    "errwise: {} candidate rule(s) from {} batches, {} call(s) from the cache",
+                    batched.candidates,
+                    plan.batches.len(),
+                    batched.cache_hits
+                );
+            }
+            usage = proposal.usage;
+            let rules = proposal.submission.rules;
+            let open = if ask {
+                // Questions left open from before a rewrite are not carried
+                // over: they were about rules that were rewritten, and the
+                // model asks again what still needs an answer.
+                let first = resumed.as_ref().map_or(1, Session::next_question_number);
+                let (mut questions, warnings) = session::questions_for(
+                    proposal.submission.questions,
+                    &rules,
+                    &observations,
+                    &decisions,
+                    first,
+                );
+                if let Some(session) = &resumed {
+                    session::carry_ids(&mut questions, &session.questions);
+                }
+                for warning in warnings {
+                    eprintln!("errwise: {warning}");
+                }
+                questions
+            } else {
+                Vec::new()
+            };
+            (rules, proposal.unmentioned, open)
+        }
+    };
+
+    // Checked whatever comes next: a session should never hold proposals
+    // that could not become a rule file.
+    let (decided, options) = session::apply_decisions(proposals.clone(), &decisions, unmentioned);
+    let curation = errwise::curate::Curation::apply_with(
+        errwise::curate::Submission {
+            rules: decided,
+            questions: Vec::new(),
+        },
+        &existing,
+        &observations,
+        &options,
+    )?;
+
+    if !open_questions.is_empty() {
+        let session = Session {
+            kind: session::KIND.into(),
+            version: session::VERSION,
+            inputs,
+            unmentioned,
+            proposals,
+            decisions,
+            questions: open_questions,
+        };
+        session.write(&session_path)?;
+        println!(
+            "errwise: {} rule(s) proposed, {} question(s) open — {}",
+            curation.file.rules.len(),
+            session.questions.len(),
+            session_path.display()
+        );
+        for question in &session.questions {
+            println!("errwise:   {} {}", question.id, question.question);
+            for option in &question.options {
+                println!("errwise:       {}) {}", option.key, option.label);
+            }
+        }
+        if !usage.is_empty() {
+            println!("errwise: curation {}", usage_summary(&usage));
+        }
+        println!(
+            "errwise: answer them in the session file, then run `errwise curate --resume {}`",
+            session_path.display()
+        );
+        return Ok(EXIT_OK);
+    }
+
+    let text = curation.render(&sources)?;
+    std::fs::write(&candidate, &text).with_context(|| format!("write {}", candidate.display()))?;
+    if let Some(mut done) = resumed.take() {
+        // The session is done; it stays as the record of what was decided.
+        done.questions.clear();
+        done.write(&session_path)?;
+    }
+
+    println!(
+        "errwise: curated {} rule(s) from {} observation(s) — {}",
+        curation.file.rules.len(),
+        curation.report.observations_used,
+        candidate.display()
+    );
+    println!(
+        "errwise: added {} · updated {} · kept {} · retired {} · corrected {} · dropped {}",
+        curation.report.added.len(),
+        curation.report.updated.len(),
+        curation.report.kept.len(),
+        curation.report.retired.len(),
+        curation.report.corrected.len(),
+        curation.report.dropped.len()
+    );
+    for correction in curation
+        .report
+        .corrected
+        .iter()
+        .chain(&curation.report.dropped)
+    {
+        println!(
+            "errwise:   {} {} — {}",
+            correction.kind, correction.rule_id, correction.detail
+        );
+    }
+    if !usage.is_empty() {
+        println!("errwise: curation {}", usage_summary(&usage));
+    }
+    if args.write {
+        let Some(path) = &rules_path else {
+            // Refused before the model call; kept so this function stands alone.
+            anyhow::bail!("--write needs --rules: there is no rule file to replace");
+        };
+        // Replaced atomically: a copy that stops part-way would leave the
+        // accepted rule file truncated, and the gate without rules.
+        errwise::atomic::write(path, &text)
+            .with_context(|| format!("replace {}", path.display()))?;
+        println!("errwise: accepted — {} replaced", path.display());
+    } else {
+        println!("errwise: candidate written; review it and re-run with --write to accept it");
+    }
+    Ok(EXIT_OK)
 }
 
 #[tokio::main]
@@ -891,197 +1241,8 @@ async fn run(cli: Cli) -> Result<i32> {
             }
         }
 
-        Command::Curate(args) => {
-            // Checked before anything is paid for: `--write` replaces a rule
-            // file, and without `--rules` there is none to replace.
-            if args.write && args.rules.is_none() {
-                anyhow::bail!("--write needs --rules: there is no rule file to replace");
-            }
-            let existing = errwise::curate::load_or_start(args.rules.as_deref(), args.scope)?;
-            let loaded = errwise::curate::load_observations(&args.sources)?;
-            let loaded_count = loaded.len();
-            let merged = errwise::curate::merge_duplicates(loaded);
-            // The cheap check the curation job runs first: no material, no call.
-            if merged.is_empty() {
-                println!(
-                    "errwise: nothing to curate — the {} material file(s) carry no observation",
-                    args.sources.len()
-                );
-                return Ok(EXIT_OK);
-            }
-            if merged.len() < loaded_count {
-                println!(
-                    "errwise: {loaded_count} observation(s), {} after merging the same report \
-                     from different material files",
-                    merged.len()
-                );
-            }
-            let plan = errwise::curate::parallel::plan(&merged, args.max_material_bytes);
-            if plan.batches.is_empty() {
-                anyhow::bail!(
-                    "every one of the {} observation(s) alone exceeds --max-material-bytes {}",
-                    merged.len(),
-                    args.max_material_bytes
-                );
-            }
-            if plan.omitted > 0 {
-                eprintln!(
-                    "errwise: {} observation(s) left out: each alone exceeds --max-material-bytes",
-                    plan.omitted
-                );
-            }
+        Command::Curate(args) => curate(args).await,
 
-            let sampling = errwise::providers::sampling_from_env(
-                args.provider,
-                args.temperature,
-                args.provider_slug.clone(),
-                args.no_reasoning,
-            )?;
-            let provider = errwise::providers::make_provider(
-                args.provider,
-                args.model.clone(),
-                sampling.clone(),
-            )?;
-
-            let (submission, unmentioned, usage) = if plan.batches.len() == 1 {
-                // Everything fits one call: the whole rule set is rewritten at
-                // once, as it always was.
-                let material = errwise::curate::Material {
-                    observations: plan.batches[0].clone(),
-                    omitted: plan.omitted,
-                };
-                let contract = errwise::providers::curation_contract()?;
-                let prompt = errwise::curate::prompt(&existing, &material, &args.sources)?;
-                let (payload, usage) = errwise::review::one_shot(
-                    &provider,
-                    contract.system_prompt,
-                    &prompt,
-                    contract.tool_name,
-                    contract.description,
-                    contract.parameters,
-                    // One round, and one more for a refused submission.
-                    2,
-                )
-                .await?;
-                let submission: errwise::curate::Submission =
-                    serde_json::from_value(payload.clone()).with_context(|| {
-                        format!(
-                            "curation submission is not a rule set: {}",
-                            serde_json::to_string(&payload)
-                                .unwrap_or_default()
-                                .chars()
-                                .take(400)
-                                .collect::<String>()
-                        )
-                    })?;
-                (submission, errwise::curate::Unmentioned::Retire, usage)
-            } else {
-                let map_provider = match &args.map_model {
-                    Some(model) => Some(errwise::providers::make_provider(
-                        args.provider,
-                        model.clone(),
-                        sampling,
-                    )?),
-                    None => None,
-                };
-                println!(
-                    "errwise: {} observation(s) in {} batches, {} at a time; batches on {}, \
-                     merge on {}",
-                    plan.observations().count(),
-                    plan.batches.len(),
-                    args.jobs.max(1),
-                    args.map_model.as_deref().unwrap_or(&args.model),
-                    args.model
-                );
-                let outcome = errwise::curate::parallel::curate(
-                    &existing,
-                    &plan,
-                    map_provider.as_ref().unwrap_or(&provider),
-                    &provider,
-                    &errwise::curate::parallel::Options {
-                        jobs: args.jobs,
-                        cache_dir: Some(args.cache_dir.clone()),
-                    },
-                )
-                .await?;
-                println!(
-                    "errwise: {} candidate rule(s) from {} batches, {} call(s) from the cache",
-                    outcome.candidates,
-                    plan.batches.len(),
-                    outcome.cache_hits
-                );
-                (
-                    outcome.submission,
-                    errwise::curate::Unmentioned::Keep,
-                    outcome.usage,
-                )
-            };
-
-            let observations: std::collections::BTreeMap<_, _> = plan
-                .observations()
-                .map(|observation| (observation.key.clone(), observation.clone()))
-                .collect();
-            let curation = errwise::curate::Curation::apply_with(
-                submission,
-                &existing,
-                &observations,
-                unmentioned,
-            )?;
-            let text = curation.render(&args.sources)?;
-
-            let candidate = args.out.clone().unwrap_or_else(|| match &args.rules {
-                Some(path) => path.with_extension("next.yaml"),
-                None => PathBuf::from(format!("{}.rules.next.yaml", args.scope.as_str())),
-            });
-            std::fs::write(&candidate, &text)
-                .with_context(|| format!("write {}", candidate.display()))?;
-
-            println!(
-                "errwise: curated {} rule(s) from {} observation(s) — {}",
-                curation.file.rules.len(),
-                curation.report.observations_used,
-                candidate.display()
-            );
-            println!(
-                "errwise: added {} · updated {} · kept {} · retired {} · corrected {} · dropped {}",
-                curation.report.added.len(),
-                curation.report.updated.len(),
-                curation.report.kept.len(),
-                curation.report.retired.len(),
-                curation.report.corrected.len(),
-                curation.report.dropped.len()
-            );
-            for correction in curation
-                .report
-                .corrected
-                .iter()
-                .chain(&curation.report.dropped)
-            {
-                println!(
-                    "errwise:   {} {} — {}",
-                    correction.kind, correction.rule_id, correction.detail
-                );
-            }
-            if !usage.is_empty() {
-                println!("errwise: curation {}", usage_summary(&usage));
-            }
-            if args.write {
-                let Some(path) = &args.rules else {
-                    // Refused before the model call; kept so this arm stands alone.
-                    anyhow::bail!("--write needs --rules: there is no rule file to replace");
-                };
-                // Replaced atomically: a copy that stops part-way would leave
-                // the accepted rule file truncated, and the gate without rules.
-                errwise::atomic::write(path, &text)
-                    .with_context(|| format!("replace {}", path.display()))?;
-                println!("errwise: accepted — {} replaced", path.display());
-            } else {
-                println!(
-                    "errwise: candidate written; review it and re-run with --write to accept it"
-                );
-            }
-            Ok(EXIT_OK)
-        }
         Command::Validate(args) => {
             let text = std::fs::read_to_string(&args.input)
                 .with_context(|| format!("read {}", args.input.display()))?;

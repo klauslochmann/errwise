@@ -25,6 +25,9 @@ pub const CURATION_SCHEMA: &str = include_str!("../../schemas/rules.schema.json"
 /// The schema the reduce step of a batched curation submits against: rules
 /// that cite candidate rules, never observations.
 pub const CURATION_REDUCE_SCHEMA: &str = include_str!("../../schemas/curation-reduce.schema.json");
+/// The `questions` property of a call that writes the final rule set.
+pub const CURATION_QUESTIONS_SCHEMA: &str =
+    include_str!("../../schemas/curation-questions.schema.json");
 /// The third, independent model contract: the adversarial counter-check of a
 /// blocking finding. Kept in its own tool so a refutation call can never submit
 /// a finding or a severity.
@@ -571,15 +574,51 @@ pub fn curation_contract() -> Result<ToolContract> {
 
 /// The reduce step of a batched curation: merge the candidate rules of every
 /// batch into the rule set. It cites candidates, so it can only merge what a
-/// batch learned, never invent a citation.
+/// batch learned, never invent a citation. It writes the final rule set, so it
+/// may ask the user.
 pub fn curation_reduce_contract() -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: crate::curate::SYSTEM_PROMPT,
         tool_name: crate::curate::parallel::REDUCE_TOOL_NAME,
-        description: "Submit the merged rule set. Cite the candidate rules each rule merges. \
-                      Never invent a candidate, never assign severity.",
-        parameters: schema_parameters(CURATION_REDUCE_SCHEMA)?,
+        description: "Submit the merged rule set and your questions for the user. Cite the \
+                      candidate rules each rule merges. Never invent a candidate, never assign \
+                      severity.",
+        parameters: with_questions(schema_parameters(CURATION_REDUCE_SCHEMA)?)?,
     })
+}
+
+/// A single curation call that writes the final rule set, and may ask the user.
+/// The batch calls of a batched curation use [`curation_contract`], which has
+/// no questions: a batch sees too little to know what to ask.
+pub fn curation_final_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        description: "Submit the curated rule set and your questions for the user. Cite the \
+                      observations each rule was learned from. Never invent an observation, \
+                      never assign severity.",
+        parameters: with_questions(schema_parameters(CURATION_SCHEMA)?)?,
+        ..curation_contract()?
+    })
+}
+
+/// Add the required `questions` property to a curation schema.
+fn with_questions(mut schema: Value) -> Result<Value> {
+    let questions: Value = serde_json::from_str(CURATION_QUESTIONS_SCHEMA)?;
+    let Some(object) = schema.as_object_mut() else {
+        bail!("a curation schema is not an object");
+    };
+    object
+        .entry("properties")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("curation schema properties are not an object"))?
+        .insert("questions".into(), questions);
+    object
+        .entry("required")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("curation schema `required` is not an array"))?
+        .push(json!("questions"));
+    Ok(schema)
 }
 
 pub fn dedup_contract() -> Result<ToolContract> {
@@ -1934,6 +1973,7 @@ mod reliability_schema_tests {
                 dedup_contract().unwrap(),
                 curation_contract().unwrap(),
                 curation_reduce_contract().unwrap(),
+                curation_final_contract().unwrap(),
             ] {
                 check_strict_object(contract.tool_name, &contract.parameters, "parameters");
                 checked += 1;

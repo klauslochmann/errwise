@@ -1,0 +1,31 @@
+{
+  "type": "array",
+  "description": "Questions for the user, where the code does not settle a point. Empty when there is nothing to ask.",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["rule_id", "kind", "question", "options"],
+    "properties": {
+      "rule_id": { "type": ["string", "null"], "description": "The id of the submitted rule the question is about, or null." },
+      "kind": { "type": "string", "enum": ["intent", "severity", "scope", "conflict"] },
+      "question": { "type": "string", "description": "One question, answerable without reading the material." },
+      "options": {
+        "type": "array",
+        "description": "Two to four answers.",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["label", "effect"],
+          "properties": {
+            "label": { "type": "string" },
+            "effect": {
+              "type": "string",
+              "enum": ["accept", "blocking", "advisory", "drop", "revise"],
+              "description": "What the answer does to the rule: keep it as submitted, make it blocking or advisory, drop it, or have it rewritten with the answer."
+            }
+          }
+        }
+      }
+    }
+  }
+}

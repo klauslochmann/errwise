@@ -136,6 +136,31 @@ into one observation that records how often it recurred. When the material fits 
 Every accepted call is cached in `--cache-dir` (`.errwise/curate-cache`), so a rerun after a
 failed batch pays only for that batch.
 
+**Questions.** The call that writes the final rule set may ask the user where the code does not
+settle a point (is a pattern intended, would the project ship it, how far does a rule reach, which
+of two conflicting observations is right). errwise itself asks about every rule that rests on a
+single report: a practice, or a one-off bug? With questions open, no candidate is written. The
+proposals and questions go to a session file (`<candidate>.session.yaml`, or `--session`):
+
+```yaml
+questions:
+- id: q1
+  rule_id: atomic-artifact-replacement
+  question: What must the rule require?
+  options:
+  - {key: a, label: "Unique temp file + rename + fsync of the parent directory", effect: accept}
+  - {key: b, label: "Unique temp file + rename only", effect: revise}
+  answer: b        # the key of an option, or your own words
+```
+
+`errwise curate --resume <session>` applies the answers. An option with a fixed effect (`accept`,
+`blocking`, `advisory`, `drop`) is applied without a model call. An answer in your own words, or an
+option whose effect is `revise`, reruns the final call with every decision in its prompt; the batch
+calls are cached, so only that call is paid again. A rewrite can change the rules a great deal, and
+questions still open before it are replaced by the new round's. Once no question is open, the
+candidate is written. A resume refuses material or a rule file that changed since the session
+started. `--no-questions` asks nothing and writes the candidate in one go, for runs nobody answers.
+
 ```sh
 errwise curate --rules errwise-rules.next.yaml \
   --from .errwise/exploration/exploration.json \
