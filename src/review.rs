@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::baseline::{Baseline, BaselineDiff};
+use crate::imports::ImportGraph;
 use crate::model::{Finding, ReviewInput, ScoredReport};
 use crate::providers::{
     ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
@@ -1363,6 +1364,7 @@ impl<'a> Reviewer<'a> {
     async fn plan_units(
         &self,
         entries: &[FileEntry],
+        imports: &ImportGraph,
         options: &ReviewOptions,
         usage: &mut Vec<Value>,
     ) -> (Vec<Unit>, Vec<String>) {
@@ -1394,6 +1396,7 @@ impl<'a> Reviewer<'a> {
                 match crate::planner::plan_with_model(
                     self.provider,
                     entries,
+                    imports,
                     &options.units.pack,
                     usage,
                 )
@@ -1490,7 +1493,25 @@ impl<'a> Reviewer<'a> {
                     bytes: file.bytes.len(),
                 })
                 .collect();
-            let (units, dropped) = self.plan_units(&entries, options, &mut planner_usage).await;
+            // Only the model planner reads the import edges.
+            let imports = if options.units.mode == UnitMode::Plan {
+                let graph = ImportGraph::build(
+                    selected
+                        .iter()
+                        .map(|file| (file.path.as_str(), file.bytes.as_slice())),
+                );
+                eprintln!(
+                    "errwise: imports: {} edge(s) between {} file(s)",
+                    graph.edge_count(),
+                    selected.len()
+                );
+                graph
+            } else {
+                ImportGraph::default()
+            };
+            let (units, dropped) = self
+                .plan_units(&entries, &imports, options, &mut planner_usage)
+                .await;
             // A file the planner dropped is not reviewed, and the coverage has
             // to say so rather than count it as read.
             planner_dropped = dropped.len();
@@ -2400,12 +2421,15 @@ pub(crate) fn build_globs(patterns: &[String]) -> Result<GlobSet> {
 /// is reviewed in pieces.
 fn report_units(units: &[Unit], options: &ReviewOptions) {
     let files: usize = units.iter().map(|unit| unit.paths.len()).sum();
+    let cap = match options.units.pack.max_files_per_unit {
+        0 => String::new(),
+        cap => format!(", at most {cap} file(s) per unit"),
+    };
     eprintln!(
-        "errwise: units: {} unit(s) over {} file(s), budget {} bytes, at most {} file(s) per unit",
+        "errwise: units: {} unit(s) over {} file(s), budget {} bytes{cap}",
         units.len(),
         files,
         options.units.pack.max_unit_bytes,
-        options.units.pack.max_files_per_unit
     );
     let oversized: Vec<&str> = units
         .iter()
@@ -2750,7 +2774,9 @@ mod tests {
         let reviewer = Reviewer::new(&provider);
         let options = test_options(Path::new("/tmp"), Path::new("/tmp"));
         let files = vec![entry("a.rs", 60), entry("b.rs", 60)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
+        let (plan, dropped) = reviewer
+            .plan_units(&files, &ImportGraph::default(), &options, &mut Vec::new())
+            .await;
         assert_eq!(
             paths_of(&plan),
             vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
@@ -2769,7 +2795,9 @@ mod tests {
         options.units = UnitPlan::default();
         assert_eq!(options.units.mode, UnitMode::Plan);
         let files = vec![entry("a.rs", 10), entry("b.rs", 10)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
+        let (plan, dropped) = reviewer
+            .plan_units(&files, &ImportGraph::default(), &options, &mut Vec::new())
+            .await;
         assert_eq!(
             paths_of(&plan),
             vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
@@ -2792,7 +2820,9 @@ mod tests {
             ..UnitPlan::off()
         };
         let files = vec![entry("a.rs", 60), entry("b.rs", 60), entry("c.rs", 10)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
+        let (plan, dropped) = reviewer
+            .plan_units(&files, &ImportGraph::default(), &options, &mut Vec::new())
+            .await;
         assert!(dropped.is_empty());
         let plan = paths_of(&plan);
         assert_eq!(plan.len(), 2, "60 and 60+10 do not share a 100-byte unit");

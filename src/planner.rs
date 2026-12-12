@@ -24,6 +24,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::imports::{Hubs, ImportGraph};
 use crate::units::{plan as pack_files, FileEntry, Unit, UnitOptions};
 
 /// The system prompt of a planning call.
@@ -59,15 +60,49 @@ pub struct Planned {
     pub groups: usize,
 }
 
-/// The user message: the repository as a tree with a size per file.
+/// Most imports listed after one file; the rest is counted.
+const MAX_SHOWN_IMPORTS: usize = 10;
+
+/// The user message: the repository as a tree with a size per file, and after
+/// each file the files it imports.
 ///
-/// Deterministic and small — paths and sizes, never contents — and sorted by
-/// name at every level, so the same file list always renders the same text.
-pub fn input(files: &[FileEntry]) -> String {
+/// Deterministic and small — paths, sizes and import edges, never contents —
+/// and sorted by name at every level, so the same input always renders the
+/// same text. Edges to and from hubs are left out of the lines and named once
+/// at the top: a file everything imports says nothing about what belongs
+/// together.
+pub fn input(files: &[FileEntry], imports: &ImportGraph) -> String {
     let root = build_tree(files);
     let (count, bytes) = totals(&root);
-    let mut text = format!("Repository: {count} file(s), {bytes} bytes in total.\n\n");
-    render_into(&root, 0, &mut text);
+    let mut text = format!("Repository: {count} file(s), {bytes} bytes in total.\n");
+    let hubs = imports.hubs();
+    if !imports.is_empty() {
+        text.push_str(
+            "`→` lists the files a file imports, found by a heuristic: a hint, not a complete graph.\n",
+        );
+        if !hubs.imported_by_many.is_empty() {
+            text.push_str(&format!(
+                "Imported by many files, so not listed after them: {}\n",
+                hubs.imported_by_many
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !hubs.importing_many.is_empty() {
+            text.push_str(&format!(
+                "Importing many files, so their imports are not listed: {}\n",
+                hubs.importing_many
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    text.push('\n');
+    render_into(&root, 0, "", imports, &hubs, &mut text);
     text.trim_end().to_string()
 }
 
@@ -161,11 +196,12 @@ pub fn check(files: &[FileEntry], value: &Value) -> Vec<String> {
 pub async fn plan_with_model(
     provider: &dyn crate::providers::ReviewProvider,
     files: &[FileEntry],
+    imports: &ImportGraph,
     options: &UnitOptions,
     usage: &mut Vec<Value>,
 ) -> Result<Planned> {
     let contract = crate::providers::units_contract()?;
-    let input = input(files);
+    let input = input(files, imports);
     // The check outlives this frame, so it owns the file list.
     let known = files.to_vec();
     let payload = crate::review::one_shot_billed(
@@ -253,17 +289,50 @@ fn totals(node: &Node) -> (usize, usize) {
     }
 }
 
-fn render_into(node: &Node, depth: usize, out: &mut String) {
+fn render_into(
+    node: &Node,
+    depth: usize,
+    prefix: &str,
+    imports: &ImportGraph,
+    hubs: &Hubs,
+    out: &mut String,
+) {
     for (name, child) in &node.children {
         let indent = "  ".repeat(depth);
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         match child.size {
-            Some(bytes) => out.push_str(&format!("{indent}{name}  {bytes}\n")),
+            Some(bytes) => {
+                out.push_str(&format!("{indent}{name}  {bytes}"));
+                let shown: Vec<&String> = match imports.imports(&path) {
+                    Some(targets) if !hubs.importing_many.contains(&path) => targets
+                        .iter()
+                        .filter(|target| !hubs.imported_by_many.contains(*target))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !shown.is_empty() {
+                    let listed: Vec<&str> = shown
+                        .iter()
+                        .take(MAX_SHOWN_IMPORTS)
+                        .map(|target| target.as_str())
+                        .collect();
+                    out.push_str(&format!("  → {}", listed.join(", ")));
+                    if shown.len() > MAX_SHOWN_IMPORTS {
+                        out.push_str(&format!(" (+{} more)", shown.len() - MAX_SHOWN_IMPORTS));
+                    }
+                }
+                out.push('\n');
+            }
             None => {
                 let (files, bytes) = totals(child);
                 out.push_str(&format!(
                     "{indent}{name}/  ({files} file(s), {bytes} bytes)\n"
                 ));
-                render_into(child, depth + 1, out);
+                render_into(child, depth + 1, &path, imports, hubs, out);
             }
         }
     }
@@ -299,7 +368,7 @@ mod tests {
 
     #[test]
     fn the_input_is_a_tree_with_a_size_per_file() {
-        let text = input(&files());
+        let text = input(&files(), &ImportGraph::default());
         assert!(text.starts_with("Repository: 4 file(s), 9600 bytes in total."));
         assert!(text.contains("src/  (3 file(s), 600 bytes)"));
         assert!(text.contains("  agent/  (2 file(s), 500 bytes)"));
@@ -308,8 +377,50 @@ mod tests {
     }
 
     #[test]
+    fn the_input_lists_imports_and_names_hubs_once() {
+        let mut sources: Vec<(String, String)> = vec![
+            (
+                "pino.js".into(),
+                (0..5).map(|i| format!("require('./lib/f{i}')\n")).collect(),
+            ),
+            ("lib/symbols.js".into(), String::new()),
+            (
+                "lib/proto.js".into(),
+                "require('./f0')\nrequire('./symbols')".into(),
+            ),
+        ];
+        for i in 0..5 {
+            sources.push((format!("lib/f{i}.js"), "require('./symbols')".into()));
+        }
+        let graph = ImportGraph::build(sources.iter().map(|(p, t)| (p.as_str(), t.as_bytes())));
+        let entries: Vec<FileEntry> = sources
+            .iter()
+            .map(|(path, text)| file(path, text.len()))
+            .collect();
+        let text = input(&entries, &graph);
+        assert!(
+            text.contains("Imported by many files, so not listed after them: lib/symbols.js"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Importing many files, so their imports are not listed: pino.js"),
+            "{text}"
+        );
+        // The edge to the hub is gone, the edge between two ordinary files stays.
+        assert!(text.contains("proto.js  36  → lib/f0.js\n"), "{text}");
+        let pino = text
+            .lines()
+            .find(|line| line.starts_with("pino.js"))
+            .unwrap();
+        assert!(!pino.contains('→'), "{text}");
+    }
+
+    #[test]
     fn the_input_is_deterministic() {
-        assert_eq!(input(&files()), input(&files()));
+        assert_eq!(
+            input(&files(), &ImportGraph::default()),
+            input(&files(), &ImportGraph::default())
+        );
     }
 
     #[test]
