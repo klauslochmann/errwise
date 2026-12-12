@@ -398,6 +398,8 @@ impl ScoredReport {
 pub enum ProviderKind {
     Openai,
     Openrouter,
+    Anthropic,
+    Google,
 }
 
 impl ProviderKind {
@@ -405,6 +407,9 @@ impl ProviderKind {
         match self {
             Self::Openai => "https://api.openai.com/v1/chat/completions",
             Self::Openrouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Anthropic => "https://api.anthropic.com/v1/messages",
+            // Thegan appends `/<model>:streamGenerateContent` to this base.
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta/models",
         }
     }
 
@@ -412,6 +417,19 @@ impl ProviderKind {
         match self {
             Self::Openai => "OPENAI_API_KEY",
             Self::Openrouter => "OPENROUTER_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Google => "GEMINI_API_KEY",
+        }
+    }
+
+    /// Every variable the key may be read from, in order: the one
+    /// [`Self::api_key_env`] names first. Google's own tools use either name.
+    pub fn api_key_envs(self) -> &'static [&'static str] {
+        match self {
+            Self::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::Openai => &["OPENAI_API_KEY"],
+            Self::Openrouter => &["OPENROUTER_API_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY"],
         }
     }
 
@@ -421,6 +439,8 @@ impl ProviderKind {
         match self {
             Self::Openai => "ERRWISE_ENDPOINT_OPENAI",
             Self::Openrouter => "ERRWISE_ENDPOINT_OPENROUTER",
+            Self::Anthropic => "ERRWISE_ENDPOINT_ANTHROPIC",
+            Self::Google => "ERRWISE_ENDPOINT_GOOGLE",
         }
     }
 
@@ -430,6 +450,8 @@ impl ProviderKind {
         match self {
             Self::Openai => "ERRWISE_HEADERS_OPENAI",
             Self::Openrouter => "ERRWISE_HEADERS_OPENROUTER",
+            Self::Anthropic => "ERRWISE_HEADERS_ANTHROPIC",
+            Self::Google => "ERRWISE_HEADERS_GOOGLE",
         }
     }
 
@@ -437,6 +459,8 @@ impl ProviderKind {
         match self {
             Self::Openai => "openai",
             Self::Openrouter => "openrouter",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
         }
     }
 }

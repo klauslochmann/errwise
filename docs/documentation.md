@@ -440,16 +440,21 @@ digest with the built-in run of the same scope.
 
 ## Providers and environment
 
-`--provider openai|openrouter`, `--model <id>`, `--temperature` (omitted means the provider default),
-`--provider-slug` (pin an OpenRouter upstream), `--no-reasoning`.
+`--provider openai|openrouter|anthropic|google`, `--model <id>`, `--temperature` (omitted means the
+provider default), `--provider-slug` (pin an OpenRouter upstream), `--no-reasoning`.
+
+`anthropic` talks to the Anthropic Messages API and `google` to the Gemini API, each in its own wire
+format, for example `--provider anthropic --model claude-haiku-5-5` or `--provider google --model
+gemini-3.5-flash`. errwise cannot pass a reasoning setting to either: `--no-reasoning` and the
+`ERRWISE_REASONING_EFFORT*` variables are refused for them, and the model's own default applies.
 
 | Variable | Effect |
 | --- | --- |
-| `OPENAI_API_KEY` / `OPENROUTER_API_KEY` | the credential |
-| `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_OPENAI`, `ERRWISE_ENDPOINT_OPENROUTER` | override the endpoint |
-| `ERRWISE_HEADERS`, `…_OPENAI`, `…_OPENROUTER` | extra headers (`Name: value; …`) |
+| `OPENAI_API_KEY` / `OPENROUTER_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | the credential |
+| `ERRWISE_ENDPOINT`, `ERRWISE_ENDPOINT_OPENAI`, `…_OPENROUTER`, `…_ANTHROPIC`, `…_GOOGLE` | override the endpoint |
+| `ERRWISE_HEADERS`, `…_OPENAI`, `…_OPENROUTER`, `…_ANTHROPIC`, `…_GOOGLE` | extra headers (`Name: value; …`) |
 | `ERRWISE_INSECURE_TLS` | `1`/`true`/`on` to skip certificate verification (recorded as weaker evidence); `0`/`false`/`off` or unset to keep it. Any other value is refused before the first request |
-| `ERRWISE_REASONING_EFFORT` / `ERRWISE_REASONING_EFFORT_OPENROUTER` | reasoning effort, provider-specific |
+| `ERRWISE_REASONING_EFFORT` / `ERRWISE_REASONING_EFFORT_OPENROUTER` | reasoning effort for `openai` / `openrouter` |
 | `ERRWISE_DEBUG_DIR` | dump every request and response for debugging |
 | `ERRWISE_NO_ATTRIBUTION` | `1` to stop naming errwise to OpenRouter (see below) |
 

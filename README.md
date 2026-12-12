@@ -137,7 +137,7 @@ cost $8.61.
 ## Quick start
 
 ```sh
-export OPENROUTER_API_KEY=...            # or OPENAI_API_KEY
+export OPENROUTER_API_KEY=...   # or OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
 
 # 1. Explore: look at the code and record what was seen. Never gates.
 errwise exploration repo --repo . --include 'src/**' \
