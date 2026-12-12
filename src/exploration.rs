@@ -21,6 +21,7 @@ use crate::providers::ReviewProvider;
 use crate::review::multi::{DedupOptions, MultiRunReport};
 use crate::review::ReviewOutcome;
 use crate::review::{default_excludes, KernelOptions, MultiReviewer};
+use crate::usage::UsageTotals;
 
 /// Version of the `exploration.json` schema.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -53,6 +54,7 @@ pub struct ExploreOutcome {
     pub observations: usize,
     pub findings_total_across_runs: usize,
     pub merged_away: usize,
+    pub usage_total: UsageTotals,
 }
 
 /// Run an exploration: the N runs, the union of what they saw, and the artefact.
@@ -107,6 +109,7 @@ pub async fn run(
         observations: outcome.report.findings.len(),
         findings_total_across_runs: outcome.run.findings_total_across_runs,
         merged_away: outcome.run.dedup.merged_away,
+        usage_total: outcome.run.usage_total,
     })
 }
 
@@ -141,6 +144,9 @@ pub struct ExplorationDocument {
     pub repo: Option<RepoRef>,
     pub runs: Vec<RunRef>,
     pub observations: Vec<Observation>,
+    /// What the exploration's model calls consumed.
+    #[serde(default)]
+    pub usage_total: UsageTotals,
 }
 
 /// Which commit and tree the runs read, when the repository is a git work tree.
@@ -258,6 +264,7 @@ impl ExplorationDocument {
             }),
             runs: runs_seen,
             observations,
+            usage_total: run.usage_total.clone(),
         }
     }
 
@@ -380,6 +387,7 @@ mod tests {
     #[test]
     fn the_artefact_carries_no_verdict() {
         let document = ExplorationDocument {
+            usage_total: Default::default(),
             kind: KIND.to_string(),
             schema_version: SCHEMA_VERSION,
             started_at: "2026-12-08T18:45:33Z".into(),

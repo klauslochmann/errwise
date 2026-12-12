@@ -476,10 +476,27 @@ Written to `--output` (default `.errwise/`):
 | `findings.json` | the scored report: the gate decision, baseline status, agreement, refutation |
 | `findings.jsonl` | one flat finding per line (adds `runs_seen`, `runs_required`, `advisory`, `refuted`, `refutation_verdict`) |
 | `results.sarif` | SARIF 2.1.0 for code scanning |
-| `run.json` | status, model, sampling, scope, prompt/schema hashes, endpoint, `categories`, `agreement`, `refutation` |
+| `run.json` | status, model, sampling, scope, prompt/schema hashes, endpoint, `categories`, `agreement`, `refutation`, `usage_total` |
 | `refutation.jsonl`, `refute-cache.jsonl` | the counter-check progress and its cache |
 | `coverage.json` | reviewed and skipped files (repo mode) |
 | `units/unit-NNN/status.json`, `rounds.jsonl` | per-unit attempts and the live round log |
+
+## Tokens and cost
+
+Every command that reviews code ends with one line that sums all of its model calls: planner,
+review, deduplication and counter-check.
+
+```
+errwise: usage 7 call(s), 24023 tokens (21329 in, 2694 out), $0.00348
+```
+
+The same total is `usage_total` in `run.json`, `runs.json` (per run), `exploration.json`, `gym.json`
+and `error.json`, a footer in `review.md`, and `runs[0].properties.usage` in `results.sarif`.
+
+The cost is what the provider reports (OpenRouter does). For the others, set `THEGAN_PRICE_IN` and
+`THEGAN_PRICE_OUT` to the price in USD per million input and output tokens; the one pair applies to
+every model of the run, so it is off when `--refute-model` or `--dedup-model` name a model with
+another price. Without either, the line says `cost unknown`: Errwise keeps no price table.
 
 ## GitHub Action
 

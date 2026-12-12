@@ -17,6 +17,7 @@ use crate::providers::{
 use crate::scope::{PromptPhase, ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::units::{plan as pack_units, FileEntry, Unit, UnitMode, UnitPlan, UnitReach};
+use crate::usage::UsageTotals;
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 use crate::workspace::Workspace;
 
@@ -78,6 +79,36 @@ pub async fn one_shot_checked(
     check: impl Fn(&Value) -> Vec<String> + Send + Sync + 'static,
     max_steps: usize,
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>)> {
+    let mut usage = Vec::new();
+    let payload = one_shot_billed(
+        provider,
+        system_prompt,
+        user_prompt,
+        tool_name,
+        description,
+        parameters,
+        check,
+        max_steps,
+        &mut usage,
+    )
+    .await?;
+    Ok((payload, usage))
+}
+
+/// [`one_shot_checked`] with the usage handed out even when the call fails: a
+/// call that answered badly was still billed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn one_shot_billed(
+    provider: &dyn crate::providers::ReviewProvider,
+    system_prompt: &str,
+    user_prompt: &str,
+    tool_name: &'static str,
+    description: &str,
+    parameters: serde_json::Value,
+    check: impl Fn(&Value) -> Vec<String> + Send + Sync + 'static,
+    max_steps: usize,
+    usage: &mut Vec<serde_json::Value>,
+) -> Result<serde_json::Value> {
     let spec = json!({
         "type": "function",
         "function": {
@@ -113,6 +144,7 @@ pub async fn one_shot_checked(
     })
     .await
     .map_err(|error| anyhow::anyhow!(error))?;
+    usage.extend(turn.usage);
     let payload = turn.accepted.ok_or_else(|| {
         anyhow::anyhow!(
             "{}",
@@ -120,7 +152,7 @@ pub async fn one_shot_checked(
                 .unwrap_or_else(|| format!("the model never called {tool_name}"))
         )
     })?;
-    Ok((payload, turn.usage))
+    Ok(payload)
 }
 
 /// Model rounds per review when the caller does not ask for another cap.
@@ -289,6 +321,9 @@ pub struct RunReport {
     /// from before the counter-check existed.
     #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
+    /// Every model call of the run summed: planner, review and counter-check.
+    #[serde(default)]
+    pub usage_total: UsageTotals,
     /// SHA-256 over the canonical raw findings and
     /// scoring-relevant metadata. Identical inputs produce identical values.
     pub input_fingerprint: String,
@@ -574,6 +609,14 @@ impl std::fmt::Display for UnitFailure {
 
 impl std::error::Error for UnitFailure {}
 
+/// The usage a failed review had already paid for.
+pub(crate) fn billed_usage(error: &anyhow::Error) -> &[Value] {
+    error
+        .downcast_ref::<UnitFailure>()
+        .map(|failure| failure.usage.as_slice())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorReport {
     status: String,
@@ -587,6 +630,8 @@ struct ErrorReport {
     attempts: Vec<ModelAttempt>,
     findings: usize,
     duration_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_total: Option<UsageTotals>,
 }
 
 pub struct ReviewOutcome {
@@ -1021,6 +1066,7 @@ impl<'a> Reviewer<'a> {
                         .as_ref()
                         .map_or(0, |progress| progress.findings),
                     duration_ms: started.elapsed().as_millis(),
+                    usage_total: unit.map(|failure| UsageTotals::of(&failure.usage)),
                 };
                 if let Err(write_error) = write_json(&error_path, &report) {
                     eprintln!(
@@ -1261,6 +1307,7 @@ impl<'a> Reviewer<'a> {
                         attempts,
                         findings: raw.findings.len(),
                         duration_ms: started.elapsed().as_millis(),
+                        usage_total: Some(UsageTotals::of(&usage)),
                     };
                     write_json(&options.output_dir.join("error.json"), &error_report)?;
                     write_progress(
@@ -1317,6 +1364,7 @@ impl<'a> Reviewer<'a> {
         &self,
         entries: &[FileEntry],
         options: &ReviewOptions,
+        usage: &mut Vec<Value>,
     ) -> (Vec<Unit>, Vec<String>) {
         let packed = || -> Vec<Unit> {
             let units = pack_units(entries, &options.units.pack);
@@ -1343,8 +1391,13 @@ impl<'a> Reviewer<'a> {
                     report_units(&naive, options);
                     return (naive, Vec::new());
                 }
-                match crate::planner::plan_with_model(self.provider, entries, &options.units.pack)
-                    .await
+                match crate::planner::plan_with_model(
+                    self.provider,
+                    entries,
+                    &options.units.pack,
+                    usage,
+                )
+                .await
                 {
                     Ok(planned) => {
                         report_units(&planned.units, options);
@@ -1417,6 +1470,7 @@ impl<'a> Reviewer<'a> {
         let nothing_selected = selected.is_empty();
         // Files the unit planner left out. Coverage is incomplete if any are.
         let mut planner_dropped = 0usize;
+        let mut planner_usage: Vec<Value> = Vec::new();
         if nothing_selected {
             eprintln!(
                 "errwise: warning: no files matched the include and exclude filters; nothing to review"
@@ -1436,7 +1490,7 @@ impl<'a> Reviewer<'a> {
                     bytes: file.bytes.len(),
                 })
                 .collect();
-            let (units, dropped) = self.plan_units(&entries, options).await;
+            let (units, dropped) = self.plan_units(&entries, options, &mut planner_usage).await;
             // A file the planner dropped is not reviewed, and the coverage has
             // to say so rather than count it as read.
             planner_dropped = dropped.len();
@@ -1610,6 +1664,14 @@ impl<'a> Reviewer<'a> {
             merged.absorb(turn);
         }
         if completed_units == 0 && !failed_units.is_empty() {
+            // Nothing is written for this run, so the error is what carries the
+            // usage of all of its calls to the caller.
+            let mut billed = planner_usage.clone();
+            billed.append(&mut merged.usage);
+            eprintln!("errwise: usage {}", UsageTotals::of(&billed).line());
+            if let Some(failure) = failed_units[0].1.downcast_mut::<UnitFailure>() {
+                failure.usage = billed;
+            }
             // The first failure stays the error (its type is still there to
             // downcast); the others are named in its context so none is lost.
             let others = failed_units
@@ -1851,6 +1913,9 @@ impl<'a> Reviewer<'a> {
             repair_attempts,
             protocol_retries,
             warnings,
+            usage_total: UsageTotals::of(
+                planner_usage.iter().chain(&usage).chain(&refutation.usage),
+            ),
             usage,
             refutation,
             input_fingerprint,
@@ -1891,6 +1956,7 @@ impl<'a> Reviewer<'a> {
                     .unwrap_or_default(),
                 findings: raw.findings.len(),
                 duration_ms: started.elapsed().as_millis(),
+                usage_total: Some(run.usage_total.clone()),
             };
             write_json(&options.output_dir.join("error.json"), &error_report)?;
         }
@@ -2482,12 +2548,15 @@ fn write_run_report(
     write_findings_jsonl(&dir.join("findings.jsonl"), report, origins)?;
     std::fs::write(
         dir.join("review.md"),
-        crate::report::render_markdown(report, baseline_diff),
+        crate::report::with_usage(
+            crate::report::render_markdown(report, baseline_diff),
+            &run.usage_total,
+        ),
     )?;
     if options.artefacts.writes_sarif() {
         write_json(
             &dir.join("results.sarif"),
-            &crate::report::render_sarif(report),
+            &crate::report::sarif_with_usage(crate::report::render_sarif(report), &run.usage_total),
         )?;
     }
     write_json(&dir.join("run.json"), run)?;
@@ -2681,7 +2750,7 @@ mod tests {
         let reviewer = Reviewer::new(&provider);
         let options = test_options(Path::new("/tmp"), Path::new("/tmp"));
         let files = vec![entry("a.rs", 60), entry("b.rs", 60)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
         assert_eq!(
             paths_of(&plan),
             vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
@@ -2700,7 +2769,7 @@ mod tests {
         options.units = UnitPlan::default();
         assert_eq!(options.units.mode, UnitMode::Plan);
         let files = vec![entry("a.rs", 10), entry("b.rs", 10)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
         assert_eq!(
             paths_of(&plan),
             vec![vec!["a.rs".to_string(), "b.rs".to_string()]]
@@ -2723,7 +2792,7 @@ mod tests {
             ..UnitPlan::off()
         };
         let files = vec![entry("a.rs", 60), entry("b.rs", 60), entry("c.rs", 10)];
-        let (plan, dropped) = reviewer.plan_units(&files, &options).await;
+        let (plan, dropped) = reviewer.plan_units(&files, &options, &mut Vec::new()).await;
         assert!(dropped.is_empty());
         let plan = paths_of(&plan);
         assert_eq!(plan.len(), 2, "60 and 60+10 do not share a 100-byte unit");

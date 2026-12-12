@@ -295,6 +295,9 @@ pub struct GymReport {
     pub false_negatives: Vec<CaseOutcome>,
     pub unscored: Vec<FindingHit>,
     pub cases: Vec<CaseOutcome>,
+    /// What the graded review consumed. Absent when a report is only re-scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_total: Option<crate::usage::UsageTotals>,
 }
 
 fn overlaps(
@@ -494,6 +497,7 @@ fn score_report_inner(
     };
 
     GymReport {
+        usage_total: None,
         scope: ReviewScope::All.as_str().into(),
         cases_total: cases.cases.len(),
         defects_total: true_positive_cases + false_negative_cases,
@@ -595,11 +599,12 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         // against runs that selected the same way.
         units: crate::units::UnitPlan::off(),
     };
-    let scored = if options.runs <= 1 {
-        Reviewer::new(&provider).run(&review_options).await?.report
+    let (scored, usage_total) = if options.runs <= 1 {
+        let outcome = Reviewer::new(&provider).run(&review_options).await?;
+        (outcome.report, outcome.run.usage_total)
     } else {
         let reviewer = MultiReviewer::new(&provider);
-        reviewer
+        let outcome = reviewer
             .run(&MultiReviewOptions {
                 review: review_options,
                 runs: options.runs,
@@ -608,10 +613,12 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
                     ..DedupOptions::default()
                 },
             })
-            .await?
-            .report
+            .await?;
+        (outcome.report, outcome.run.usage_total)
     };
-    Ok(score_report_for_scope(&cases, &scored, scope))
+    let mut graded = score_report_for_scope(&cases, &scored, scope);
+    graded.usage_total = Some(usage_total);
+    Ok(graded)
 }
 
 /// Human-readable summary of one gym run.
