@@ -788,6 +788,9 @@ mod tests {
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                     cost: usage.get("cost").and_then(Value::as_f64),
+                    reasoning_tokens: usage
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(Value::as_u64),
                 },
             ))
         }
