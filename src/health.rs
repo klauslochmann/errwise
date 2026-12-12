@@ -244,8 +244,18 @@ pub struct ApiKeyReport {
 /// Read the API key the same way `make_provider` does, but keep the failure
 /// instead of collapsing it into a message: an unset variable and a
 /// non-UTF-8 one need different advice.
+/// The variable the key is read from: the first of the provider's names that
+/// is set, or its main name when none is, so the report names what to set.
+fn key_env_in_use(kind: ProviderKind) -> &'static str {
+    kind.api_key_envs()
+        .iter()
+        .copied()
+        .find(|var| std::env::var_os(var).is_some())
+        .unwrap_or(kind.api_key_env())
+}
+
 fn inspect_api_key(kind: ProviderKind) -> Result<String, (FailureKind, String)> {
-    let env_var = kind.api_key_env();
+    let env_var = key_env_in_use(kind);
     match std::env::var(env_var) {
         Ok(value) if !value.trim().is_empty() => Ok(value),
         Ok(_) => Err((
@@ -444,7 +454,7 @@ fn provider_error(body: &str) -> Option<Value> {
 /// the exit code from `check.ok`.
 pub async fn check(options: &HealthOptions) -> HealthCheck {
     let started = Instant::now();
-    let env_var = options.kind.api_key_env().to_string();
+    let env_var = key_env_in_use(options.kind).to_string();
 
     let mut record = HealthCheck {
         ok: false,

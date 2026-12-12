@@ -838,6 +838,10 @@ pub fn build_request_for(
                 apply_sampling(&mut request, sampling, true);
             }
         }
+        // This builder writes the Chat Completions shape; Anthropic and Google
+        // calls are built by Thegan in their own format, with no sampling
+        // options to apply.
+        ProviderKind::Anthropic | ProviderKind::Google => {}
     }
     Ok(request)
 }
@@ -975,8 +979,12 @@ pub const REASONING_EFFORT_OPENROUTER_ENV: &str = "ERRWISE_REASONING_EFFORT_OPEN
 /// The effort variable that belongs to this provider.
 pub fn reasoning_effort_env(kind: ProviderKind) -> &'static str {
     match kind {
-        ProviderKind::Openai => REASONING_EFFORT_ENV,
         ProviderKind::Openrouter => REASONING_EFFORT_OPENROUTER_ENV,
+        // Anthropic and Google take no effort from errwise (see
+        // `sampling_from_env`); the name is only used in messages.
+        ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::Google => {
+            REASONING_EFFORT_ENV
+        }
     }
 }
 
@@ -986,7 +994,15 @@ fn foreign_reasoning_effort_env(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Openai => REASONING_EFFORT_OPENROUTER_ENV,
         ProviderKind::Openrouter => REASONING_EFFORT_ENV,
+        ProviderKind::Anthropic | ProviderKind::Google => REASONING_EFFORT_OPENROUTER_ENV,
     }
+}
+
+/// Whether errwise can pass a reasoning setting to this provider. Thegan's
+/// Anthropic and Google backends send none, so a setting would be dropped and
+/// the run would look pinned while it ran at the model's default.
+fn takes_reasoning_settings(kind: ProviderKind) -> bool {
+    matches!(kind, ProviderKind::Openai | ProviderKind::Openrouter)
 }
 
 /// Resolve the sampling options once, at startup.
@@ -1001,6 +1017,19 @@ pub fn sampling_from_env(
     provider_slug: Option<String>,
     no_reasoning: bool,
 ) -> Result<SamplingOptions> {
+    if !takes_reasoning_settings(kind) {
+        let set: Vec<&str> = [REASONING_EFFORT_ENV, REASONING_EFFORT_OPENROUTER_ENV]
+            .into_iter()
+            .filter(|var| {
+                env_value(var)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+            .collect();
+        reasoning_unsupported(kind, &set, no_reasoning)?;
+        return build_sampling(kind, temperature, provider_slug, false, None);
+    }
     let own = reasoning_effort_env(kind);
     let effort = parse_reasoning_effort(own, env_value(own)?.as_deref())?;
     // The other provider's variable is a configuration error, not a fallback:
@@ -1014,14 +1043,33 @@ pub fn sampling_from_env(
                  {} provider only. Use {own} for this one, or unset {foreign}.",
                 kind.as_str(),
                 match kind {
-                    ProviderKind::Openai => ProviderKind::Openrouter,
                     ProviderKind::Openrouter => ProviderKind::Openai,
+                    _ => ProviderKind::Openrouter,
                 }
                 .as_str()
             );
         }
     }
     build_sampling(kind, temperature, provider_slug, no_reasoning, effort)
+}
+
+/// Refuse a reasoning setting for a provider errwise cannot pass one to.
+fn reasoning_unsupported(kind: ProviderKind, set: &[&str], no_reasoning: bool) -> Result<()> {
+    if let Some(var) = set.first() {
+        bail!(
+            "{var} is set, but errwise cannot pass a reasoning effort to the {} provider; \
+             the model's own default applies. Unset {var}.",
+            kind.as_str()
+        );
+    }
+    if no_reasoning {
+        bail!(
+            "--no-reasoning is not supported for the {} provider: errwise cannot pass a \
+             reasoning setting to it, and the model's own default applies",
+            kind.as_str()
+        );
+    }
+    Ok(())
 }
 
 /// The decision half of [`sampling_from_env`], without the environment, so the
@@ -1056,6 +1104,7 @@ fn build_sampling(
             },
         ),
         ProviderKind::Openrouter => (no_reasoning.then_some(false), effort),
+        ProviderKind::Anthropic | ProviderKind::Google => (None, None),
     };
     Ok(SamplingOptions {
         temperature,
@@ -1112,8 +1161,12 @@ pub fn make_provider(
     sampling: SamplingOptions,
 ) -> Result<OpenAiCompatible> {
     match kind {
-        ProviderKind::Openai => OpenAiCompatible::new(kind, model, sampling),
         ProviderKind::Openrouter => openrouter::make(model, sampling),
+        // A settings carrier for Thegan's loop; the name is historical, the
+        // vendor's own wire format is Thegan's business.
+        ProviderKind::Openai | ProviderKind::Anthropic | ProviderKind::Google => {
+            OpenAiCompatible::new(kind, model, sampling)
+        }
     }
 }
 
@@ -1179,13 +1232,18 @@ fn apply_sampling_to_request(
                 apply_sampling(request, sampling, true);
             }
         }
+        ProviderKind::Anthropic | ProviderKind::Google => {}
     }
 }
 
 pub fn api_key(kind: ProviderKind) -> Result<String> {
-    let var = kind.api_key_env();
     // A key that is set but unreadable is a different fix from a missing one.
-    env_value(var)?.ok_or_else(|| anyhow::anyhow!("{var} is not set"))
+    for var in kind.api_key_envs() {
+        if let Some(key) = env_value(var)? {
+            return Ok(key);
+        }
+    }
+    bail!("{} is not set", kind.api_key_envs().join(" or "))
 }
 
 /// Generic endpoint override, used by every provider unless the
@@ -1243,6 +1301,8 @@ fn thegan_api(kind: ProviderKind) -> thegan::agent::Api {
     match kind {
         ProviderKind::Openai => thegan::agent::Api::OpenAi,
         ProviderKind::Openrouter => thegan::agent::Api::OpenRouter,
+        ProviderKind::Anthropic => thegan::agent::Api::Anthropic,
+        ProviderKind::Google => thegan::agent::Api::Google,
     }
 }
 
@@ -2267,6 +2327,65 @@ mod reliability_schema_tests {
             ProviderKind::Openrouter.headers_env(),
             "ERRWISE_HEADERS_OPENROUTER"
         );
+        assert_eq!(
+            ProviderKind::Anthropic.endpoint_env(),
+            "ERRWISE_ENDPOINT_ANTHROPIC"
+        );
+        assert_eq!(
+            ProviderKind::Google.endpoint_env(),
+            "ERRWISE_ENDPOINT_GOOGLE"
+        );
+        assert_eq!(
+            ProviderKind::Anthropic.headers_env(),
+            "ERRWISE_HEADERS_ANTHROPIC"
+        );
+        assert_eq!(ProviderKind::Google.headers_env(), "ERRWISE_HEADERS_GOOGLE");
+    }
+
+    #[test]
+    fn anthropic_and_google_run_on_thegans_own_backends() {
+        assert!(matches!(
+            thegan_api(ProviderKind::Anthropic),
+            thegan::agent::Api::Anthropic
+        ));
+        assert!(matches!(
+            thegan_api(ProviderKind::Google),
+            thegan::agent::Api::Google
+        ));
+        assert_eq!(ProviderKind::Anthropic.api_key_env(), "ANTHROPIC_API_KEY");
+        // Google's tools use either name; the first is the one errwise reports.
+        assert_eq!(
+            ProviderKind::Google.api_key_envs(),
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+        );
+        // Attribution is OpenRouter's convention and goes nowhere else.
+        assert!(attribution_for(ProviderKind::Anthropic, None).is_empty());
+        assert!(attribution_for(ProviderKind::Google, None).is_empty());
+    }
+
+    #[test]
+    fn a_reasoning_setting_is_refused_where_errwise_cannot_pass_it() {
+        for kind in [ProviderKind::Anthropic, ProviderKind::Google] {
+            assert!(!takes_reasoning_settings(kind));
+            // Nothing set: the model's default applies and the run says so by
+            // recording no reasoning setting at all.
+            reasoning_unsupported(kind, &[], false).unwrap();
+            let sampling = build_sampling(kind, None, None, false, None).unwrap();
+            assert_eq!(sampling.reasoning_effort, None);
+            assert_eq!(sampling.reasoning_enabled, None);
+            // A setting would be dropped in silence, so it is an error.
+            let error = reasoning_unsupported(kind, &[REASONING_EFFORT_ENV], false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(REASONING_EFFORT_ENV), "{error}");
+            assert!(error.contains(kind.as_str()), "{error}");
+            let error = reasoning_unsupported(kind, &[], true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--no-reasoning"), "{error}");
+        }
+        assert!(takes_reasoning_settings(ProviderKind::Openai));
+        assert!(takes_reasoning_settings(ProviderKind::Openrouter));
     }
 
     #[test]
