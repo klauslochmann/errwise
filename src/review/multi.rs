@@ -30,9 +30,10 @@ use crate::workspace::Workspace;
 
 use super::refute::{refute_findings, RefutationSummary};
 use super::{
-    build_globs, finding_record, revision_hash, write_json, ProgressReport, ReviewOptions,
-    ReviewOutcome, Reviewer, RunEnvironment,
+    billed_usage, build_globs, finding_record, revision_hash, write_json, ProgressReport,
+    ReviewOptions, ReviewOutcome, Reviewer, RunEnvironment,
 };
+use crate::usage::UsageTotals;
 
 /// Runs per review when the caller does not ask for a specific count.
 pub const DEFAULT_RUNS: usize = 3;
@@ -97,6 +98,9 @@ pub struct RunSummary {
     pub protocol_retries: usize,
     pub repair_attempts: usize,
     pub model: String,
+    /// The run's own calls; dedup and counter-check belong to the union.
+    #[serde(default)]
+    pub usage_total: UsageTotals,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -210,6 +214,9 @@ pub struct MultiRunReport {
     /// from before the counter-check existed.
     #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
+    /// Every model call of all runs, the dedup and the counter-check summed.
+    #[serde(default)]
+    pub usage_total: UsageTotals,
     /// SHA-256 over the union findings and the effective policy: the identity of
     /// the reviewed input, so two aggregates can be compared without diffing
     /// every finding by hand.
@@ -324,6 +331,7 @@ impl<'a> MultiReviewer<'a> {
                         protocol_retries: outcome.run.protocol_retries,
                         repair_attempts: outcome.run.repair_attempts,
                         model: outcome.run.model.clone(),
+                        usage_total: outcome.run.usage_total.clone(),
                         error: None,
                     });
                     eprintln!(
@@ -347,6 +355,7 @@ impl<'a> MultiReviewer<'a> {
                         protocol_retries: 0,
                         repair_attempts: 0,
                         model: String::new(),
+                        usage_total: UsageTotals::of(billed_usage(&error)),
                         error: Some(message.clone()),
                     });
                     failures.push((index, message));
@@ -367,6 +376,7 @@ impl<'a> MultiReviewer<'a> {
                     "stage": "multi_run",
                     "message": format!("all {runs} run(s) failed: {detail}"),
                     "runs_failed": failures.len(),
+                    "usage_total": sum_runs(&summaries),
                 }),
             )?;
             write_progress(
@@ -544,6 +554,10 @@ impl<'a> MultiReviewer<'a> {
             }),
         };
 
+        let mut usage_total = sum_runs(&summaries);
+        usage_total.add(&UsageTotals::of(
+            dedup_report.usage.iter().chain(&refutation.usage),
+        ));
         let environment = outcomes[0].run.environment.clone();
         // The union fingerprint carries the same domain tag as the runs it was
         // merged from, so a union and a single run over the same findings are
@@ -572,6 +586,7 @@ impl<'a> MultiReviewer<'a> {
             dedup: dedup_report,
             agreement,
             refutation,
+            usage_total,
             input_fingerprint,
             environment,
             run_reports: summaries,
@@ -600,6 +615,14 @@ impl<'a> MultiReviewer<'a> {
             run,
         })
     }
+}
+
+fn sum_runs(summaries: &[RunSummary]) -> UsageTotals {
+    let mut totals = UsageTotals::default();
+    for summary in summaries {
+        totals.add(&summary.usage_total);
+    }
+    totals
 }
 
 /// Merge the findings of every completed run into one union, deduplicated
@@ -1564,12 +1587,15 @@ fn write_union_artifacts(
         .with_context(|| format!("write {}/findings.jsonl", output.display()))?;
     std::fs::write(
         output.join("review.md"),
-        crate::report::render_markdown(report, baseline_diff),
+        crate::report::with_usage(
+            crate::report::render_markdown(report, baseline_diff),
+            &run.usage_total,
+        ),
     )?;
     if artefacts.writes_sarif() {
         write_json(
             &output.join("results.sarif"),
-            &crate::report::render_sarif(report),
+            &crate::report::sarif_with_usage(crate::report::render_sarif(report), &run.usage_total),
         )?;
     }
     Ok(())
@@ -2919,6 +2945,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report["usage"].as_array().unwrap().len(), 1);
+        // The run's total is every run plus the adjudication, and it is in the
+        // result files.
+        let runs: u64 = outcome
+            .run
+            .run_reports
+            .iter()
+            .map(|summary| summary.usage_total.total_tokens)
+            .sum();
+        let total = &outcome.run.usage_total;
+        assert!(runs > 0);
+        assert_eq!(total.total_tokens, runs + 5);
+        let run: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(run["usage_total"]["total_tokens"], total.total_tokens);
+        let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
+        assert!(markdown.contains(&total.line()), "{markdown}");
     }
 
     #[tokio::test]

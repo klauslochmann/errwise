@@ -162,12 +162,13 @@ pub async fn plan_with_model(
     provider: &dyn crate::providers::ReviewProvider,
     files: &[FileEntry],
     options: &UnitOptions,
+    usage: &mut Vec<Value>,
 ) -> Result<Planned> {
     let contract = crate::providers::units_contract()?;
     let input = input(files);
     // The check outlives this frame, so it owns the file list.
     let known = files.to_vec();
-    let (payload, _usage) = crate::review::one_shot_checked(
+    let payload = crate::review::one_shot_billed(
         provider,
         contract.system_prompt,
         &input,
@@ -177,6 +178,7 @@ pub async fn plan_with_model(
         move |value| check(&known, value),
         // One call, plus room to repair a refused grouping.
         4,
+        usage,
     )
     .await?;
     plan(files, &payload, options)

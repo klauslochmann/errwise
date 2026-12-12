@@ -11,6 +11,7 @@ use errwise::review::{
     Reviewer,
 };
 use errwise::scope::ReviewScope;
+use errwise::usage::UsageTotals;
 use errwise::validate::semantic_errors;
 use errwise::{EXIT_ERROR, EXIT_OK};
 
@@ -518,40 +519,19 @@ fn print_refutation(summary: &errwise::review::RefutationSummary) {
     }
 }
 
-/// One line about what the dedup step cost. Tokens and cost are summed when the
-/// provider reports them; a provider that omits them leaves the line at the
-/// call count rather than inventing a number.
+/// The last line of a command that called a model: everything it consumed.
+fn print_usage(totals: &UsageTotals) {
+    println!("errwise: usage {}", totals.line());
+    if totals.cost_usd.is_none() && totals.calls > 0 {
+        println!(
+            "errwise: set THEGAN_PRICE_IN and THEGAN_PRICE_OUT (USD per million tokens) to see the cost"
+        );
+    }
+}
+
+/// One line about what a single step cost.
 fn usage_summary(usage: &[serde_json::Value]) -> String {
-    let calls = usage.len();
-    let mut tokens = 0u64;
-    let mut counted = 0usize;
-    let mut cost = 0f64;
-    let mut has_cost = false;
-    for entry in usage {
-        if let Some(total) = entry
-            .get("total_tokens")
-            .and_then(serde_json::Value::as_u64)
-        {
-            tokens += total;
-            counted += 1;
-        }
-        if let Some(reported) = entry.get("cost").and_then(serde_json::Value::as_f64) {
-            cost += reported;
-            has_cost = true;
-        }
-    }
-    let mut text = format!("{calls} call(s)");
-    // A sum over some of the calls is labelled as such, and no reported count
-    // at all leaves the line at the call count.
-    if counted == calls && calls > 0 {
-        text.push_str(&format!(", {tokens} tokens"));
-    } else if counted > 0 {
-        text.push_str(&format!(", {tokens} tokens in {counted} of them"));
-    }
-    if has_cost {
-        text.push_str(&format!(", ${cost:.5}"));
-    }
-    text
+    UsageTotals::of(usage).line()
 }
 
 /// The pipeline options both commands build.
@@ -1131,6 +1111,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     output.display()
                 );
                 print_findings(&outcome.report);
+                print_usage(&outcome.run.usage_total);
                 return Ok(outcome.run.exit_code);
             }
 
@@ -1211,6 +1192,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             print_refutation(&outcome.run.refutation);
             print_findings(&outcome.report);
+            print_usage(&outcome.run.usage_total);
             Ok(outcome.run.exit_code)
         }
         Command::Exploration { mode } => {
@@ -1331,6 +1313,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     outcome.runs_requested
                 );
             }
+            print_usage(&outcome.usage_total);
             // Exploration never gates: a finding is not a result here, it is raw
             // material for curation. The exit code says whether the exploration
             // completed, and nothing else: a failed run or unit is exit 2, with
@@ -1434,6 +1417,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 )?;
                 print!("{}", errwise::gym::render_summary(&report));
                 println!("artifacts: {}", args.output.display());
+                if let Some(usage_total) = &report.usage_total {
+                    print_usage(usage_total);
+                }
                 Ok(EXIT_OK)
             }
             GymCommand::Score(args) => {
