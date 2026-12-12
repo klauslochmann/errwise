@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
 
       - id: errwise
-        uses: klauslochmann/errwise@v0.6.0
+        uses: klauslochmann/errwise@v0.6.1
         with:
           mode: diff
           base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
