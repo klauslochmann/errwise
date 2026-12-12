@@ -1,6 +1,6 @@
 [package]
 name = "errwise"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 rust-version = "1.96"
 description = "LLM review of error handling and reliability, gated by a rule file you accept"
@@ -38,7 +38,7 @@ sha2 = "0.10"
 # `version` is what crates.io resolves: a published errwise ignores the git
 # source, so raise it (and publish Thegan first) when errwise needs a newer
 # Thegan API.
-thegan = { version = "0.9.0", git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
+thegan = { version = "0.10.0", git = "https://github.com/klauslochmann/thegan", branch = "main", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
