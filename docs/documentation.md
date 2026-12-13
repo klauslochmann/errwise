@@ -90,7 +90,7 @@ Key flags and defaults:
 | `--dedup` | `llm` | `llm`, `exact` or `off` |
 | `--refute` | `all` | `all`, `blocking` or `off` |
 | `--units` | `plan` | `plan`, `pack` or `off` — how a repo run is split |
-| `--unit-bytes` / `--unit-files` | `65536` / `8` | unit size bounds |
+| `--unit-bytes` / `--unit-files` | `65536` / `0` (no cap) | unit size bounds |
 | `--unit-parallel` / `--refute-parallel` | `5` / `5` | concurrency |
 | `--max-steps` | `1000` | model rounds per review, the primary cost control |
 | `--max-file-bytes` | `200000` | largest file to review |
@@ -469,7 +469,12 @@ One turn over a whole repository is where recall collapses: the transcript is co
 the model re-reads the same files. So the kernel forms **units** first:
 
 - a model groups the files (`--units plan`, the default) and the packer turns the groups into
-  budget-sized units; on any failure it falls back to `pack` (no model call);
+  budget-sized units; on any failure it falls back to `pack` (no model call). The model sees paths,
+  sizes and, per file, the files it imports. The imports come from a heuristic over the import lines
+  of JS/TS, Python, Rust, Go, Java/Kotlin/Scala and C/C++, and a generic keyword rule (`import`,
+  `use`, `require`, `include`, `open`, `uses`, …) for other languages. An import is only shown when
+  it resolves to exactly one file of the selection; files that touch a third of the selection are
+  named once instead of after every file;
 - a file too large for one unit is cut at its block boundaries;
 - each unit is reviewed on its own, up to `--unit-parallel` at once (default 5), and the results are
   merged in plan order, so the report does not depend on completion order.

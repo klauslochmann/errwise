@@ -6,6 +6,7 @@ pub mod exploration;
 pub mod git;
 pub mod hash;
 pub mod health;
+pub mod imports;
 pub mod model;
 pub mod planner;
 pub mod providers;

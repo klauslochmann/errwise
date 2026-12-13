@@ -118,7 +118,9 @@ impl Default for UnitOptions {
         // that leaves the model room to read anchors around the unit.
         Self {
             max_unit_bytes: 64 * 1024,
-            max_files_per_unit: 8,
+            // No file cap: the byte budget bounds a unit, and a cap only cuts
+            // a coherent group of small files apart.
+            max_files_per_unit: 0,
         }
     }
 }

@@ -253,8 +253,8 @@ struct ReviewCommon {
     /// Largest unit, in bytes, when units are on. Roughly four bytes a token.
     #[arg(long, default_value_t = 65536)]
     unit_bytes: usize,
-    /// Most files in one unit when units are on; 0 means no cap.
-    #[arg(long, default_value_t = 8)]
+    /// Most files in one unit when units are on; 0 (the default) means no cap.
+    #[arg(long, default_value_t = 0)]
     unit_files: usize,
     /// How far a unit's read-only tools reach: `unit` (the unit's files only,
     /// the default) or `repo` (the whole repository, so a unit can cite its
