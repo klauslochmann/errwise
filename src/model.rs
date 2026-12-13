@@ -200,6 +200,10 @@ pub struct Verification {
     /// The tail of that run's output.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
+    /// `--integrate-tests`: the patch that adds the test to the project's
+    /// suite, applicable with `git apply`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub patch: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,

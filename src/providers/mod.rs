@@ -36,6 +36,7 @@ pub const REFUTE_SYSTEM_PROMPT: &str = include_str!("../../prompts/refute.md");
 pub const REFUTE_SCHEMA: &str = include_str!("../../schemas/refutation.schema.json");
 pub const VERIFY_TOOL_NAME: &str = "submit_verification";
 pub const VERIFY_SYSTEM_PROMPT: &str = include_str!("../../prompts/verify.md");
+pub const INTEGRATE_SYSTEM_PROMPT: &str = include_str!("../../prompts/integrate.md");
 pub const VERIFY_SCHEMA: &str = include_str!("../../schemas/verification.schema.json");
 
 // The one prompt without a scope suffix: grouping a repository's files does not
@@ -663,6 +664,19 @@ pub fn verification_contract() -> Result<ToolContract> {
         tool_name: VERIFY_TOOL_NAME,
         description: "Report one verification verdict for the finding, with the test that \
                       decides it. errwise runs the command again before it accepts the verdict.",
+        parameters: schema_parameters(VERIFY_SCHEMA)?,
+    })
+}
+
+/// The contract of `--integrate-tests`: the same verdict, but the test is
+/// added to the project's own suite in a copy of the project.
+pub fn integration_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: INTEGRATE_SYSTEM_PROMPT,
+        tool_name: VERIFY_TOOL_NAME,
+        description: "Report one verification verdict for the finding, with the test you added \
+                      to the suite. errwise runs the command again and checks that only the test \
+                      files changed before it accepts the verdict.",
         parameters: schema_parameters(VERIFY_SCHEMA)?,
     })
 }

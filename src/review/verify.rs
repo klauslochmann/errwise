@@ -23,6 +23,17 @@
 //!
 //! A verification is informational. It never changes whether a finding
 //! blocks: a reproduction is evidence for a human to look at.
+//!
+//! `--integrate-tests` changes where the test lives. Each finding gets a copy
+//! of the project in `verify/NN/project/`, committed once into a fresh git
+//! repository, and the model adds its test to the project's own suite there —
+//! its framework, its layout, its runner. Before the verdict is accepted, the
+//! copy may differ from that commit only in the files the model names as its
+//! test; anything else, a source fix included, is refused. The diff of those
+//! files is the finding's `test.patch`, applicable to the project with
+//! `git apply`, and the patches of every reproduced finding are gathered in
+//! `verify/tests.patch`. The test fails while the defect is present, so a
+//! patch is a regression test that goes in together with the fix.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,10 +76,18 @@ const EXIT_MARKER: &str = "__errwise_exit=";
 const SHELL_TOOL: &str = "shell";
 const WRITE_TOOL: &str = "write_file";
 
+/// Dependency directories a project copy links to instead of copying: they
+/// are not tracked, a test needs them, and they can be large. Linked, not
+/// copied, so a build in the copy writes into the project's own directory.
+const LINKED_DIRECTORIES: &[&str] = &["node_modules", "target", "vendor", ".venv", "venv"];
+
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
     /// Off unless the command line asked for it, with `--unsafe`.
     pub enabled: bool,
+    /// `--integrate-tests`: the test goes into a copy of the project's own
+    /// suite, and the result is a patch.
+    pub integrate: bool,
     pub max: usize,
     pub steps: usize,
     pub parallel: usize,
@@ -78,6 +97,7 @@ impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
             enabled: false,
+            integrate: false,
             max: DEFAULT_VERIFY_MAX,
             steps: DEFAULT_VERIFY_STEPS,
             parallel: DEFAULT_VERIFY_PARALLEL,
@@ -87,7 +107,7 @@ impl Default for VerifyOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerificationSummary {
-    /// `tests` when the pass ran, `off` otherwise.
+    /// `tests` or `integrate` when the pass ran, `off` otherwise.
     pub mode: String,
     pub model: String,
     pub candidates: usize,
@@ -186,7 +206,12 @@ pub async fn verify_findings(
         );
     }
     let mut summary = VerificationSummary {
-        mode: "tests".into(),
+        mode: if options.integrate {
+            "integrate"
+        } else {
+            "tests"
+        }
+        .into(),
         model: model.clone(),
         candidates: candidates.len(),
         skipped,
@@ -241,8 +266,15 @@ pub async fn verify_findings(
                     finding.path,
                     finding.line_start
                 );
-                let outcome =
-                    verify_one(finding, repo_root, directory, provider, options.steps).await;
+                let outcome = verify_one(
+                    finding,
+                    repo_root,
+                    directory,
+                    provider,
+                    options.steps,
+                    options.integrate,
+                )
+                .await;
                 (slot, outcome, candidate_started.elapsed().as_millis())
             })
             .buffer_unordered(options.parallel.max(1))
@@ -250,8 +282,22 @@ pub async fn verify_findings(
             .await;
     outcomes.sort_by_key(|(slot, _, _)| *slot);
 
+    let mut combined = String::new();
     for (slot, outcome, duration_ms) in outcomes {
         let (position, index, finding, directory) = &items[slot];
+        // The patch is kept for every decisive verdict, but only a test that
+        // reproduced its defect goes into the combined one.
+        let patch = match &outcome.patch {
+            Some(text) => {
+                let path = directory.join("test.patch");
+                std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+                if outcome.verdict == "reproduced" {
+                    combined.push_str(text);
+                }
+                path.display().to_string()
+            }
+            None => String::new(),
+        };
         summary.calls += outcome.calls;
         summary.usage.extend(outcome.usage.iter().cloned());
         match outcome.verdict.as_str() {
@@ -263,11 +309,20 @@ pub async fn verify_findings(
         let verification = Verification {
             verdict: outcome.verdict,
             reason: outcome.reason,
-            directory: directory.display().to_string(),
+            // The directory the test files are relative to: the project copy
+            // when the test was integrated.
+            directory: if options.integrate {
+                directory.join("project")
+            } else {
+                directory.clone()
+            }
+            .display()
+            .to_string(),
             test_files: outcome.test_files,
             command: outcome.command,
             exit_code: outcome.exit_code,
             output: outcome.output,
+            patch,
             model: model.clone(),
             usage: outcome.usage.last().cloned(),
         };
@@ -284,6 +339,7 @@ pub async fn verify_findings(
             "test_files": verification.test_files,
             "command": verification.command,
             "exit_code": verification.exit_code,
+            "patch": verification.patch,
             "calls": outcome.calls,
             "duration_ms": duration_ms,
             "usage": outcome.usage,
@@ -291,6 +347,14 @@ pub async fn verify_findings(
         report.findings[*index].verification = Some(verification);
     }
 
+    if !combined.is_empty() {
+        let path = verify_root.join("tests.patch");
+        std::fs::write(&path, &combined).with_context(|| format!("write {}", path.display()))?;
+        eprintln!(
+            "errwise: verify: the reproducing tests are in {}; apply with `git apply`",
+            path.display()
+        );
+    }
     log.append(&json!({
         "record": "summary",
         "candidates": summary.candidates,
@@ -312,6 +376,8 @@ struct Outcome {
     command: String,
     exit_code: Option<i32>,
     output: String,
+    /// `--integrate-tests`: the diff that adds the test to the project.
+    patch: Option<String>,
     calls: usize,
     usage: Vec<Value>,
 }
@@ -325,6 +391,7 @@ impl Outcome {
             command: String::new(),
             exit_code: None,
             output: String::new(),
+            patch: None,
             calls,
             usage,
         }
@@ -346,8 +413,14 @@ async fn verify_one(
     directory: &Path,
     provider: &dyn ReviewProvider,
     steps: usize,
+    integrate: bool,
 ) -> Outcome {
-    let contract = match crate::providers::verification_contract() {
+    let contract = if integrate {
+        crate::providers::integration_contract()
+    } else {
+        crate::providers::verification_contract()
+    };
+    let contract = match contract {
         Ok(contract) => contract,
         Err(error) => {
             return Outcome::failure(
@@ -366,7 +439,25 @@ async fn verify_one(
         }
     });
 
+    // With `--integrate-tests` the tools work in a copy of the project, and
+    // the test is written into its suite; without, in the empty scratch
+    // directory beside the project.
+    let workdir = if integrate {
+        let copy = directory.join("project");
+        if let Err(error) = copy_project(repo_root, &copy) {
+            return Outcome::failure(
+                format!("cannot copy the project for the test: {error:#}"),
+                0,
+                Vec::new(),
+            );
+        }
+        copy
+    } else {
+        directory.to_path_buf()
+    };
+    let directory = workdir.as_path();
     let shell = Arc::new(Shell::new(directory));
+    let patch: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let commands_run = Arc::new(AtomicUsize::new(0));
     let rerun: Arc<Mutex<Option<Rerun>>> = Arc::new(Mutex::new(None));
 
@@ -378,8 +469,8 @@ async fn verify_one(
                 "function": {
                     "name": SHELL_TOOL,
                     "description": format!(
-                        "Run a shell command with `sh -c` in the scratch directory {} and return \
-                         combined stdout and stderr. A command that runs too long is killed.",
+                        "Run a shell command with `sh -c` in {} and return combined stdout and \
+                         stderr. A command that runs too long is killed.",
                         directory.display()
                     ),
                     "parameters": {
@@ -408,9 +499,8 @@ async fn verify_one(
                 "function": {
                     "name": WRITE_TOOL,
                     "description": format!(
-                        "Write text to a file in the scratch directory {}, creating or \
-                         overwriting it and any missing parent directories. The path is \
-                         relative to the scratch directory.",
+                        "Write text to a file under {}, creating or overwriting it and any \
+                         missing parent directories. The path is relative to that directory.",
                         directory.display()
                     ),
                     "parameters": {
@@ -434,6 +524,7 @@ async fn verify_one(
         let shell = shell.clone();
         let commands_run = commands_run.clone();
         let rerun = rerun.clone();
+        let patch = patch.clone();
         let directory = directory.to_path_buf();
         let tool_name = contract.tool_name;
         Arc::new(move |args: &Value| {
@@ -442,6 +533,7 @@ async fn verify_one(
             })?;
             if submission.verdict == "inconclusive" {
                 *rerun.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *patch.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Ok(accepted_line());
             }
             check_decisive(
@@ -450,6 +542,11 @@ async fn verify_one(
                 commands_run.load(Ordering::Relaxed),
             )
             .map_err(|message| format!("rejected: {message} Then call {tool_name} again."))?;
+            if integrate {
+                check_only_tests_changed(&directory, &submission.test_files).map_err(
+                    |message| format!("rejected: {message} Then call {tool_name} again."),
+                )?;
+            }
             let result = shell.run_checked(&submission.command);
             if let Some(message) = contradiction(&submission.verdict, &result) {
                 return Err(format!(
@@ -458,17 +555,32 @@ async fn verify_one(
                     result.output
                 ));
             }
+            if integrate {
+                // After the run, and limited to the test files, so whatever the
+                // run itself left behind is not part of the patch.
+                let diff = test_patch(&directory, &submission.test_files).map_err(|error| {
+                    format!("rejected: errwise cannot build the patch: {error:#}")
+                })?;
+                *patch.lock().unwrap_or_else(|e| e.into_inner()) = Some(diff);
+            }
             *rerun.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             Ok(accepted_line())
         })
     };
 
-    let user_prompt = verification_prompt(finding, repo_root, directory);
+    let user_prompt = if integrate {
+        integration_prompt(finding, directory)
+    } else {
+        verification_prompt(finding, repo_root, directory)
+    };
+    let trace = directory_for_trace(directory, integrate).join("trace.jsonl");
     let turn = match super::agent::run_turn(super::agent::TurnRequest {
         provider,
         system_prompt: contract.system_prompt,
         user_prompt: &user_prompt,
-        root: Some(repo_root),
+        // The inspectors read the copy when there is one, so the model sees
+        // the suite as it is changing it.
+        root: Some(if integrate { directory } else { repo_root }),
         files: None,
         tool_name: contract.tool_name,
         spec,
@@ -478,7 +590,7 @@ async fn verify_one(
         // submission checks itself; a test can be written from the finding's
         // own evidence without a `read`.
         require_inspection: false,
-        trace: Some(&directory.join("trace.jsonl")),
+        trace: Some(&trace),
         extra_tools,
     })
     .await
@@ -507,6 +619,7 @@ async fn verify_one(
         Err(message) => return Outcome::failure(message, calls, turn.usage),
     };
     let rerun = rerun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let patch = patch.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Outcome {
         verdict: submission.verdict,
         reason: submission.reason,
@@ -514,9 +627,226 @@ async fn verify_one(
         command: submission.command,
         exit_code: rerun.as_ref().and_then(|rerun| rerun.exit_code),
         output: rerun.map(|rerun| rerun.output).unwrap_or_default(),
+        patch,
         calls,
         usage: turn.usage,
     }
+}
+
+/// The trace sits beside the project copy, not in it, so it can never be part
+/// of the copy's diff.
+fn directory_for_trace(workdir: &Path, integrate: bool) -> &Path {
+    match (integrate, workdir.parent()) {
+        (true, Some(parent)) => parent,
+        _ => workdir,
+    }
+}
+
+/// Copy the project's files into `copy` and commit them once into a fresh git
+/// repository there, so the test's change is a diff against that commit.
+///
+/// The files are what git lists — tracked, and untracked but not ignored — so
+/// a build directory or a secret in an ignored file does not come along.
+/// Dependency directories ([`LINKED_DIRECTORIES`]) are linked instead.
+fn copy_project(repo_root: &Path, copy: &Path) -> Result<()> {
+    let listed = git(
+        repo_root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+    .context("--integrate-tests needs the project to be a git repository")?;
+    std::fs::create_dir_all(copy).with_context(|| format!("create {}", copy.display()))?;
+    for name in listed.split('\0').filter(|name| !name.is_empty()) {
+        let source = repo_root.join(name);
+        let target = copy.join(name);
+        let Ok(metadata) = std::fs::symlink_metadata(&source) else {
+            // Tracked but deleted in the worktree: the copy is the worktree.
+            continue;
+        };
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        if metadata.file_type().is_symlink() {
+            let link = std::fs::read_link(&source)
+                .with_context(|| format!("read link {}", source.display()))?;
+            symlink(&link, &target)?;
+        } else if metadata.is_file() {
+            std::fs::copy(&source, &target)
+                .with_context(|| format!("copy {}", source.display()))?;
+        }
+    }
+    for name in LINKED_DIRECTORIES {
+        let source = repo_root.join(name);
+        let target = copy.join(name);
+        if source.is_dir() && std::fs::symlink_metadata(&target).is_err() {
+            symlink(&source, &target)?;
+        }
+    }
+    git(copy, &["init", "-q"])?;
+    git(copy, &["add", "-A"])?;
+    git(
+        copy,
+        &[
+            "-c",
+            "user.name=errwise",
+            "-c",
+            "user.email=errwise@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "errwise: the project as reviewed",
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(original: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(original, link)
+        .with_context(|| format!("link {} to {}", link.display(), original.display()))
+}
+
+#[cfg(not(unix))]
+fn symlink(_original: &Path, link: &Path) -> Result<()> {
+    anyhow::bail!(
+        "cannot link {}: --integrate-tests needs a Unix system",
+        link.display()
+    )
+}
+
+/// Run git in `directory` and return its stdout. A failure names git's own
+/// message.
+fn git(directory: &Path, args: &[&str]) -> Result<String> {
+    git_with_index(directory, None, args)
+}
+
+/// [`git`], with `GIT_INDEX_FILE` pointing at `index` when one is given.
+fn git_with_index(directory: &Path, index: Option<&Path>, args: &[&str]) -> Result<String> {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .stdin(std::process::Stdio::null());
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("run git {}", args.join(" ")))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Stage `paths` (everything when empty) into a throwaway index beside the
+/// copy, and run `args` against it. errwise never touches the copy's own
+/// index: the model may use git there, and a `git checkout -- file` must still
+/// restore the reviewed version.
+fn with_scratch_index(copy: &Path, paths: &[String], args: &[&str]) -> Result<String> {
+    let index = copy
+        .parent()
+        .unwrap_or(copy)
+        .join(format!("errwise-{}.index", std::process::id()));
+    let _ = std::fs::remove_file(&index);
+    let result = (|| {
+        git_with_index(copy, Some(&index), &["read-tree", "HEAD"])?;
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        git_with_index(copy, Some(&index), &add)?;
+        git_with_index(copy, Some(&index), args)
+    })();
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+/// The files the copy changed against its commit: modified, added, deleted.
+fn changed_files(copy: &Path) -> Result<Vec<String>> {
+    let listed = with_scratch_index(
+        copy,
+        &[],
+        &["diff", "--cached", "--name-only", "-z", "HEAD"],
+    )?;
+    Ok(listed
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// An integrated test may change exactly the files it names, and must change
+/// each of them: a source edit would turn the test into a fix, and a named
+/// file the copy does not differ in is no part of the test.
+fn check_only_tests_changed(copy: &Path, test_files: &[String]) -> std::result::Result<(), String> {
+    let changed = changed_files(copy).map_err(|error| format!("{error:#}."))?;
+    let named: Vec<String> = test_files
+        .iter()
+        .map(|file| normalize(copy, file))
+        .collect();
+    let extra: Vec<&str> = changed
+        .iter()
+        .filter(|file| !named.contains(file))
+        .map(String::as_str)
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "the copy also changes files that are not your test: {}. Undo those changes \
+             (`git checkout -- <file>` for an edit, delete a new file), or name them in \
+             test_files if they belong to the test. Never change the code under test.",
+            extra.join(", ")
+        ));
+    }
+    let unchanged: Vec<&str> = named
+        .iter()
+        .filter(|file| !changed.contains(file))
+        .map(String::as_str)
+        .collect();
+    if !unchanged.is_empty() {
+        return Err(format!(
+            "these test files are not changed in the copy: {}. Name only the files you added \
+             or edited for the test.",
+            unchanged.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// A test file named relative to the copy, or absolutely inside it, as git
+/// names it.
+fn normalize(copy: &Path, file: &str) -> String {
+    let path = Path::new(file);
+    let relative = path.strip_prefix(copy).unwrap_or(path);
+    relative
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The diff that adds the test to the project, limited to the test files.
+fn test_patch(copy: &Path, test_files: &[String]) -> Result<String> {
+    let files: Vec<String> = test_files
+        .iter()
+        .map(|file| normalize(copy, file))
+        .collect();
+    let mut diff = vec!["diff", "--cached", "--binary", "HEAD", "--"];
+    diff.extend(files.iter().map(String::as_str));
+    with_scratch_index(copy, &files, &diff)
 }
 
 fn accepted_line() -> String {
@@ -746,8 +1076,7 @@ fn tail(text: &str, max: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-fn verification_prompt(finding: &ScoredFinding, repo_root: &Path, directory: &Path) -> String {
-    let mut prompt = String::from("Write and run a test that tries to reproduce this finding.\n\n");
+fn finding_lines(prompt: &mut String, finding: &ScoredFinding) {
     prompt.push_str(&format!(
         "  path: {}:{}-{}\n",
         finding.path, finding.line_start, finding.line_end
@@ -768,11 +1097,30 @@ fn verification_prompt(finding: &ScoredFinding, repo_root: &Path, directory: &Pa
             refutation.verdict, refutation.reason
         ));
     }
+}
+
+fn verification_prompt(finding: &ScoredFinding, repo_root: &Path, directory: &Path) -> String {
+    let mut prompt = String::from("Write and run a test that tries to reproduce this finding.\n\n");
+    finding_lines(&mut prompt, finding);
     prompt.push_str(&format!(
         "\nThe project is at {}. Your scratch directory is {}; write the test there, and do not \
          change the project.\n",
         repo_root.display(),
         directory.display()
+    ));
+    prompt
+}
+
+fn integration_prompt(finding: &ScoredFinding, copy: &Path) -> String {
+    let mut prompt = String::from(
+        "Add a test to the project's test suite that tries to reproduce this finding, and run \
+         it.\n\n",
+    );
+    finding_lines(&mut prompt, finding);
+    prompt.push_str(&format!(
+        "\nYour copy of the project is at {}; `read`, `grep`, `list`, `write_file` and `shell` \
+         all work there. Paths in test_files are relative to it.\n",
+        copy.display()
     ));
     prompt
 }

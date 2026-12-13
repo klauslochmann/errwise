@@ -342,6 +342,13 @@ struct ReviewArgs {
     /// network. Requires `--unsafe`; run it inside a container.
     #[arg(long)]
     verify_with_tests: bool,
+    /// Like `--verify-with-tests`, but the model adds each test to the
+    /// project's own test suite, in a copy of the project, and errwise writes
+    /// the result as a patch (`verify/NN/test.patch`, and the reproducing ones
+    /// together in `verify/tests.patch`). The tests fail while the defect is
+    /// present. Implies `--verify-with-tests`; requires `--unsafe`.
+    #[arg(long)]
+    integrate_tests: bool,
     /// Allow what `--verify-with-tests` does: shell commands chosen by the
     /// model, without isolation.
     #[arg(long = "unsafe")]
@@ -1087,24 +1094,34 @@ async fn run(cli: Cli) -> Result<i32> {
                 baseline,
                 baseline_aware,
                 verify_with_tests,
+                integrate_tests,
                 allow_unsafe,
                 verify_model,
                 verify_max,
                 verify_steps,
                 verify_parallel,
             } = args;
+            let verify_with_tests = verify_with_tests || integrate_tests;
             // The one flag that hands the model a shell needs a second one
             // that says the user means it. Checked first, so a run that would
             // be refused never calls a model.
             if verify_with_tests && !allow_unsafe {
                 anyhow::bail!(
-                    "--verify-with-tests lets the model run shell commands as your user, without \
+                    "{} lets the model run shell commands as your user, without \
                      isolation; add --unsafe to allow it, and run it inside a container \
-                     (see docs/documentation.md)"
+                     (see docs/documentation.md)",
+                    if integrate_tests {
+                        "--integrate-tests"
+                    } else {
+                        "--verify-with-tests"
+                    }
                 );
             }
             if allow_unsafe && !verify_with_tests {
-                eprintln!("errwise: warning: --unsafe has no effect without --verify-with-tests");
+                eprintln!(
+                    "errwise: warning: --unsafe has no effect without --verify-with-tests or \
+                     --integrate-tests"
+                );
             }
             if verify_with_tests {
                 eprintln!(
@@ -1153,6 +1170,7 @@ async fn run(cli: Cli) -> Result<i32> {
             options.rules = rules.clone();
             options.verify = errwise::review::VerifyOptions {
                 enabled: verify_with_tests,
+                integrate: integrate_tests,
                 max: verify_max,
                 steps: verify_steps,
                 parallel: verify_parallel,

@@ -2600,6 +2600,122 @@ mod tests {
         assert_eq!(outcome.run.verification.inconclusive, 1);
     }
 
+    /// `--integrate-tests`: the test goes into a copy of the project, and the
+    /// result is a patch against the project that adds only the test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_integrated_test_becomes_a_patch() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![payload(17, 19, "commit failure is swallowed")],
+            vec![],
+        )
+        .with_verifications(vec![
+            (
+                "write_file",
+                json!({"path": "tests/test_payment.sh", "content": "echo swallowed; exit 1\n"}),
+            ),
+            ("shell", json!({"command": "sh tests/test_payment.sh"})),
+            (
+                "submit_verification",
+                json!({
+                    "verdict": "reproduced",
+                    "reason": "the commit failure is swallowed",
+                    "test_files": ["tests/test_payment.sh"],
+                    "command": "sh tests/test_payment.sh"
+                }),
+            ),
+        ]);
+        let mut options = multi_options(repo.path(), output.path(), 1, DedupMode::Exact);
+        options.review.verify.enabled = true;
+        options.review.verify.integrate = true;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        assert_eq!(outcome.run.verification.mode, "integrate");
+        let verification = outcome.report.findings[0].verification.as_ref().unwrap();
+        assert_eq!(verification.verdict, "reproduced", "{verification:?}");
+        assert_eq!(verification.exit_code, Some(1));
+        // The test went into the copy, not into the project.
+        assert!(!repo.path().join("tests").exists());
+        let copy = std::path::Path::new(&verification.directory);
+        assert!(copy.ends_with("project"), "{}", copy.display());
+        assert!(copy.join("tests/test_payment.sh").is_file());
+        assert!(
+            copy.join("payment.py").is_file(),
+            "the copy holds the project"
+        );
+        // The patch adds exactly the test, and applies to the project.
+        let patch = std::fs::read_to_string(&verification.patch).unwrap();
+        assert!(patch.contains("+++ b/tests/test_payment.sh"), "{patch}");
+        assert!(!patch.contains("payment.py\n"), "{patch}");
+        let combined = output.path().join("verify/tests.patch");
+        assert_eq!(std::fs::read_to_string(&combined).unwrap(), patch);
+        let applied = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["apply", "--check"])
+            .arg(&combined)
+            .status()
+            .unwrap();
+        assert!(applied.success(), "the patch applies to the project");
+    }
+
+    /// An integrated test may change only the files it names: a change to the
+    /// code under test is refused, and the model is told which file it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_integrated_test_that_changes_the_source_is_refused() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider =
+            ScriptedProvider::new(vec![payload(17, 19, "commit failure is swallowed")], vec![])
+                .with_verifications(vec![
+                    ("write_file", json!({"path": "t.sh", "content": "exit 1\n"})),
+                    (
+                        "write_file",
+                        json!({"path": "payment.py", "content": "fixed\n"}),
+                    ),
+                    ("shell", json!({"command": "sh t.sh"})),
+                    (
+                        "submit_verification",
+                        json!({
+                            "verdict": "reproduced",
+                            "reason": "fails",
+                            "test_files": ["t.sh"],
+                            "command": "sh t.sh"
+                        }),
+                    ),
+                    ("shell", json!({"command": "git checkout -- payment.py"})),
+                    (
+                        "submit_verification",
+                        json!({
+                            "verdict": "reproduced",
+                            "reason": "fails",
+                            "test_files": ["t.sh"],
+                            "command": "sh t.sh"
+                        }),
+                    ),
+                ]);
+        let mut options = multi_options(repo.path(), output.path(), 1, DedupMode::Exact);
+        options.review.verify.enabled = true;
+        options.review.verify.integrate = true;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        let results = provider.verification_results.lock().unwrap().clone();
+        assert!(
+            results[3].contains("not your test: payment.py"),
+            "the refusal names the source file: {results:?}"
+        );
+        let verification = outcome.report.findings[0].verification.as_ref().unwrap();
+        assert_eq!(verification.verdict, "reproduced");
+        let patch = std::fs::read_to_string(&verification.patch).unwrap();
+        assert!(
+            patch.contains("b/t.sh") && !patch.contains("payment.py"),
+            "{patch}"
+        );
+    }
+
     /// The exploration pipeline goes through the same path, so its inner runs
     /// must not run the counter-check either.
     #[tokio::test]
