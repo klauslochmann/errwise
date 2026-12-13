@@ -112,7 +112,32 @@ fn verify_with_tests_needs_unsafe() {
         .unwrap();
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--verify-with-tests"));
+    assert!(help.contains("--integrate-tests"));
     assert!(help.contains("--unsafe"));
+
+    // `--integrate-tests` implies the verification and needs `--unsafe` too.
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            fixture("tests/fixtures/source").to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--model",
+            "deepseek/deepseek-v4.1-flash",
+            "--integrate-tests",
+        ])
+        .env("OPENROUTER_API_KEY", "unused")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--integrate-tests lets the model"),
+        "{stderr}"
+    );
+    assert!(!out.exists());
 }
 
 #[test]

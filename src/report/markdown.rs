@@ -171,6 +171,9 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                         verification.directory, verification.command
                     );
                 }
+                if !verification.patch.is_empty() {
+                    let _ = writeln!(out, "  - Patch: `{}`", verification.patch);
+                }
             }
             let _ = writeln!(out, "- Baseline: `{}`", finding.baseline_status.as_str());
             for evidence in &finding.evidence {

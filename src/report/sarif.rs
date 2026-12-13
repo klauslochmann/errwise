@@ -97,6 +97,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "testFiles": verification.test_files,
                         "command": verification.command,
                         "exitCode": verification.exit_code,
+                        "patch": (!verification.patch.is_empty()).then(|| verification.patch.clone()),
                     }))
                 }
             })

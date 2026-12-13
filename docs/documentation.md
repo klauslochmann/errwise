@@ -98,6 +98,7 @@ Key flags and defaults:
 | `--baseline` / `--baseline-aware` | — | only `new` findings block |
 | `--extend-prompt` | — | append project rules to the built-in prompt |
 | `--verify-with-tests --unsafe` | off | a model writes and runs a test per finding — **gives it a shell**, see [Verification with tests](#verification-with-tests) |
+| `--integrate-tests --unsafe` | off | the same, but each test is added to the project's own suite and delivered as a patch, see [Tests in the project's suite](#tests-in-the-projects-suite) |
 
 Exit codes:
 
@@ -421,6 +422,41 @@ The model gets `read`, `grep` and `list` on the project, `write_file` into its s
 and to copy it into the scratch directory when a test can only live inside it (a Rust integration
 test, a Go package test). A command is killed after `THEGAN_BASH_TIMEOUT` seconds (default 60).
 
+### Tests in the project's suite
+
+`--integrate-tests --unsafe` (it implies `--verify-with-tests`) puts the test where a maintainer would
+put it: in the project's own test suite, with its framework, layout and runner.
+
+- Each finding gets a copy of the project in `<output>/verify/NN/project/`: the files git lists
+  (tracked, and untracked but not ignored), with `node_modules`, `target`, `vendor`, `.venv` and
+  `venv` linked rather than copied. The copy is committed once into a fresh git repository; the
+  project's own repository is never touched. It must be a git repository.
+- The model works in the copy: `read`, `grep`, `list`, `write_file` and `shell` all start there. It
+  is told to find out how the project tests, add its test beside the tests of the reported code,
+  and run only that test with the project's runner.
+- Before a `reproduced` or `not_reproduced` is accepted, the copy may differ from its commit only in
+  the files the model names as its test, and each named file must differ. A change to the code
+  under test, its configuration or a stray file is refused, with the file named. The exit-status
+  check is the same as above.
+- The diff of the test files is the finding's `verify/NN/test.patch` (`patch` on the verification in
+  `findings.json`, a `Patch:` line in `review.md`). The patches of every **reproduced** finding are
+  gathered in `verify/tests.patch`; paths are relative to `--repo`:
+
+  ```sh
+  git apply --check .errwise/verify/tests.patch && git apply .errwise/verify/tests.patch
+  ```
+
+  Each patch is made against the reviewed project on its own. Two that change the same test file
+  may not apply together; apply the per-finding patches one by one then.
+
+**An integrated test fails while the defect is present.** It is not marked skipped, expected to fail
+or to-do: the patch is a regression test, and it goes in together with the fix — or it turns the
+suite red. That is deliberate: a known defect should be visible, not silenced by a marker.
+
+Linked directories are shared: a build in the copy writes into the project's own `target/`, for
+instance, and a test that writes into `node_modules` writes into the project's. In the container
+recommended below that is the container's copy.
+
 ### Run it in a container
 
 **`--verify-with-tests` runs commands the model chose, as your user, with your files, your
@@ -547,6 +583,7 @@ Written to `--output` (default `.errwise/`):
 | `run.json` | status, model, sampling, scope, prompt/schema hashes, endpoint, `categories`, `agreement`, `refutation`, `usage_total` |
 | `refutation.jsonl`, `refute-cache.jsonl` | the counter-check progress and its cache |
 | `verification.jsonl`, `verify/NN/` | `--verify-with-tests`: the progress log, and each finding's test with its `trace.jsonl` |
+| `verify/NN/project/`, `verify/NN/test.patch`, `verify/tests.patch` | `--integrate-tests`: the project copy with the test, its patch, and the reproducing patches together |
 | `coverage.json` | reviewed and skipped files (repo mode) |
 | `units/unit-NNN/status.json`, `rounds.jsonl` | per-unit attempts and the live round log |
 

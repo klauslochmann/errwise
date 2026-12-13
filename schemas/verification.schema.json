@@ -16,12 +16,12 @@
     },
     "test_files": {
       "type": "array",
-      "description": "The files you wrote for the test, relative to the scratch directory. Empty only for inconclusive.",
+      "description": "The files you wrote or changed for the test, relative to the directory your tools work in. Empty only for inconclusive.",
       "items": { "type": "string" }
     },
     "command": {
       "type": "string",
-      "description": "The shell command that runs the test, from the scratch directory. errwise runs it once more before it accepts the verdict. Empty only for inconclusive."
+      "description": "The shell command that runs the test, from the directory your tools work in. errwise runs it once more before it accepts the verdict. Empty only for inconclusive."
     }
   }
 }
