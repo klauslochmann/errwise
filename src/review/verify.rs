@@ -662,7 +662,7 @@ impl Shell {
     /// marker; a command that is killed leaves no marker, and no status.
     fn run_checked(&self, command: &str) -> Rerun {
         let text = self.run(&format!(
-            "( {command}\n)\nprintf '\\n{EXIT_MARKER}%s\\n' \"$?\""
+            "( {command}\n) 2>&1\nprintf '\\n{EXIT_MARKER}%s\\n' \"$?\""
         ));
         let (output, exit_code) = match text.rfind(EXIT_MARKER) {
             Some(at) => {
@@ -831,6 +831,16 @@ mod tests {
         let failed = shell.run_checked("echo broken; exit 3");
         assert_eq!(failed.exit_code, Some(3));
         assert_eq!(failed.output.trim(), "broken");
+
+        // stderr is kept: it is where a failed assertion says why, and the
+        // shell tool would otherwise append it after the exit marker.
+        let asserted = shell.run_checked("echo out; echo 'AssertionError: why' >&2; exit 1");
+        assert_eq!(asserted.exit_code, Some(1));
+        assert!(
+            asserted.output.contains("AssertionError: why"),
+            "{}",
+            asserted.output
+        );
 
         let passed = shell.run_checked("true");
         assert_eq!(passed.exit_code, Some(0));
