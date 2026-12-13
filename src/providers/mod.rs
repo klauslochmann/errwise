@@ -34,6 +34,9 @@ pub const CURATION_QUESTIONS_SCHEMA: &str =
 pub const REFUTE_TOOL_NAME: &str = "submit_refutation";
 pub const REFUTE_SYSTEM_PROMPT: &str = include_str!("../../prompts/refute.md");
 pub const REFUTE_SCHEMA: &str = include_str!("../../schemas/refutation.schema.json");
+pub const VERIFY_TOOL_NAME: &str = "submit_verification";
+pub const VERIFY_SYSTEM_PROMPT: &str = include_str!("../../prompts/verify.md");
+pub const VERIFY_SCHEMA: &str = include_str!("../../schemas/verification.schema.json");
 
 // The one prompt without a scope suffix: grouping a repository's files does not
 // vary with the error-handling/reliability vocabulary.
@@ -649,6 +652,18 @@ pub fn refutation_contract() -> Result<ToolContract> {
         tool_name: REFUTE_TOOL_NAME,
         description: "Report one refutation verdict for the finding. Never assign severity.",
         parameters: schema_parameters(REFUTE_SCHEMA)?,
+    })
+}
+
+/// The contract of `--verify-with-tests`: one verdict per finding, backed by a
+/// test the model wrote and ran.
+pub fn verification_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: VERIFY_SYSTEM_PROMPT,
+        tool_name: VERIFY_TOOL_NAME,
+        description: "Report one verification verdict for the finding, with the test that \
+                      decides it. errwise runs the command again before it accepts the verdict.",
+        parameters: schema_parameters(VERIFY_SCHEMA)?,
     })
 }
 

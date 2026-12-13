@@ -103,6 +103,17 @@ const REVIEW_CONTEXT_RESERVE: u64 = 16_384;
 /// the next turn of the same loop.
 pub(super) type Submit = Arc<dyn Fn(&Value) -> std::result::Result<String, String> + Send + Sync>;
 
+/// A tool a caller adds beside the read-only inspectors and the submission.
+///
+/// Only the verification pass uses this: it hands the model a shell and a
+/// file writer, both rooted in a scratch directory. Every other turn passes
+/// none, so its registry stays read-only.
+pub(super) struct ExtraTool {
+    pub name: &'static str,
+    pub spec: Value,
+    pub handler: Arc<dyn Fn(&Value) -> String + Send + Sync>,
+}
+
 /// What one agent turn produced.
 pub(super) struct Turn {
     /// The submission that validated. `None` means the model never landed one.
@@ -146,6 +157,9 @@ pub(super) struct TurnRequest<'a> {
     /// without a root, and off there.
     pub require_inspection: bool,
     pub trace: Option<&'a Path>,
+    /// Tools offered besides the inspectors and the submission. Empty for
+    /// every read-only turn.
+    pub extra_tools: Vec<ExtraTool>,
 }
 
 /// Run one agent turn: Thegan's loop, Thegan's read-only `read`, `grep` and
@@ -170,6 +184,7 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
         max_steps,
         require_inspection,
         trace,
+        extra_tools,
     } = request;
 
     let Some(thegan_provider) = provider.thegan_provider() else {
@@ -215,7 +230,7 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
         Some(files) if !files.is_empty() => registry.with_files(files.iter()),
         _ => registry,
     };
-    let allowed: Vec<String> = match root {
+    let mut allowed: Vec<String> = match root {
         Some(_) => ALLOWED_TOOLS
             .iter()
             .filter(|name| **name != TOOL_NAME)
@@ -224,6 +239,12 @@ pub(super) async fn run_turn(request: TurnRequest<'_>) -> std::result::Result<Tu
             .collect(),
         None => vec![tool_name.to_string()],
     };
+    let mut registry = registry;
+    for tool in extra_tools {
+        allowed.push(tool.name.to_string());
+        let handler = tool.handler;
+        registry = registry.with_tool(tool.name, tool.spec, move |args: &Value| handler(args));
+    }
     let registry = registry
         .with_tool(tool_name, spec, move |args: &Value| {
             if require_inspection && !handler_inspected.load(std::sync::atomic::Ordering::Relaxed) {
@@ -502,6 +523,7 @@ pub(super) async fn submit_inventory(
         max_steps,
         require_inspection: true,
         trace,
+        extra_tools: Vec::new(),
     })
     .await
     {

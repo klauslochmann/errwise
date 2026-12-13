@@ -23,8 +23,10 @@ use crate::workspace::Workspace;
 
 pub mod multi;
 pub mod refute;
+pub mod verify;
 
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
+pub use verify::{VerificationSummary, VerifyOptions};
 
 /// One review, run on Thegan's agent loop. Kept in its own module so the
 /// deterministic harness in this file stays readable: only `submit_inventory` lives
@@ -141,6 +143,7 @@ pub(crate) async fn one_shot_billed(
         max_steps,
         require_inspection: false,
         trace: None,
+        extra_tools: Vec::new(),
     })
     .await
     .map_err(|error| anyhow::anyhow!(error))?;
@@ -231,6 +234,7 @@ impl KernelOptions {
             sampling: self.sampling.clone(),
             max_steps: self.max_steps,
             refute: self.refute.clone(),
+            verify: VerifyOptions::default(),
             units: self.units.clone(),
             phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
@@ -279,6 +283,9 @@ pub struct ReviewOptions {
     pub max_steps: usize,
     /// The adversarial counter-check for blocking findings.
     pub refute: RefuteOptions,
+    /// `--verify-with-tests`: a model writes and runs a test per finding.
+    /// Off unless the command line asked for it.
+    pub verify: VerifyOptions,
     /// How a repo-wide run forms its units. `off` keeps the single turn over
     /// every file; `pack` splits by budget; `plan` lets a model group first.
     /// Only repo mode has more than one unit; a diff run is small by nature.
@@ -321,7 +328,11 @@ pub struct RunReport {
     /// from before the counter-check existed.
     #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
-    /// Every model call of the run summed: planner, review and counter-check.
+    /// The test-writing pass of `--verify-with-tests`, when it ran.
+    #[serde(default, skip_serializing_if = "VerificationSummary::is_off")]
+    pub verification: VerificationSummary,
+    /// Every model call of the run summed: planner, review, counter-check and
+    /// verification.
     #[serde(default)]
     pub usage_total: UsageTotals,
     /// SHA-256 over the canonical raw findings and
@@ -970,6 +981,7 @@ impl UnitTurn {
 pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
     refute_provider: Option<&'a dyn ReviewProvider>,
+    verify_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> Reviewer<'a> {
@@ -977,12 +989,19 @@ impl<'a> Reviewer<'a> {
         Self {
             provider,
             refute_provider: None,
+            verify_provider: None,
         }
     }
 
     /// Use a different model for the counter-check than for the review.
     pub fn with_refute_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
         self.refute_provider = Some(provider);
+        self
+    }
+
+    /// Use a different model for `--verify-with-tests` than for the review.
+    pub fn with_verify_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.verify_provider = Some(provider);
         self
     }
 
@@ -1804,6 +1823,16 @@ impl<'a> Reviewer<'a> {
             &options.output_dir,
         )
         .await?;
+        // After the counter-check, so a refuted finding is not tested; before
+        // the artefacts are written, so they carry the verdicts.
+        let verification = verify::verify_findings(
+            &mut report,
+            &options.verify,
+            workspace.root(),
+            self.verify_provider.unwrap_or(self.provider),
+            &options.output_dir,
+        )
+        .await?;
         let blocking = report.blocks(options.baseline_aware);
         // A counter-check that never returned a verdict is a technical failure,
         // not a considered `unsure`, and it must be visible: exit 2 rather than
@@ -1914,10 +1943,15 @@ impl<'a> Reviewer<'a> {
             protocol_retries,
             warnings,
             usage_total: UsageTotals::of(
-                planner_usage.iter().chain(&usage).chain(&refutation.usage),
+                planner_usage
+                    .iter()
+                    .chain(&usage)
+                    .chain(&refutation.usage)
+                    .chain(&verification.usage),
             ),
             usage,
             refutation,
+            verification,
             input_fingerprint,
             environment,
         };
@@ -2721,6 +2755,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
+            verify: VerifyOptions::default(),
             units: UnitPlan::off(),
         }
     }
@@ -3435,6 +3470,7 @@ mod tests {
             sampling: SamplingOptions::default(),
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
+            verify: VerifyOptions::default(),
             units: UnitPlan::off(),
         };
         let provider = ScriptedProvider::new(vec![Ok(tool_round(

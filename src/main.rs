@@ -336,6 +336,28 @@ struct ReviewArgs {
     /// Only block on new/changed findings when a baseline is active.
     #[arg(long)]
     baseline_aware: bool,
+    /// Let a model write and run a test for every finding the counter-check
+    /// did not refute, and record whether it reproduced the defect. The model
+    /// gets a shell: it runs commands as your user, with your files and your
+    /// network. Requires `--unsafe`; run it inside a container.
+    #[arg(long)]
+    verify_with_tests: bool,
+    /// Allow what `--verify-with-tests` does: shell commands chosen by the
+    /// model, without isolation.
+    #[arg(long = "unsafe")]
+    allow_unsafe: bool,
+    /// Model for `--verify-with-tests`; defaults to the review model.
+    #[arg(long, env = "ERRWISE_VERIFY_MODEL")]
+    verify_model: Option<String>,
+    /// Largest number of findings tested per run.
+    #[arg(long, default_value_t = errwise::review::verify::DEFAULT_VERIFY_MAX)]
+    verify_max: usize,
+    /// Model rounds one verification may use.
+    #[arg(long, default_value_t = errwise::review::verify::DEFAULT_VERIFY_STEPS)]
+    verify_steps: usize,
+    /// Verifications in flight at once.
+    #[arg(long, default_value_t = errwise::review::verify::DEFAULT_VERIFY_PARALLEL)]
+    verify_parallel: usize,
 }
 
 /// Flags of `exploration`.
@@ -491,6 +513,13 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         if refuted {
             marker.push_str(" REFUTED");
         }
+        if finding
+            .verification
+            .as_ref()
+            .is_some_and(|verification| verification.reproduced())
+        {
+            marker.push_str(" REPRODUCED");
+        }
         println!(
             "{}:{}-{} {}{} {}",
             finding.path,
@@ -514,6 +543,29 @@ fn print_refutation(summary: &errwise::review::RefutationSummary) {
     if summary.skipped > 0 {
         println!(
             "errwise: refute skipped {} finding(s) past --refute-max",
+            summary.skipped
+        );
+    }
+}
+
+/// One line about `--verify-with-tests`, when it ran.
+fn print_verification(summary: &errwise::review::VerificationSummary) {
+    if summary.is_off() {
+        return;
+    }
+    println!(
+        "errwise: verify {} candidate(s), {} reproduced, {} not reproduced, {} inconclusive, \
+         {} error(s), {} call(s) — tests in verify/",
+        summary.candidates,
+        summary.reproduced,
+        summary.not_reproduced,
+        summary.inconclusive,
+        summary.errors,
+        summary.calls
+    );
+    if summary.skipped > 0 {
+        println!(
+            "errwise: verify skipped {} finding(s) past --verify-max",
             summary.skipped
         );
     }
@@ -577,6 +629,7 @@ fn pipeline_options(
             parallel: common.refute_parallel,
             cache_path: common.refute_cache.clone(),
         },
+        verify: errwise::review::VerifyOptions::default(),
         units: unit_plan(common),
     }
 }
@@ -1033,7 +1086,32 @@ async fn run(cli: Cli) -> Result<i32> {
                 rules: rules_path,
                 baseline,
                 baseline_aware,
+                verify_with_tests,
+                allow_unsafe,
+                verify_model,
+                verify_max,
+                verify_steps,
+                verify_parallel,
             } = args;
+            // The one flag that hands the model a shell needs a second one
+            // that says the user means it. Checked first, so a run that would
+            // be refused never calls a model.
+            if verify_with_tests && !allow_unsafe {
+                anyhow::bail!(
+                    "--verify-with-tests lets the model run shell commands as your user, without \
+                     isolation; add --unsafe to allow it, and run it inside a container \
+                     (see docs/documentation.md)"
+                );
+            }
+            if allow_unsafe && !verify_with_tests {
+                eprintln!("errwise: warning: --unsafe has no effect without --verify-with-tests");
+            }
+            if verify_with_tests {
+                eprintln!(
+                    "errwise: warning: --verify-with-tests --unsafe: the model will run shell \
+                     commands as your user; errwise does not isolate them"
+                );
+            }
             // Load the rules before anything else, for the same reason the
             // prompt extension is loaded up front: a bad rule file has to fail
             // once, not after a multi-run has created output directories.
@@ -1073,6 +1151,20 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             // Kept for the run's closing line; the run gets its own copy.
             options.rules = rules.clone();
+            options.verify = errwise::review::VerifyOptions {
+                enabled: verify_with_tests,
+                max: verify_max,
+                steps: verify_steps,
+                parallel: verify_parallel,
+            };
+            let verify_provider = match &verify_model {
+                Some(model) if verify_with_tests => Some(errwise::providers::make_provider(
+                    args.provider,
+                    model.clone(),
+                    options.sampling.clone(),
+                )?),
+                _ => None,
+            };
 
             // The counter-check may use a different (usually cheaper) model.
             let refute_provider = match &args.refute_model {
@@ -1102,8 +1194,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 if let Some(refute_provider) = &refute_provider {
                     reviewer = reviewer.with_refute_provider(refute_provider);
                 }
+                if let Some(verify_provider) = &verify_provider {
+                    reviewer = reviewer.with_verify_provider(verify_provider);
+                }
                 let outcome = reviewer.run(&options).await?;
                 print_refutation(&outcome.run.refutation);
+                print_verification(&outcome.run.verification);
                 println!(
                     "errwise: {} finding(s), exit {} — artifacts in {}",
                     outcome.report.findings.len(),
@@ -1142,6 +1238,9 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(refute_provider) = &refute_provider {
                 reviewer = reviewer.with_refute_provider(refute_provider);
+            }
+            if let Some(verify_provider) = &verify_provider {
+                reviewer = reviewer.with_verify_provider(verify_provider);
             }
             let outcome = reviewer.run(&multi_options).await?;
             println!(
@@ -1191,6 +1290,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             }
             print_refutation(&outcome.run.refutation);
+            print_verification(&outcome.run.verification);
             print_findings(&outcome.report);
             print_usage(&outcome.run.usage_total);
             Ok(outcome.run.exit_code)

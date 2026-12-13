@@ -214,7 +214,11 @@ pub struct MultiRunReport {
     /// from before the counter-check existed.
     #[serde(default, skip_serializing_if = "RefutationSummary::is_off")]
     pub refutation: RefutationSummary,
-    /// Every model call of all runs, the dedup and the counter-check summed.
+    /// The test-writing pass of `--verify-with-tests`, when it ran on the union.
+    #[serde(default, skip_serializing_if = "super::VerificationSummary::is_off")]
+    pub verification: super::VerificationSummary,
+    /// Every model call of all runs, the dedup, the counter-check and the
+    /// verification summed.
     #[serde(default)]
     pub usage_total: UsageTotals,
     /// SHA-256 over the union findings and the effective policy: the identity of
@@ -243,6 +247,7 @@ pub struct MultiReviewer<'a> {
     provider: &'a dyn ReviewProvider,
     dedup_provider: Option<&'a dyn ReviewProvider>,
     refute_provider: Option<&'a dyn ReviewProvider>,
+    verify_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> MultiReviewer<'a> {
@@ -251,6 +256,7 @@ impl<'a> MultiReviewer<'a> {
             provider,
             dedup_provider: None,
             refute_provider: None,
+            verify_provider: None,
         }
     }
 
@@ -263,6 +269,12 @@ impl<'a> MultiReviewer<'a> {
     /// Use a different model for the counter-check than for the review.
     pub fn with_refute_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
         self.refute_provider = Some(provider);
+        self
+    }
+
+    /// Use a different model for `--verify-with-tests` than for the review.
+    pub fn with_verify_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.verify_provider = Some(provider);
         self
     }
 
@@ -308,6 +320,8 @@ impl<'a> MultiReviewer<'a> {
             // ones the gate reads, and the union pass would redo the whole check
             // (the caches are keyed per output directory, so nothing is reused).
             run_options.refute.mode = super::refute::RefuteMode::Off;
+            // The same for the tests: they run once, on the union.
+            run_options.verify.enabled = false;
             write_progress(
                 options,
                 &output,
@@ -490,6 +504,14 @@ impl<'a> MultiReviewer<'a> {
             &output,
         )
         .await?;
+        let verification = super::verify::verify_findings(
+            &mut report,
+            &options.review.verify,
+            workspace.root(),
+            self.verify_provider.unwrap_or(self.provider),
+            &output,
+        )
+        .await?;
         let blocking = report.blocks(options.review.baseline_aware);
         let runs_failed = failures.len();
         // A run some of whose units failed still counts as completed — its
@@ -556,7 +578,11 @@ impl<'a> MultiReviewer<'a> {
 
         let mut usage_total = sum_runs(&summaries);
         usage_total.add(&UsageTotals::of(
-            dedup_report.usage.iter().chain(&refutation.usage),
+            dedup_report
+                .usage
+                .iter()
+                .chain(&refutation.usage)
+                .chain(&verification.usage),
         ));
         let environment = outcomes[0].run.environment.clone();
         // The union fingerprint carries the same domain tag as the runs it was
@@ -586,6 +612,7 @@ impl<'a> MultiReviewer<'a> {
             dedup: dedup_report,
             agreement,
             refutation,
+            verification,
             usage_total,
             input_fingerprint,
             environment,
@@ -928,6 +955,7 @@ async fn call_adjudication(
         max_steps: 2,
         require_inspection: false,
         trace: None,
+        extra_tools: Vec::new(),
     })
     .await
     .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1907,6 +1935,12 @@ mod tests {
         /// Whether the counter-check's reading round has been answered. The pass
         /// reads before its verdict is accepted.
         refutation_read: std::sync::Arc<std::sync::Mutex<bool>>,
+        /// Rounds for `--verify-with-tests`, each a tool call `(name,
+        /// arguments)`. Empty unless a test asked for them.
+        verifications:
+            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(String, Value)>>>,
+        /// What the verification turn was shown as tool results, in order.
+        verification_results: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         dedup_prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
@@ -1920,9 +1954,24 @@ mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refutation_read: std::sync::Arc::new(std::sync::Mutex::new(false)),
+                verifications: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                verification_results: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 dedup_prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }
+        }
+
+        /// Script the verification turn: one tool call per round.
+        fn with_verifications(mut self, rounds: Vec<(&str, Value)>) -> Self {
+            self.verifications = std::sync::Arc::new(std::sync::Mutex::new(
+                rounds
+                    .into_iter()
+                    .map(|(name, arguments)| (name.to_string(), arguments))
+                    .collect(),
+            ));
+            self
         }
 
         /// Script the counter-check's verdicts, one per finding.
@@ -1999,6 +2048,19 @@ mod tests {
         }
     }
 
+    /// One round that calls `name` with `arguments`.
+    fn call_completion(name: &str, arguments: &Value) -> Completion {
+        Completion {
+            payload: arguments.clone(),
+            usage: Some(json!({"total_tokens": 3})),
+            model: "deepseek/deepseek-v4.1-flash".into(),
+            metadata: Default::default(),
+            raw_response: json!({"choices": [{"message": {"tool_calls": [
+                {"id": format!("call_{name}"), "type": "function", "function": {"name": name, "arguments": arguments.to_string()}}
+            ]}}]}),
+        }
+    }
+
     /// One counter-check verdict, in the shape the refutation tool expects.
     fn refutation_completion(payload: Value) -> Completion {
         Completion {
@@ -2061,7 +2123,27 @@ mod tests {
             let refutation = tools
                 .iter()
                 .any(|tool| tool["function"]["name"].as_str() == Some("submit_refutation"));
-            let completion = if adjudication {
+            let verification = tools
+                .iter()
+                .any(|tool| tool["function"]["name"].as_str() == Some("submit_verification"));
+            let completion = if verification {
+                if let Some(last) = incoming.last() {
+                    let value = serde_json::to_value(last).unwrap_or(Value::Null);
+                    if value["role"] == "tool" {
+                        self.verification_results
+                            .lock()
+                            .unwrap()
+                            .push(value["content"].as_str().unwrap_or_default().to_string());
+                    }
+                }
+                let (name, arguments) = self
+                    .verifications
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted verification ran out of rounds");
+                call_completion(&name, &arguments)
+            } else if adjudication {
                 self.dedup_prompts.lock().unwrap().push(String::new());
                 let payload = self
                     .verdicts
@@ -2312,6 +2394,7 @@ mod tests {
                 sampling: SamplingOptions::default(),
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
                 refute: crate::review::RefuteOptions::default(),
+                verify: crate::review::VerifyOptions::default(),
                 units: crate::units::UnitPlan::off(),
             },
             runs,
@@ -2397,6 +2480,124 @@ mod tests {
         assert_eq!(outcome.run.refutation.mode, "all");
         assert_eq!(outcome.run.refutation.candidates, 1);
         assert_eq!(outcome.run.refutation.errors, 0);
+    }
+
+    /// `--verify-with-tests` runs once, on the union: the model writes a test
+    /// into its scratch directory, runs it, and a `reproduced` is accepted only
+    /// after errwise's own run of the command fails too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_union_is_verified_by_a_test_errwise_runs_again() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload(17, 19, "commit failure is swallowed"),
+            ],
+            vec![],
+        )
+        .with_verifications(vec![
+            (
+                "write_file",
+                json!({"path": "repro.sh", "content": "echo defect shown; exit 1\n"}),
+            ),
+            ("shell", json!({"command": "sh repro.sh"})),
+            (
+                "submit_verification",
+                json!({
+                    "verdict": "reproduced",
+                    "reason": "the script shows the defect",
+                    "test_files": ["repro.sh"],
+                    "command": "sh repro.sh"
+                }),
+            ),
+        ]);
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        options.review.verify.enabled = true;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        for run in &outcome.runs {
+            assert!(
+                run.run.verification.is_off(),
+                "an inner run must not verify"
+            );
+        }
+        assert_eq!(outcome.run.verification.candidates, 1);
+        assert_eq!(outcome.run.verification.reproduced, 1);
+        let verification = outcome.report.findings[0]
+            .verification
+            .as_ref()
+            .expect("the union finding carries the verdict");
+        assert_eq!(verification.verdict, "reproduced");
+        assert_eq!(verification.exit_code, Some(1));
+        assert!(
+            verification.output.contains("defect shown"),
+            "{verification:?}"
+        );
+        let directory = std::path::Path::new(&verification.directory);
+        assert!(directory.join("repro.sh").is_file());
+        assert!(directory.starts_with(output.path().canonicalize().unwrap().join("verify")));
+        // The shell ran in the scratch directory, not in the project.
+        assert!(!repo.path().join("repro.sh").exists());
+        let results = provider.verification_results.lock().unwrap().clone();
+        assert!(results[1].contains("defect shown"), "{results:?}");
+        // The artefacts say so too.
+        let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
+        assert!(
+            markdown.contains("Verification: `reproduced`"),
+            "{markdown}"
+        );
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(output.path().join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["verification"]["reproduced"], 1);
+        assert!(output.path().join("verification.jsonl").is_file());
+    }
+
+    /// A `reproduced` whose command exits 0 when errwise runs it is refused,
+    /// and the model is shown why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reproduction_that_passes_is_refused() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider =
+            ScriptedProvider::new(vec![payload(17, 19, "commit failure is swallowed")], vec![])
+                .with_verifications(vec![
+                    ("write_file", json!({"path": "t.sh", "content": "exit 0\n"})),
+                    ("shell", json!({"command": "sh t.sh"})),
+                    (
+                        "submit_verification",
+                        json!({
+                            "verdict": "reproduced",
+                            "reason": "it fails",
+                            "test_files": ["t.sh"],
+                            "command": "sh t.sh"
+                        }),
+                    ),
+                    (
+                        "submit_verification",
+                        json!({
+                            "verdict": "inconclusive",
+                            "reason": "the failure cannot be provoked here",
+                            "test_files": [],
+                            "command": ""
+                        }),
+                    ),
+                ]);
+        let mut options = multi_options(repo.path(), output.path(), 1, DedupMode::Exact);
+        options.review.verify.enabled = true;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        let results = provider.verification_results.lock().unwrap().clone();
+        assert!(
+            results[2].contains("exited 0"),
+            "the refusal names the contradiction: {results:?}"
+        );
+        let verification = outcome.report.findings[0].verification.as_ref().unwrap();
+        assert_eq!(verification.verdict, "inconclusive");
+        assert_eq!(outcome.run.verification.inconclusive, 1);
     }
 
     /// The exploration pipeline goes through the same path, so its inner runs
