@@ -175,9 +175,12 @@ pub struct Refutation {
 /// that tries to reproduce the defect, and errwise ran its command once more
 /// before it accepted the verdict.
 ///
-/// Informational only. A verification never changes whether a finding blocks:
-/// the test runs with the model's choice of commands, and a reproduction is
-/// evidence for a human to look at, not a decision.
+/// One verdict changes the finding: `not_reproduced` — a test drove the
+/// reported path and the code behaved correctly — makes it a likely false
+/// positive, like a refutation, and so removes its block. `reproduced` adds
+/// nothing a finding does not already have: a verification, like the
+/// counter-check, can only ever remove a block. `inconclusive` and `error`
+/// leave the finding as it was: no test is no evidence either way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Verification {
     /// `reproduced`, `not_reproduced`, `inconclusive`, or `error` when the pass
@@ -212,6 +215,11 @@ pub struct Verification {
 impl Verification {
     pub fn reproduced(&self) -> bool {
         self.verdict == "reproduced"
+    }
+
+    /// A test drove the reported path and the code behaved correctly.
+    pub fn not_reproduced(&self) -> bool {
+        self.verdict == "not_reproduced"
     }
 }
 
@@ -360,6 +368,13 @@ impl ScoredFinding {
         {
             return false;
         }
+        if self
+            .verification
+            .as_ref()
+            .is_some_and(Verification::not_reproduced)
+        {
+            return false;
+        }
         if !self.agreement.as_ref().is_none_or(|a| a.quorum) {
             return false;
         }
@@ -381,6 +396,15 @@ impl ScoredFinding {
     /// finding nobody could settle. Only `stands` leaves the question to the
     /// gate — which is [`Self::blocks`], so the two can never disagree.
     pub fn category(&self, baseline_aware: bool) -> Category {
+        // A test that ran the reported path and passed is evidence from the
+        // code itself, so it counts like a refutation.
+        if self
+            .verification
+            .as_ref()
+            .is_some_and(Verification::not_reproduced)
+        {
+            return Category::LikelyFalsePositive;
+        }
         match self.refutation.as_ref().map(|r| r.verdict.as_str()) {
             Some("refuted") => Category::LikelyFalsePositive,
             Some("unsure") => Category::NonBlocking,
@@ -611,6 +635,51 @@ mod tests {
         no_rules.gate = None;
         assert_eq!(no_rules.category(false), Category::Blocking);
         assert!(no_rules.blocks(false));
+    }
+
+    fn verification(verdict: &str) -> Verification {
+        Verification {
+            verdict: verdict.into(),
+            reason: "because".into(),
+            directory: String::new(),
+            test_files: Vec::new(),
+            command: String::new(),
+            exit_code: None,
+            output: String::new(),
+            patch: String::new(),
+            model: "m".into(),
+            usage: None,
+        }
+    }
+
+    /// A test that drove the reported path and passed makes the finding a
+    /// likely false positive, like a refutation; every other verdict leaves
+    /// the finding's decision alone.
+    #[test]
+    fn a_test_that_does_not_reproduce_the_finding_downgrades_it() {
+        let mut passed = blocking_finding();
+        passed.verification = Some(verification("not_reproduced"));
+        assert_eq!(passed.category(false), Category::LikelyFalsePositive);
+        assert!(!passed.blocks(false));
+
+        // It wins over a counter-check that let the finding stand.
+        passed.refutation = Some(refutation("stands"));
+        assert_eq!(passed.category(false), Category::LikelyFalsePositive);
+        assert!(!passed.blocks(false));
+
+        for verdict in ["reproduced", "inconclusive", "error"] {
+            let mut other = blocking_finding();
+            other.verification = Some(verification(verdict));
+            assert_eq!(other.category(false), Category::Blocking, "{verdict}");
+            assert!(other.blocks(false), "{verdict}");
+        }
+
+        // A reproduction never adds a block the gate did not give.
+        let mut advisory = blocking_finding();
+        advisory.gate.as_mut().unwrap().disposition = Disposition::Advisory;
+        advisory.verification = Some(verification("reproduced"));
+        assert_eq!(advisory.category(false), Category::NonBlocking);
+        assert!(!advisory.blocks(false));
     }
 
     /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/model.rs:118.

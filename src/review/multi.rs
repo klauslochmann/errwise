@@ -2600,6 +2600,41 @@ mod tests {
         assert_eq!(outcome.run.verification.inconclusive, 1);
     }
 
+    /// A finding whose test drove the path and passed is a likely false
+    /// positive: it no longer blocks, and the run exits 0.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_finding_the_test_does_not_reproduce_stops_blocking() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider =
+            ScriptedProvider::new(vec![payload(17, 19, "commit failure is swallowed")], vec![])
+                .with_verifications(vec![
+                    ("write_file", json!({"path": "t.sh", "content": "exit 0\n"})),
+                    ("shell", json!({"command": "sh t.sh"})),
+                    (
+                        "submit_verification",
+                        json!({
+                            "verdict": "not_reproduced",
+                            "reason": "the failure is reported to the caller",
+                            "test_files": ["t.sh"],
+                            "command": "sh t.sh"
+                        }),
+                    ),
+                ]);
+        let mut options = multi_options(repo.path(), output.path(), 1, DedupMode::Exact);
+        options.review.verify.enabled = true;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+
+        assert_eq!(outcome.run.verification.not_reproduced, 1);
+        assert_eq!(
+            outcome.report.findings[0].category(false),
+            crate::model::Category::LikelyFalsePositive
+        );
+        assert!(!outcome.run.blocking);
+        assert_eq!(outcome.run.exit_code, 0);
+    }
+
     /// `--integrate-tests`: the test goes into a copy of the project, and the
     /// result is a patch against the project that adds only the test.
     #[cfg(unix)]

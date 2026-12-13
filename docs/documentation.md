@@ -333,7 +333,8 @@ matters.
 Every finding falls into one of **three categories**, and `review.md`, the SARIF and the exit code all
 read the same one:
 
-- **likely false positive** — the counter-check refuted it. `review.md` groups it last; SARIF raises
+- **likely false positive** — the counter-check refuted it, or a `--verify-with-tests` test drove the
+  reported path and passed (`not_reproduced`). `review.md` groups it last; SARIF raises
   it as a `note`.
 - **non-blocking** — reported, not worth a gate: the counter-check could not settle it (`unsure`), or
   a rule marked it `advisory`. SARIF raises it as a `warning`.
@@ -411,8 +412,11 @@ refusal and the output and can fix its test. A `reproduced` therefore always com
 failed when errwise ran it; whether it failed *because of the defect* is the model's claim, and the
 recorded output is there for a human to check.
 
-The verdict is **informational**: it never changes whether a finding blocks or which category it is
-in, and a verification `error` does not change the exit code either. It is recorded on the finding (`verification` in `findings.json`, a `Verification:` line in
+A **`not_reproduced`** finding is downgraded to a **likely false positive**, like a refuted one: it
+no longer blocks, `review.md` lists it last and SARIF raises it as a `note`. The other verdicts change
+nothing: `reproduced` does not add a block (a verification, like the counter-check, only ever removes
+one), and `inconclusive` or `error` is no evidence either way — the finding keeps its decision, and a
+verification `error` does not change the exit code. The verdict is recorded on the finding (`verification` in `findings.json`, a `Verification:` line in
 `review.md`, `properties.verification` in `results.sarif`), summed in `run.json` (`verification`), and
 each test stays in `<output>/verify/NN/` beside a `trace.jsonl` of the model's tool calls.
 `verification.jsonl` is the progress log. The usage counts into `usage_total`.
