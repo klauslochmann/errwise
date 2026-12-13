@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Errwise verification verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "reason", "test_files", "command"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["reproduced", "not_reproduced", "inconclusive"],
+      "description": "reproduced = your test shows the defect and exits non-zero; not_reproduced = your test exercises the reported path, the code behaves correctly, and the test exits 0; inconclusive = you could not build or run a test that decides it."
+    },
+    "reason": {
+      "type": "string",
+      "description": "Two or three sentences: what the test does, what it observed, and why that settles the verdict. For inconclusive, what stood in the way."
+    },
+    "test_files": {
+      "type": "array",
+      "description": "The files you wrote for the test, relative to the scratch directory. Empty only for inconclusive.",
+      "items": { "type": "string" }
+    },
+    "command": {
+      "type": "string",
+      "description": "The shell command that runs the test, from the scratch directory. errwise runs it once more before it accepts the verdict. Empty only for inconclusive."
+    }
+  }
+}
