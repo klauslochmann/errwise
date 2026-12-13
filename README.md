@@ -62,7 +62,7 @@ and the rule file marks `EH-PARTIAL-WRITE` blocking, so the run exits `1`.
 | Whether findings from different runs are the same finding (`--dedup llm`, the default) | the model |
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
-| Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`) | the model writes and runs the test; code runs it again and checks the exit status |
+| Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
 | Whether the finding's rule blocks or is advisory | the rule file |
 | The exit code | code |
 
@@ -197,7 +197,8 @@ The three commands answer three different questions:
 Every finding ends in one of three categories, and `review.md`, the SARIF file and the exit code use
 the same one:
 
-- **likely false positive**: the refutation pass refuted it. Listed last in `review.md`, a `note` in
+- **likely false positive**: the refutation pass refuted it, or a test from `--verify-with-tests`
+  ran the reported path and passed. Listed last in `review.md`, a `note` in
   SARIF.
 - **non-blocking**: reported, but it does not stop the build: its rule is advisory, it missed the
   run quorum, the refutation was `unsure`, or, with `--baseline-aware`, the baseline already knows
@@ -218,8 +219,9 @@ at a time (`--unit-parallel`), and the results are merged in plan order. A diff 
 the refutation pass did not refute, run it, and report `reproduced`, `not_reproduced` or
 `inconclusive`. A test fails while the defect is present. Errwise runs the command once more and
 refuses a verdict whose exit status contradicts it. The tests stay in `<output>/verify/`, and the
-verdict appears in `review.md`, `findings.json` and SARIF. It is evidence for a human and never
-changes whether a finding blocks.
+verdict appears in `review.md`, `findings.json` and SARIF. A finding whose test passed
+(`not_reproduced`) is downgraded to a likely false positive and no longer blocks; the other verdicts
+leave the finding as it was.
 
 `--integrate-tests --unsafe` goes one step further. The model adds each test to the project's own
 test suite, in a copy of the project, using its framework and runner. Errwise accepts the verdict

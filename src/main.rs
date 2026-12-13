@@ -527,6 +527,13 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         {
             marker.push_str(" REPRODUCED");
         }
+        if finding
+            .verification
+            .as_ref()
+            .is_some_and(|verification| verification.not_reproduced())
+        {
+            marker.push_str(" NOT-REPRODUCED");
+        }
         println!(
             "{}:{}-{} {}{} {}",
             finding.path,

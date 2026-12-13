@@ -151,8 +151,14 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             if let Some(verification) = &finding.verification {
                 let _ = writeln!(
                     out,
-                    "- Verification: `{}` — {}",
-                    verification.verdict, verification.reason
+                    "- Verification: `{}` — {}{}",
+                    verification.verdict,
+                    verification.reason,
+                    if verification.not_reproduced() {
+                        " · **not blocking**"
+                    } else {
+                        ""
+                    }
                 );
                 if !verification.command.is_empty() {
                     let files = verification

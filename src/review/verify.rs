@@ -21,8 +21,9 @@
 //! model can fix its test. The status and the output of that run are recorded
 //! with the verdict.
 //!
-//! A verification is informational. It never changes whether a finding
-//! blocks: a reproduction is evidence for a human to look at.
+//! A `not_reproduced` makes the finding a likely false positive and removes
+//! its block, like a refutation. Every other verdict leaves the finding as it
+//! was: a reproduction is evidence for a human, and no test is no evidence.
 //!
 //! `--integrate-tests` changes where the test lives. Each finding gets a copy
 //! of the project in `verify/NN/project/`, committed once into a fresh git
