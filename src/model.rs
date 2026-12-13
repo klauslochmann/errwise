@@ -171,6 +171,46 @@ pub struct Refutation {
     pub usage: Option<serde_json::Value>,
 }
 
+/// The outcome of `--verify-with-tests` on one finding: the model wrote a test
+/// that tries to reproduce the defect, and errwise ran its command once more
+/// before it accepted the verdict.
+///
+/// Informational only. A verification never changes whether a finding blocks:
+/// the test runs with the model's choice of commands, and a reproduction is
+/// evidence for a human to look at, not a decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Verification {
+    /// `reproduced`, `not_reproduced`, `inconclusive`, or `error` when the pass
+    /// produced no verdict at all.
+    pub verdict: String,
+    pub reason: String,
+    /// The scratch directory the test lives in, as errwise created it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub directory: String,
+    /// The test files, relative to `directory`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_files: Vec<String>,
+    /// The command that runs the test, from `directory`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// The exit status of errwise's own run of `command`. A test exits
+    /// non-zero while the defect is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The tail of that run's output.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
+}
+
+impl Verification {
+    pub fn reproduced(&self) -> bool {
+        self.verdict == "reproduced"
+    }
+}
+
 impl Refutation {
     pub fn refuted(&self) -> bool {
         self.verdict == "refuted"
@@ -262,6 +302,9 @@ pub struct ScoredFinding {
     /// Set only when the refutation pass ran on this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refutation: Option<Refutation>,
+    /// Set only when `--verify-with-tests` ran on this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
 }
 
 impl ScoredFinding {
@@ -283,6 +326,7 @@ impl ScoredFinding {
             confidence: finding.confidence,
             agreement: None,
             refutation: None,
+            verification: None,
         }
     }
 

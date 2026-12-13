@@ -89,6 +89,14 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "verdict": refutation.verdict,
                         "reason": refutation.reason,
                         "evidence": refutation.evidence,
+                    })),
+                    "verification": finding.verification.as_ref().map(|verification| json!({
+                        "verdict": verification.verdict,
+                        "reason": verification.reason,
+                        "directory": verification.directory,
+                        "testFiles": verification.test_files,
+                        "command": verification.command,
+                        "exitCode": verification.exit_code,
                     }))
                 }
             })

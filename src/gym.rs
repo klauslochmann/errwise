@@ -595,6 +595,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         sampling,
         max_steps: options.max_steps,
         refute: crate::review::RefuteOptions::default(),
+        verify: crate::review::VerifyOptions::default(),
         // The benchmark pins the unit mode: its numbers are only comparable
         // against runs that selected the same way.
         units: crate::units::UnitPlan::off(),
@@ -717,6 +718,7 @@ mod tests {
             confidence: 0.5,
             agreement: None,
             refutation: None,
+            verification: None,
         }
     }
 

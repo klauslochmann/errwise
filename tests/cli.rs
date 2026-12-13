@@ -79,6 +79,42 @@ fn the_round_budget_is_documented_and_has_a_default() {
     assert!(!help.contains("--agentic"));
 }
 
+/// The flag that hands the model a shell is refused without `--unsafe`, before
+/// any model is called or any output is written.
+#[test]
+fn verify_with_tests_needs_unsafe() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            fixture("tests/fixtures/source").to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--model",
+            "deepseek/deepseek-v4.1-flash",
+            "--verify-with-tests",
+        ])
+        .env("OPENROUTER_API_KEY", "unused")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--unsafe"), "{stderr}");
+    assert!(stderr.contains("container"), "{stderr}");
+    assert!(!out.exists(), "a refused run must not create its output");
+
+    let help = errwise()
+        .args(["review", "repo", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--verify-with-tests"));
+    assert!(help.contains("--unsafe"));
+}
+
 #[test]
 fn gym_prepare_creates_a_repo_and_counts_the_corpus() {
     let dir = tempfile::tempdir().unwrap();

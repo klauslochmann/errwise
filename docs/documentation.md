@@ -97,6 +97,7 @@ Key flags and defaults:
 | `--strict` | off | confine the read tools to the reviewed files |
 | `--baseline` / `--baseline-aware` | — | only `new` findings block |
 | `--extend-prompt` | — | append project rules to the built-in prompt |
+| `--verify-with-tests --unsafe` | off | a model writes and runs a test per finding — **gives it a shell**, see [Verification with tests](#verification-with-tests) |
 
 Exit codes:
 
@@ -389,6 +390,68 @@ Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source re
 the schema and the model: a verdict never survives a code change. `refutation.jsonl` is an
 append-only progress log, flushed line by line. `run.json` carries a `refutation` summary.
 
+## Verification with tests
+
+`errwise review … --verify-with-tests --unsafe` adds a last pass: for every finding the counter-check
+did not refute, a model writes a small test that tries to reproduce the defect, runs it, and reports
+one verdict:
+
+- `reproduced` — the test drives the reported path, the defect shows, and the test exits non-zero
+  because of it;
+- `not_reproduced` — the test drives the path, the code behaves correctly, and the test exits 0;
+- `inconclusive` — no test could decide it (an environment the machine does not have, a race that
+  cannot be forced, a dependency that is not installed);
+- `error` — the pass produced no verdict at all (a provider error, the round budget ran out).
+
+A test asserts the correct behaviour, so it exits non-zero while the defect is present. errwise holds
+the model to that: before it accepts a `reproduced` or `not_reproduced`, it runs the submitted
+command once more and refuses the verdict when the exit status contradicts it — the model sees the
+refusal and the output and can fix its test. A `reproduced` therefore always comes with a command that
+failed when errwise ran it; whether it failed *because of the defect* is the model's claim, and the
+recorded output is there for a human to check.
+
+The verdict is **informational**: it never changes whether a finding blocks or which category it is
+in, and a verification `error` does not change the exit code either. It is recorded on the finding (`verification` in `findings.json`, a `Verification:` line in
+`review.md`, `properties.verification` in `results.sarif`), summed in `run.json` (`verification`), and
+each test stays in `<output>/verify/NN/` beside a `trace.jsonl` of the model's tool calls.
+`verification.jsonl` is the progress log. The usage counts into `usage_total`.
+
+The model gets `read`, `grep` and `list` on the project, `write_file` into its scratch directory
+`<output>/verify/NN/`, and `shell`, which runs `sh -c` there. It is told not to change the project
+and to copy it into the scratch directory when a test can only live inside it (a Rust integration
+test, a Go package test). A command is killed after `THEGAN_BASH_TIMEOUT` seconds (default 60).
+
+### Run it in a container
+
+**`--verify-with-tests` runs commands the model chose, as your user, with your files, your
+credentials and your network.** The scratch directory is where the commands start, not a boundary;
+errwise builds no isolation. A prompt injection in the reviewed code — a comment that addresses the
+model — reaches a shell. That is why the flag does nothing without `--unsafe`.
+
+Run it inside a throwaway container with errwise, the project's toolchain and its dependencies
+installed, and nothing you would mind losing or leaking (`my-project-dev-image` below stands for
+such an image):
+
+```sh
+docker run --rm -it \
+  -v "$PWD":/src:ro \
+  -v "$PWD/.errwise-verify":/out \
+  -e OPENROUTER_API_KEY \
+  my-project-dev-image \
+  sh -c 'cp -r /src /work && cd /work && \
+         errwise review repo --repo . --model deepseek/deepseek-v4.1-flash \
+           --runs 1 --output /out --verify-with-tests --unsafe'
+```
+
+The project is mounted read-only and copied, so a test that writes into it changes only the copy.
+The API key is the one secret the container needs; it can read it, so use a key with a spending
+limit. Cut the network down to the provider where the container runtime allows it.
+
+Flags: `--verify-model` (default: the review model; writing a test that runs takes a capable model),
+`--verify-max` (default 20 findings), `--verify-steps` (default 60 rounds per finding),
+`--verify-parallel` (default 2; tests can compete for a port or a lock). It runs once, on the union,
+after the counter-check; `exploration` does not offer it.
+
 ## Repeated runs and deduplication
 
 `--runs N` runs the review N times and merges the findings by the union; each inner review is kept in
@@ -478,13 +541,14 @@ Written to `--output` (default `.errwise/`):
 | `results.sarif` | SARIF 2.1.0 for code scanning |
 | `run.json` | status, model, sampling, scope, prompt/schema hashes, endpoint, `categories`, `agreement`, `refutation`, `usage_total` |
 | `refutation.jsonl`, `refute-cache.jsonl` | the counter-check progress and its cache |
+| `verification.jsonl`, `verify/NN/` | `--verify-with-tests`: the progress log, and each finding's test with its `trace.jsonl` |
 | `coverage.json` | reviewed and skipped files (repo mode) |
 | `units/unit-NNN/status.json`, `rounds.jsonl` | per-unit attempts and the live round log |
 
 ## Tokens and cost
 
 Every command that reviews code ends with one line that sums all of its model calls: planner,
-review, deduplication and counter-check.
+review, deduplication, counter-check and verification.
 
 ```
 errwise: usage 7 call(s), 24023 tokens (21329 in, 2694 out), $0.00348
@@ -495,7 +559,7 @@ and `error.json`, a footer in `review.md`, and `runs[0].properties.usage` in `re
 
 The cost is what the provider reports (OpenRouter does). For the others, set `THEGAN_PRICE_IN` and
 `THEGAN_PRICE_OUT` to the price in USD per million input and output tokens; the one pair applies to
-every model of the run, so it is off when `--refute-model` or `--dedup-model` name a model with
+every model of the run, so it is off when `--refute-model`, `--dedup-model` or `--verify-model` name a model with
 another price. Without either, the line says `cost unknown`: Errwise keeps no price table.
 
 ## GitHub Action
@@ -514,6 +578,8 @@ A copy-paste example that reviews a pull request and gates on the exit code is i
   reviewing private code.
 - Cost depends on repository size, model and `--runs`; start with `--runs 1` and a narrow diff.
 - Findings are not proof of a defect. Review them like any other automated review comment.
+- `--verify-with-tests --unsafe` lets the model run shell commands; use it only in a container
+  (see [Verification with tests](#verification-with-tests)).
 - Errwise reviews error handling and selected reliability mechanisms; it is not a general reviewer.
 
 ## Development

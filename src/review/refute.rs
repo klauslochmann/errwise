@@ -501,6 +501,7 @@ async fn refute_one(
         max_steps: steps,
         require_inspection: true,
         trace: None,
+        extra_tools: Vec::new(),
     })
     .await
     {
@@ -684,13 +685,13 @@ fn save_cache(path: &Path, cache: &BTreeMap<String, CacheEntry>) -> Result<()> {
 /// Append-only progress log for the counter-check. One JSON object per line,
 /// flushed after every write, so a run that is waiting on a model call can be
 /// seen while it waits.
-struct LiveLog {
+pub(super) struct LiveLog {
     file: std::fs::File,
     path: PathBuf,
 }
 
 impl LiveLog {
-    fn create(path: &Path) -> Result<Self> {
+    pub(super) fn create(path: &Path) -> Result<Self> {
         let file =
             std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
         Ok(Self {
@@ -699,7 +700,7 @@ impl LiveLog {
         })
     }
 
-    fn append(&mut self, value: &Value) -> Result<()> {
+    pub(super) fn append(&mut self, value: &Value) -> Result<()> {
         use std::io::Write;
         let line = serde_json::to_string(value)?;
         writeln!(self.file, "{line}").with_context(|| format!("write {}", self.path.display()))?;

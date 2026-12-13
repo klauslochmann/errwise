@@ -148,6 +148,30 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                     );
                 }
             }
+            if let Some(verification) = &finding.verification {
+                let _ = writeln!(
+                    out,
+                    "- Verification: `{}` — {}",
+                    verification.verdict, verification.reason
+                );
+                if !verification.command.is_empty() {
+                    let files = verification
+                        .test_files
+                        .iter()
+                        .map(|file| format!("`{file}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let exit = verification
+                        .exit_code
+                        .map(|code| format!(", exit {code}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  - Test: {files} in `{}` — `{}`{exit}",
+                        verification.directory, verification.command
+                    );
+                }
+            }
             let _ = writeln!(out, "- Baseline: `{}`", finding.baseline_status.as_str());
             for evidence in &finding.evidence {
                 let _ = writeln!(
