@@ -62,6 +62,7 @@ and the rule file marks `EH-PARTIAL-WRITE` blocking, so the run exits `1`.
 | Whether findings from different runs are the same finding (`--dedup llm`, the default) | the model |
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
+| Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`) | the model writes and runs the test; code runs it again and checks the exit status |
 | Whether the finding's rule blocks or is advisory | the rule file |
 | The exit code | code |
 
@@ -210,6 +211,25 @@ re-reads files. A repository review is therefore split into **units**: by defaul
 files (skipped when everything fits in one unit), a packer cuts the groups to a size budget, and a
 file too large for one unit is split at block boundaries. Each unit is reviewed on its own, up to five
 at a time (`--unit-parallel`), and the results are merged in plan order. A diff review is one turn.
+
+### Tests for findings (opt-in, unsafe)
+
+`errwise review … --verify-with-tests --unsafe` lets a model write a small test for every finding
+the refutation pass did not refute, run it, and report `reproduced`, `not_reproduced` or
+`inconclusive`. A test fails while the defect is present. Errwise runs the command once more and
+refuses a verdict whose exit status contradicts it. The tests stay in `<output>/verify/`, and the
+verdict appears in `review.md`, `findings.json` and SARIF. It is evidence for a human and never
+changes whether a finding blocks.
+
+`--integrate-tests --unsafe` goes one step further. The model adds each test to the project's own
+test suite, in a copy of the project, using its framework and runner. Errwise accepts the verdict
+only if the copy changed nothing but the test files, and writes the tests that reproduced their
+finding to `verify/tests.patch` for `git apply`. These tests fail until the defect is fixed, so they
+belong in the same change as the fix.
+
+**Both give the model a shell that runs as your user, with no isolation.** Run them only inside a
+throwaway container. [The documentation](docs/documentation.md#verification-with-tests) has a
+`docker run` example.
 
 ## Status
 
