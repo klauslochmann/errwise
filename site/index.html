@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>errwise — LLM observations. Rules that gate.</title>
+<meta name="description" content="errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and lets a rule file you accepted decide what breaks your build.">
+<meta property="og:title" content="errwise — LLM observations. Rules that gate.">
+<meta property="og:description" content="An LLM reviewer for error handling and reliability, with guard rails: several runs, a refutation pass, and rules that decide what blocks.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://klauslochmann.github.io/errwise/">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111827'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='16' font-weight='700' text-anchor='middle' fill='%23f59e0b'%3Eew%3C/text%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #ffffff; --fg: #111827; --muted: #4b5563; --line: #e5e7eb;
+    --card: #f9fafb; --accent: #b45309; --accent-bg: #fef3c7; --code-bg: #0f172a; --code-fg: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0f17; --fg: #e5e7eb; --muted: #9ca3af; --line: #1f2937;
+      --card: #111827; --accent: #f59e0b; --accent-bg: #2a1f0a; --code-bg: #020617; --code-fg: #e2e8f0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+  header.top { border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+  .brand { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-weight: 700; font-size: 20px; color: var(--fg); text-decoration: none; }
+  nav a { color: var(--muted); text-decoration: none; margin-left: 20px; font-size: 15px; }
+  nav a:hover { color: var(--fg); }
+  .hero { padding: 64px 0 32px; }
+  .hero h1 { font-size: 44px; line-height: 1.15; margin: 0 0 16px; letter-spacing: -0.02em; }
+  .hero p.lead { font-size: 20px; color: var(--muted); max-width: 720px; margin: 0 0 28px; }
+  .buttons { display: flex; gap: 12px; flex-wrap: wrap; }
+  .btn { display: inline-block; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 15px; border: 1px solid var(--line); color: var(--fg); }
+  .btn.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+  .demo { margin: 40px 0 8px; }
+  .demo img { width: 100%; height: auto; border-radius: 8px; display: block; }
+  .caption { color: var(--muted); font-size: 14px; margin: 8px 0 0; }
+  section { padding: 40px 0; border-top: 1px solid var(--line); }
+  section h2 { font-size: 28px; margin: 0 0 20px; letter-spacing: -0.01em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  a.card { text-decoration: none; color: var(--fg); }
+  a.card:hover { border-color: var(--accent); }
+  pre { background: var(--code-bg); color: var(--code-fg); padding: 16px 18px; border-radius: 8px; overflow-x: auto; font-size: 14px; line-height: 1.5; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  p code, li code, td code { background: var(--card); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; font-size: 0.9em; }
+  table { border-collapse: collapse; width: 100%; font-size: 15px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .pill { display: inline-block; background: var(--accent-bg); color: var(--accent); border-radius: 999px; padding: 2px 10px; font-size: 13px; font-weight: 600; }
+  .steps { counter-reset: step; list-style: none; padding: 0; margin: 0; }
+  .steps li { counter-increment: step; position: relative; padding-left: 44px; margin-bottom: 18px; }
+  .steps li::before { content: counter(step); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-bg); color: var(--accent); font-weight: 700; text-align: center; line-height: 30px; }
+  .note { background: var(--card); border-left: 3px solid var(--accent); padding: 14px 18px; border-radius: 0 8px 8px 0; color: var(--muted); font-size: 15px; }
+  footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--muted); font-size: 14px; }
+  @media (max-width: 640px) {
+    .hero h1 { font-size: 32px; }
+    nav a { margin-left: 12px; }
+    nav a.hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./">errwise</a>
+    <nav>
+      <a href="#how">How it works</a>
+      <a class="hide-sm" href="#install">Install</a>
+      <a href="https://github.com/klauslochmann/errwise/blob/master/docs/documentation.md">Docs</a>
+      <a href="https://github.com/klauslochmann/errwise">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <span class="pill">Open source · Apache-2.0 · Rust</span>
+    <h1>LLM observations.<br>Rules that gate.</h1>
+    <p class="lead">errwise uses an LLM to look for error-handling and reliability defects in a pull
+      request or a repository: swallowed errors, dropped results, partial writes. Several runs review the
+      same code, a second pass tries to refute each finding, and a rule file you accepted decides which
+      findings fail the build.</p>
+    <div class="buttons">
+      <a class="btn primary" href="#install">Get started</a>
+      <a class="btn" href="https://github.com/klauslochmann/errwise">View on GitHub</a>
+      <a class="btn" href="https://github.com/klauslochmann/errwise/releases/latest">Latest release</a>
+    </div>
+
+    <div class="demo">
+      <img src="demo.svg" width="1080" height="798" alt="errwise reviewing a small payments module: three findings, each through a refutation attempt, two blocking, exit 1">
+      <p class="caption">A real run on the demo project with <code>deepseek/deepseek-v4.1-flash</code>: 13 seconds, under a cent.</p>
+    </div>
+  </div>
+
+  <section>
+    <div class="wrap">
+      <h2>How it differs from a general AI reviewer</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>One defect class</h3>
+          <p>It looks only at error handling and reliability, not at style, naming or general bugs.</p>
+        </div>
+        <div class="card">
+          <h3>The consequence is written down</h3>
+          <p>The model names the rule a finding belongs to; your rule file says whether that rule blocks
+            or is advisory. No severity score, no confidence threshold.</p>
+        </div>
+        <div class="card">
+          <h3>A finding has to survive</h3>
+          <p>By default it blocks only when a majority of runs reported it and a refutation pass, which
+            reads the surrounding code, could not refute it.</p>
+        </div>
+        <div class="card">
+          <h3>Citations are checked by code</h3>
+          <p>Every cited file, line and quote must exist in the source, and the model must have read the
+            file first. Invalid submissions never pass silently.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What a finding looks like</h2>
+      <pre><code>### Blocking
+
+EH-PARTIAL-WRITE · src/tools/edit.rs:29–32
+
+The edit is committed with std::fs::write, which opens the target with truncate
+semantics before writing the replacement. If the write fails partway through,
+the original file content is already destroyed and the file is left truncated.
+
+- Rule: EH-PARTIAL-WRITE · blocking
+- Agreement: 3/3 runs (required 2)
+- Refutation: stands. std::fs::write is the sole write path (no temp file, no
+  rename, no backup); the failure branch returns text and nothing restores the file
+- Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
+- Suggestion: write to a temporary file in the same directory and atomically
+  rename it over the target</code></pre>
+      <p class="caption">Abridged from <code>review.md</code>. Results are also written as JSON and SARIF.</p>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <ol class="steps">
+        <li><strong>Explore — what was seen?</strong> <code>errwise exploration</code> reviews the code and
+          records observations, each with its refutation verdict. It never gates.</li>
+        <li><strong>Curate — what is worth a rule?</strong> <code>errwise curate</code> drafts a rule file
+          from the observations, asks you what the code does not settle, and a human accepts it.</li>
+        <li><strong>Review — what blocks the build?</strong> <code>errwise review</code> applies the
+          accepted rules in CI. Exit <code>0</code> no blocking finding, <code>1</code> at least one,
+          <code>2</code> a technical failure.</li>
+      </ol>
+      <table>
+        <tr><th>Step</th><th>Decided by</th></tr>
+        <tr><td>Which sites are findings, and which rule each belongs to</td><td>the model</td></tr>
+        <tr><td>That every cited file, line and quote exists</td><td>code</td></tr>
+        <tr><td>Whether enough runs agree</td><td>code</td></tr>
+        <tr><td>Whether a finding is refuted, stands or is unsure</td><td>the model, after reading code</td></tr>
+        <tr><td>Whether the finding's rule blocks or is advisory</td><td>your rule file</td></tr>
+        <tr><td>What a finding no rule decides gets (<code>--default-disposition</code>)</td><td>you: <code>blocking</code> or <code>advisory</code></td></tr>
+        <tr><td>The exit code</td><td>code</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install</h2>
+      <p>Linux and macOS, no root:</p>
+      <pre><code>curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/install.sh | sh</code></pre>
+      <p>Or from crates.io: <code>cargo install errwise</code>. Release binaries for Linux, macOS and
+        Windows are on the <a href="https://github.com/klauslochmann/errwise/releases/latest">release page</a>.</p>
+
+      <h3>Try it in a minute</h3>
+      <pre><code>git clone https://github.com/klauslochmann/errwise &amp;&amp; cd errwise
+export OPENROUTER_API_KEY=...
+errwise review repo --repo . --include 'docs/demo/payments/**' \
+  --rules docs/demo/errwise-rules.yaml --runs 1 \
+  --provider openrouter --model deepseek/deepseek-v4.1-flash</code></pre>
+
+      <h3>In GitHub Actions</h3>
+      <pre><code>- uses: klauslochmann/errwise@v0.7.0
+  with:
+    mode: diff
+    provider: openrouter
+    model: deepseek/deepseek-v4.1-flash
+    api-key: ${{ secrets.OPENROUTER_API_KEY }}
+    rules: errwise-rules.yaml</code></pre>
+      <p>A complete workflow is in
+        <a href="https://github.com/klauslochmann/errwise/blob/master/docs/examples/errwise-review.yml">docs/examples/errwise-review.yml</a>.
+        The CLI talks to OpenRouter, OpenAI, Anthropic and Gemini; the action to OpenRouter and OpenAI.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What it does not promise</h2>
+      <div class="note">
+        errwise is an LLM reviewer with guard rails, not a static analyser. It is not deterministic: the
+        same code can produce different findings on different runs. It does not find everything, and its
+        precision is not measured for your code. Several runs, the refutation pass and a baseline reduce
+        this; they do not remove it.
+        <a href="https://github.com/klauslochmann/errwise#what-it-does-not-promise">Read the details</a>
+        before you make it a required check.
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Learn more</h2>
+      <div class="grid">
+        <a class="card" href="https://github.com/klauslochmann/errwise/blob/master/docs/documentation.md">
+          <h3>Documentation</h3><p>Every command, flag, the rule file format and the gate.</p></a>
+        <a class="card" href="https://github.com/klauslochmann/errwise/blob/master/docs/case-study-thegan.md">
+          <h3>Case study: thegan</h3><p>60 findings on 22,800 lines of Rust, every one checked by hand.</p></a>
+        <a class="card" href="https://github.com/klauslochmann/errwise/blob/master/docs/case-study-errwise.md">
+          <h3>Case study: errwise on itself</h3><p>51 findings on its own source, every one checked by hand, every real one fixed.</p></a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    errwise · Apache-2.0 ·
+    <a href="https://github.com/klauslochmann/errwise">github.com/klauslochmann/errwise</a>
+  </div>
+</footer>
+
+</body>
+</html>
