@@ -34,6 +34,12 @@ pub const CURATION_QUESTIONS_SCHEMA: &str =
 pub const REFUTE_TOOL_NAME: &str = "submit_refutation";
 pub const REFUTE_SYSTEM_PROMPT: &str = include_str!("../../prompts/refute.md");
 pub const REFUTE_SCHEMA: &str = include_str!("../../schemas/refutation.schema.json");
+/// The damage classification of one finding: which of a few fixed kinds of
+/// harm it does in normal use. Its own tool, so the call can never submit a
+/// finding, a verdict or a severity.
+pub const DAMAGE_TOOL_NAME: &str = "submit_damage";
+pub const DAMAGE_SYSTEM_PROMPT: &str = include_str!("../../prompts/damage.md");
+pub const DAMAGE_SCHEMA: &str = include_str!("../../schemas/damage.schema.json");
 pub const VERIFY_TOOL_NAME: &str = "submit_verification";
 pub const VERIFY_SYSTEM_PROMPT: &str = include_str!("../../prompts/verify.md");
 pub const INTEGRATE_SYSTEM_PROMPT: &str = include_str!("../../prompts/integrate.md");
@@ -653,6 +659,17 @@ pub fn refutation_contract() -> Result<ToolContract> {
         tool_name: REFUTE_TOOL_NAME,
         description: "Report one refutation verdict for the finding. Never assign severity.",
         parameters: schema_parameters(REFUTE_SCHEMA)?,
+    })
+}
+
+/// The contract of `--damage-category`: one damage category per finding.
+pub fn damage_contract() -> Result<ToolContract> {
+    Ok(ToolContract {
+        system_prompt: DAMAGE_SYSTEM_PROMPT,
+        tool_name: DAMAGE_TOOL_NAME,
+        description: "Report the one damage category of the finding, with its trigger and \
+                      consequence. Never assign severity, priority or probability.",
+        parameters: schema_parameters(DAMAGE_SCHEMA)?,
     })
 }
 

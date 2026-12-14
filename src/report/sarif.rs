@@ -90,6 +90,12 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                         "reason": refutation.reason,
                         "evidence": refutation.evidence,
                     })),
+                    "damage": finding.damage.as_ref().map(|damage| json!({
+                        "category": damage.category,
+                        "trigger": damage.trigger,
+                        "consequence": damage.consequence,
+                        "reason": damage.reason,
+                    })),
                     "verification": finding.verification.as_ref().map(|verification| json!({
                         "verdict": verification.verdict,
                         "reason": verification.reason,

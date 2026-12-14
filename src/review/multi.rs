@@ -217,6 +217,9 @@ pub struct MultiRunReport {
     /// The test-writing pass of `--verify-with-tests`, when it ran on the union.
     #[serde(default, skip_serializing_if = "super::VerificationSummary::is_off")]
     pub verification: super::VerificationSummary,
+    /// The damage classification of `--damage-category`, when it ran on the union.
+    #[serde(default, skip_serializing_if = "super::DamageSummary::is_off")]
+    pub damage: super::DamageSummary,
     /// Every model call of all runs, the dedup, the counter-check and the
     /// verification summed.
     #[serde(default)]
@@ -248,6 +251,7 @@ pub struct MultiReviewer<'a> {
     dedup_provider: Option<&'a dyn ReviewProvider>,
     refute_provider: Option<&'a dyn ReviewProvider>,
     verify_provider: Option<&'a dyn ReviewProvider>,
+    damage_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> MultiReviewer<'a> {
@@ -257,7 +261,14 @@ impl<'a> MultiReviewer<'a> {
             dedup_provider: None,
             refute_provider: None,
             verify_provider: None,
+            damage_provider: None,
         }
+    }
+
+    /// Use a different model for `--damage-category` than for the review.
+    pub fn with_damage_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.damage_provider = Some(provider);
+        self
     }
 
     /// Use a different model for the dedup adjudication than for the review.
@@ -322,6 +333,8 @@ impl<'a> MultiReviewer<'a> {
             run_options.refute.mode = super::refute::RefuteMode::Off;
             // The same for the tests: they run once, on the union.
             run_options.verify.enabled = false;
+            // And the damage classification: once, on the union.
+            run_options.damage.enabled = false;
             write_progress(
                 options,
                 &output,
@@ -509,6 +522,17 @@ impl<'a> MultiReviewer<'a> {
             &output,
         )
         .await?;
+        let damage = super::damage::classify_findings(
+            &mut report,
+            &options.review.damage,
+            workspace.root(),
+            &files,
+            &revision,
+            options.review.baseline_aware,
+            self.damage_provider.unwrap_or(self.provider),
+            &output,
+        )
+        .await?;
         let verification = super::verify::verify_findings(
             &mut report,
             &options.review.verify,
@@ -542,13 +566,20 @@ impl<'a> MultiReviewer<'a> {
                 refutation.errors
             );
         }
-        let exit_code = if runs_failed > 0 || runs_partial > 0 || refutation.errors > 0 {
-            crate::EXIT_ERROR
-        } else if blocking {
-            1
-        } else {
-            0
-        };
+        if damage.errors > 0 {
+            eprintln!(
+                "errwise: error: {} damage classification(s) returned no category; exiting 2",
+                damage.errors
+            );
+        }
+        let exit_code =
+            if runs_failed > 0 || runs_partial > 0 || refutation.errors > 0 || damage.errors > 0 {
+                crate::EXIT_ERROR
+            } else if blocking {
+                1
+            } else {
+                0
+            };
         let agreement = AgreementSummary {
             rule: if gate_enabled {
                 "strict_majority".into()
@@ -587,6 +618,7 @@ impl<'a> MultiReviewer<'a> {
                 .usage
                 .iter()
                 .chain(&refutation.usage)
+                .chain(&damage.usage)
                 .chain(&verification.usage),
         ));
         let environment = outcomes[0].run.environment.clone();
@@ -618,6 +650,7 @@ impl<'a> MultiReviewer<'a> {
             agreement,
             refutation,
             verification,
+            damage,
             usage_total,
             input_fingerprint,
             environment,
@@ -2401,6 +2434,7 @@ mod tests {
                 max_steps: crate::review::DEFAULT_MAX_STEPS,
                 refute: crate::review::RefuteOptions::default(),
                 verify: crate::review::VerifyOptions::default(),
+                damage: crate::review::DamageOptions::default(),
                 units: crate::units::UnitPlan::off(),
             },
             runs,

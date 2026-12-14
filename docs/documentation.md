@@ -90,6 +90,7 @@ Key flags and defaults:
 | `--runs` | `3` | independent reviews merged by the union; `1` is the cheap single pass |
 | `--dedup` | `llm` | `llm`, `exact` or `off` |
 | `--refute` | `all` | `all`, `blocking` or `off` |
+| `--damage-category` | off | classify the damage of every finding the counter-check did not refute (see [Damage category](#damage-category)) |
 | `--units` | `plan` | `plan`, `pack` or `off` — how a repo run is split |
 | `--unit-bytes` / `--unit-files` | `65536` / `0` (no cap) | unit size bounds |
 | `--unit-parallel` / `--refute-parallel` | `5` / `5` | concurrency |
@@ -405,6 +406,39 @@ them under `refutation.skipped`.
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source revision, the prompt,
 the schema and the model: a verdict never survives a code change. `refutation.jsonl` is an
 append-only progress log, flushed line by line. `run.json` carries a `refutation` summary.
+
+## Damage category
+
+`--damage-category` asks one bounded call per finding what harm the defect does in normal use, and
+records the answer as `damage` on the finding. It runs after the counter-check, on the findings it
+did not refute. The categories are fixed:
+
+| Category | Meaning |
+| --- | --- |
+| `data_loss` | data is afterwards gone, truncated, or never written although it should have been |
+| `data_corruption` | data is present but wrong — inconsistent, duplicated, failing its checksum — or a side effect is carried out twice |
+| `hang` | no progress, and nothing bounds it: an endless loop, a busy spin, a deadlock, a wait without a timeout, a retry without a limit |
+| `crash` | a realistic failure terminates the process, a worker or a service although it should have been reported — a library that takes its host down. A command-line program that stops with an error message and a non-zero exit is not a crash |
+| `silent_failure` | the main result the user or caller asked for is wrong or incomplete, and nothing reports it. A wrong diagnostic, display, status line or hint does not count. For a command-line program the exit status is the report: a warning on stderr with exit 0 is a silent failure |
+| `none` | none of these: the failure is reported, only context is missing, or only a side result suffers |
+| `unsure` | the code the call could read is not enough to decide |
+
+A category other than `none` needs a trigger in normal use — a failure the platform documents (EIO,
+ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
+is not. Each answer names the trigger and the consequence in one sentence each.
+
+The category is **recorded, not gating**: it appears in `findings.json`, `review.md`, the SARIF
+properties and `run.json` (`damage`, with a count per category), and it does not change the exit code.
+A call that ends without a category is recorded as `error`, the run is `partial`, and it exits `2`.
+
+Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-max` (default 50; the findings that
+would block go first), `--damage-steps` (default 100), `--damage-parallel` (default 5),
+`--damage-cache` (default `<output>/damage-cache.jsonl`).
+
+`errwise damage --findings <findings.json> --repo <path>` classifies the findings of an existing
+review without running it again, and writes `findings.json`, `damage.json` and the call log
+`damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
+flags.
 
 ## Verification with tests
 

@@ -148,6 +148,17 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                     );
                 }
             }
+            if let Some(damage) = &finding.damage {
+                if damage.category == "error" {
+                    let _ = writeln!(out, "- Damage: `error` — {}", damage.reason);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "- Damage: `{}` — {} (trigger: {})",
+                        damage.category, damage.consequence, damage.trigger
+                    );
+                }
+            }
             if let Some(verification) = &finding.verification {
                 let _ = writeln!(
                     out,

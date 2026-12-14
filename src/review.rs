@@ -22,10 +22,12 @@ use crate::usage::UsageTotals;
 use crate::validate::{schema_errors_for, semantic_errors_with_source, DiffScope};
 use crate::workspace::Workspace;
 
+pub mod damage;
 pub mod multi;
 pub mod refute;
 pub mod verify;
 
+pub use damage::{DamageOptions, DamageSummary};
 pub use refute::{RefutationSummary, RefuteMode, RefuteOptions};
 pub use verify::{VerificationSummary, VerifyOptions};
 
@@ -236,6 +238,7 @@ impl KernelOptions {
             max_steps: self.max_steps,
             refute: self.refute.clone(),
             verify: VerifyOptions::default(),
+            damage: DamageOptions::default(),
             units: self.units.clone(),
             phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
@@ -292,6 +295,9 @@ pub struct ReviewOptions {
     /// `--verify-with-tests`: a model writes and runs a test per finding.
     /// Off unless the command line asked for it.
     pub verify: VerifyOptions,
+    /// `--damage-category`: classify the damage each believed finding does.
+    /// Off unless the command line asked for it; recorded, never gating.
+    pub damage: DamageOptions,
     /// How a repo-wide run forms its units. `off` keeps the single turn over
     /// every file; `pack` splits by budget; `plan` lets a model group first.
     /// Only repo mode has more than one unit; a diff run is small by nature.
@@ -337,8 +343,11 @@ pub struct RunReport {
     /// The test-writing pass of `--verify-with-tests`, when it ran.
     #[serde(default, skip_serializing_if = "VerificationSummary::is_off")]
     pub verification: VerificationSummary,
-    /// Every model call of the run summed: planner, review, counter-check and
-    /// verification.
+    /// The damage classification of `--damage-category`, when it ran.
+    #[serde(default, skip_serializing_if = "DamageSummary::is_off")]
+    pub damage: DamageSummary,
+    /// Every model call of the run summed: planner, review, counter-check,
+    /// damage classification and verification.
     #[serde(default)]
     pub usage_total: UsageTotals,
     /// SHA-256 over the canonical raw findings and
@@ -997,6 +1006,7 @@ pub struct Reviewer<'a> {
     provider: &'a dyn ReviewProvider,
     refute_provider: Option<&'a dyn ReviewProvider>,
     verify_provider: Option<&'a dyn ReviewProvider>,
+    damage_provider: Option<&'a dyn ReviewProvider>,
 }
 
 impl<'a> Reviewer<'a> {
@@ -1005,7 +1015,14 @@ impl<'a> Reviewer<'a> {
             provider,
             refute_provider: None,
             verify_provider: None,
+            damage_provider: None,
         }
+    }
+
+    /// Use a different model for `--damage-category` than for the review.
+    pub fn with_damage_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
+        self.damage_provider = Some(provider);
+        self
     }
 
     /// Use a different model for the counter-check than for the review.
@@ -1862,6 +1879,18 @@ impl<'a> Reviewer<'a> {
             &options.output_dir,
         )
         .await?;
+        // After the counter-check, so a refuted finding is not classified.
+        let damage = damage::classify_findings(
+            &mut report,
+            &options.damage,
+            workspace.root(),
+            &readable_paths,
+            &revision,
+            options.baseline_aware,
+            self.damage_provider.unwrap_or(self.provider),
+            &options.output_dir,
+        )
+        .await?;
         // After the counter-check, so a refuted finding is not tested; before
         // the artefacts are written, so they carry the verdicts.
         let verification = verify::verify_findings(
@@ -1896,6 +1925,16 @@ impl<'a> Reviewer<'a> {
             problems.push(format!(
                 "{} counter-check(s) returned no verdict",
                 refutation.errors
+            ));
+        }
+        if damage.errors > 0 {
+            eprintln!(
+                "errwise: error: {} damage classification(s) returned no category; exiting 2",
+                damage.errors
+            );
+            problems.push(format!(
+                "{} damage classification(s) returned no category",
+                damage.errors
             ));
         }
         let partial = !problems.is_empty();
@@ -1982,11 +2021,13 @@ impl<'a> Reviewer<'a> {
                     .iter()
                     .chain(&usage)
                     .chain(&refutation.usage)
+                    .chain(&damage.usage)
                     .chain(&verification.usage),
             ),
             usage,
             refutation,
             verification,
+            damage,
             input_fingerprint,
             environment,
         };
@@ -2795,6 +2836,7 @@ mod tests {
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
             verify: VerifyOptions::default(),
+            damage: DamageOptions::default(),
             units: UnitPlan::off(),
         }
     }
@@ -3517,6 +3559,7 @@ mod tests {
             max_steps: DEFAULT_MAX_STEPS,
             refute: RefuteOptions::default(),
             verify: VerifyOptions::default(),
+            damage: DamageOptions::default(),
             units: UnitPlan::off(),
         };
         let provider = ScriptedProvider::new(vec![Ok(tool_round(

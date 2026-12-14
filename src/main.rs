@@ -61,6 +61,43 @@ enum Command {
     /// usable, is the endpoint reachable, does the model accept a forced tool
     /// call? Prints a detailed report and exits 2 on any failure.
     Health(HealthArgs),
+    /// Classify the damage of the findings in an existing findings.json, without
+    /// reviewing again: one model call per finding the counter-check did not
+    /// refute. Writes findings.json with the categories and damage.json with the
+    /// summary to --output. For measuring the classification; `review
+    /// --damage-category` does the same inside a review.
+    Damage(DamageCommandArgs),
+}
+
+#[derive(Debug, Args)]
+struct DamageCommandArgs {
+    /// The findings to classify: a findings.json a review wrote.
+    #[arg(long, value_name = "FILE")]
+    findings: PathBuf,
+    /// The repository the findings point into.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Output directory for findings.json, damage.json and the call log.
+    #[arg(long, default_value = ".errwise-damage")]
+    output: PathBuf,
+    /// Provider.
+    #[arg(long, value_enum, default_value_t = ProviderKind::Openai)]
+    provider: ProviderKind,
+    /// Provider model ID; may also be set with ERRWISE_MODEL. `--damage-model`
+    /// takes precedence.
+    #[arg(long, env = "ERRWISE_MODEL")]
+    model: String,
+    /// Sampling temperature. Omitted means the provider default.
+    #[arg(long)]
+    temperature: Option<f64>,
+    /// OpenRouter provider slug to pin the calls to.
+    #[arg(long, env = "ERRWISE_PROVIDER")]
+    provider_slug: Option<String>,
+    /// Disable reasoning tokens for models that emit them.
+    #[arg(long = "no-reasoning", default_value_t = false)]
+    no_reasoning: bool,
+    #[command(flatten)]
+    damage: DamageArgs,
 }
 
 #[derive(Debug, Args)]
@@ -378,6 +415,46 @@ struct ReviewArgs {
     /// Verifications in flight at once.
     #[arg(long, default_value_t = errwise::review::verify::DEFAULT_VERIFY_PARALLEL)]
     verify_parallel: usize,
+    #[command(flatten)]
+    damage: DamageArgs,
+}
+
+/// Flags of `--damage-category`, shared by `review` and the `damage` command.
+#[derive(Debug, Args, Clone)]
+struct DamageArgs {
+    /// Classify the damage each finding the counter-check did not refute does
+    /// in normal use: data_loss, data_corruption, hang, crash, silent_failure,
+    /// none or unsure. One model call per finding; recorded in the findings
+    /// and the reports, it does not change the gate.
+    #[arg(long)]
+    damage_category: bool,
+    /// Model for the damage classification; defaults to the review model.
+    #[arg(long, env = "ERRWISE_DAMAGE_MODEL")]
+    damage_model: Option<String>,
+    /// Largest number of findings classified per run.
+    #[arg(long, default_value_t = errwise::review::damage::DEFAULT_DAMAGE_MAX)]
+    damage_max: usize,
+    /// Model rounds one classification may use.
+    #[arg(long, default_value_t = errwise::review::damage::DEFAULT_DAMAGE_STEPS)]
+    damage_steps: usize,
+    /// Classifications in flight at once.
+    #[arg(long, default_value_t = errwise::review::damage::DEFAULT_DAMAGE_PARALLEL)]
+    damage_parallel: usize,
+    /// Category cache reused across invocations. Defaults to <output>/damage-cache.jsonl.
+    #[arg(long)]
+    damage_cache: Option<PathBuf>,
+}
+
+impl DamageArgs {
+    fn options(&self, enabled: bool) -> errwise::review::DamageOptions {
+        errwise::review::DamageOptions {
+            enabled,
+            max: self.damage_max,
+            steps: self.damage_steps,
+            parallel: self.damage_parallel,
+            cache_path: self.damage_cache.clone(),
+        }
+    }
 }
 
 /// Flags of `exploration`.
@@ -547,6 +624,9 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         {
             marker.push_str(" NOT-REPRODUCED");
         }
+        if let Some(damage) = &finding.damage {
+            marker.push_str(&format!(" DAMAGE={}", damage.category));
+        }
         println!(
             "{}:{}-{} {}{} {}",
             finding.path,
@@ -576,6 +656,33 @@ fn print_refutation(summary: &errwise::review::RefutationSummary) {
 }
 
 /// One line about `--verify-with-tests`, when it ran.
+fn print_damage(summary: &errwise::review::DamageSummary) {
+    if summary.is_off() {
+        return;
+    }
+    let counts: Vec<String> = summary
+        .categories
+        .iter()
+        .map(|(category, count)| format!("{count} {category}"))
+        .collect();
+    println!(
+        "errwise: damage {} candidate(s), {}, {} call(s)",
+        summary.candidates,
+        if counts.is_empty() {
+            "none classified".to_string()
+        } else {
+            counts.join(", ")
+        },
+        summary.calls
+    );
+    if summary.skipped > 0 {
+        println!(
+            "errwise: damage skipped {} finding(s) past --damage-max",
+            summary.skipped
+        );
+    }
+}
+
 fn print_verification(summary: &errwise::review::VerificationSummary) {
     if summary.is_off() {
         return;
@@ -658,6 +765,7 @@ fn pipeline_options(
             cache_path: common.refute_cache.clone(),
         },
         verify: errwise::review::VerifyOptions::default(),
+        damage: errwise::review::DamageOptions::default(),
         units: unit_plan(common),
     }
 }
@@ -1122,6 +1230,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 verify_max,
                 verify_steps,
                 verify_parallel,
+                damage,
             } = args;
             let verify_with_tests = verify_with_tests || integrate_tests;
             // The one flag that hands the model a shell needs a second one
@@ -1201,6 +1310,15 @@ async fn run(cli: Cli) -> Result<i32> {
                 steps: verify_steps,
                 parallel: verify_parallel,
             };
+            options.damage = damage.options(damage.damage_category);
+            let damage_provider = match &damage.damage_model {
+                Some(model) if damage.damage_category => Some(errwise::providers::make_provider(
+                    args.provider,
+                    model.clone(),
+                    options.sampling.clone(),
+                )?),
+                _ => None,
+            };
             let verify_provider = match &verify_model {
                 Some(model) if verify_with_tests => Some(errwise::providers::make_provider(
                     args.provider,
@@ -1246,8 +1364,12 @@ async fn run(cli: Cli) -> Result<i32> {
                 if let Some(verify_provider) = &verify_provider {
                     reviewer = reviewer.with_verify_provider(verify_provider);
                 }
+                if let Some(damage_provider) = &damage_provider {
+                    reviewer = reviewer.with_damage_provider(damage_provider);
+                }
                 let outcome = reviewer.run(&options).await?;
                 print_refutation(&outcome.run.refutation);
+                print_damage(&outcome.run.damage);
                 print_verification(&outcome.run.verification);
                 println!(
                     "errwise: {} finding(s), exit {} — artifacts in {}",
@@ -1290,6 +1412,9 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             if let Some(verify_provider) = &verify_provider {
                 reviewer = reviewer.with_verify_provider(verify_provider);
+            }
+            if let Some(damage_provider) = &damage_provider {
+                reviewer = reviewer.with_damage_provider(damage_provider);
             }
             let outcome = reviewer.run(&multi_options).await?;
             println!(
@@ -1339,6 +1464,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             }
             print_refutation(&outcome.run.refutation);
+            print_damage(&outcome.run.damage);
             print_verification(&outcome.run.verification);
             print_findings(&outcome.report);
             print_usage(&outcome.run.usage_total);
@@ -1587,6 +1713,58 @@ async fn run(cli: Cli) -> Result<i32> {
                 Ok(EXIT_OK)
             }
         },
+        Command::Damage(args) => {
+            let text = std::fs::read_to_string(&args.findings)
+                .with_context(|| format!("read {}", args.findings.display()))?;
+            let mut report: errwise::model::ScoredReport = serde_json::from_str(&text)
+                .with_context(|| format!("parse {}", args.findings.display()))?;
+            let workspace = errwise::workspace::Workspace::discover(&args.repo)?;
+            let files = workspace.files()?;
+            let revision = workspace.head()?.unwrap_or_else(|| "worktree".into());
+            let sampling = errwise::providers::sampling_from_env(
+                args.provider,
+                args.temperature,
+                args.provider_slug.clone(),
+                args.no_reasoning,
+            )?;
+            let model = args
+                .damage
+                .damage_model
+                .clone()
+                .unwrap_or_else(|| args.model.clone());
+            let provider = errwise::providers::make_provider(args.provider, model, sampling)?;
+            std::fs::create_dir_all(&args.output)
+                .with_context(|| format!("create {}", args.output.display()))?;
+            if args.damage.damage_category {
+                eprintln!(
+                    "errwise: note: `damage` always classifies; --damage-category is implied"
+                );
+            }
+            let summary = errwise::review::damage::classify_findings(
+                &mut report,
+                &args.damage.options(true),
+                workspace.root(),
+                &files,
+                &revision,
+                false,
+                &provider,
+                &args.output,
+            )
+            .await?;
+            write_json(&args.output.join("findings.json"), &report)?;
+            write_json(&args.output.join("damage.json"), &summary)?;
+            print_damage(&summary);
+            print_findings(&report);
+            print_usage(&UsageTotals::of(summary.usage.iter()));
+            if summary.errors > 0 {
+                eprintln!(
+                    "errwise: error: {} damage classification(s) returned no category; exiting 2",
+                    summary.errors
+                );
+                return Ok(EXIT_ERROR);
+            }
+            Ok(EXIT_OK)
+        }
         Command::Health(args) => {
             let sampling = errwise::providers::sampling_from_env(
                 args.provider,

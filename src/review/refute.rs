@@ -711,14 +711,14 @@ impl LiveLog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
     use crate::model::{Category, ReviewInput};
     use crate::providers::{Completion, ProviderError};
 
-    fn refute_completion(name: &str, arguments: Value) -> Completion {
+    pub(crate) fn refute_completion(name: &str, arguments: Value) -> Completion {
         Completion {
             payload: Value::Null,
             usage: Some(json!({"total_tokens": 3})),
@@ -734,7 +734,7 @@ mod tests {
     /// A model with a script, behind `Arc<Mutex<_>>` so it can be cloned into
     /// the transport Thegan's loop drives.
     #[derive(Clone)]
-    struct MockProvider {
+    pub(crate) struct MockProvider {
         rounds:
             std::sync::Arc<Mutex<std::collections::VecDeque<Result<Completion, ProviderError>>>>,
         calls: std::sync::Arc<Mutex<usize>>,
@@ -744,7 +744,7 @@ mod tests {
     }
 
     impl MockProvider {
-        fn new(rounds: Vec<Result<Completion, ProviderError>>) -> Self {
+        pub(crate) fn new(rounds: Vec<Result<Completion, ProviderError>>) -> Self {
             Self {
                 rounds: std::sync::Arc::new(Mutex::new(rounds.into())),
                 calls: std::sync::Arc::new(Mutex::new(0)),

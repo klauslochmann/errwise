@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Errwise damage classification",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["category", "trigger", "consequence", "reason"],
+  "properties": {
+    "category": {
+      "type": "string",
+      "enum": ["data_loss", "data_corruption", "hang", "crash", "silent_failure", "none", "unsure"],
+      "description": "data_loss = data is afterwards gone, truncated, or never written although it should have been; data_corruption = data is present but wrong: inconsistent, duplicated, failing its checksum, or a side effect is carried out twice; hang = no progress without a time bound; crash = a realistic failure terminates the process, a worker or a service although it should have been reported or handled; silent_failure = the main result the user or caller asked for is wrong or incomplete and nothing reports it; none = none of these; unsure = the code you can read is not enough to decide."
+    },
+    "trigger": {
+      "type": "string",
+      "description": "One sentence: the failure or input in normal use that sets the defect off (for example a documented EIO, ENOSPC, short write, timeout, closed peer, or an input a user can give). For none, say why there is no such trigger or no such damage; for unsure, what is missing."
+    },
+    "consequence": {
+      "type": "string",
+      "description": "One sentence: what the user or caller finds afterwards — which data, which loop, which process, which result. For none or unsure, what happens instead."
+    },
+    "reason": {
+      "type": "string",
+      "description": "One or two sentences that justify the category from the code you read."
+    },
+    "evidence": {
+      "type": "array",
+      "description": "The source lines the category rests on, above all the line where the damage becomes visible (the exit, the write, the loop, the return). Optional: the quotes are recorded as given and not checked against the source.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "quote"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "A path of the review, relative and Unix-style."
+          },
+          "line": {
+            "type": "integer",
+            "description": "The 1-based line the quote is on."
+          },
+          "quote": {
+            "type": "string",
+            "description": "The exact source line."
+          }
+        }
+      }
+    }
+  }
+}

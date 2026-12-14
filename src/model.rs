@@ -171,6 +171,46 @@ pub struct Refutation {
     pub usage: Option<serde_json::Value>,
 }
 
+/// The damage a finding does in normal use, as `--damage-category` classified
+/// it: one of a few fixed categories, with the trigger and the consequence the
+/// classification named.
+///
+/// It is recorded and reported; it does not change the gate. The quotes in
+/// `evidence` are recorded as given and not checked against the source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Damage {
+    /// `data_loss`, `data_corruption`, `hang`, `crash`, `silent_failure`,
+    /// `none`, `unsure`, or `error` when the pass produced no category at all.
+    pub category: String,
+    pub trigger: String,
+    pub consequence: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Evidence>,
+    pub model: String,
+    pub prompt_sha256: String,
+    pub schema_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
+}
+
+impl Damage {
+    /// The categories that name real damage, in the order of precedence the
+    /// prompt gives. A report lists findings in this order.
+    pub const DAMAGING: [&'static str; 5] = [
+        "data_corruption",
+        "data_loss",
+        "crash",
+        "hang",
+        "silent_failure",
+    ];
+
+    /// Whether the category names real damage.
+    pub fn damaging(&self) -> bool {
+        Self::DAMAGING.contains(&self.category.as_str())
+    }
+}
+
 /// The outcome of `--verify-with-tests` on one finding: the model wrote a test
 /// that tries to reproduce the defect, and errwise ran its command once more
 /// before it accepted the verdict.
@@ -332,6 +372,9 @@ pub struct ScoredFinding {
     /// Set only when `--verify-with-tests` ran on this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
+    /// Set only when `--damage-category` ran on this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<Damage>,
 }
 
 impl ScoredFinding {
@@ -354,6 +397,7 @@ impl ScoredFinding {
             agreement: None,
             refutation: None,
             verification: None,
+            damage: None,
         }
     }
 
