@@ -12,6 +12,7 @@ pub const RELIABILITY_FINDING_SCHEMA: &str =
 pub const ALL_FINDING_SCHEMA: &str = include_str!("../schemas/findings-all.schema.json");
 pub const DEDUP_SCHEMA: &str = include_str!("../schemas/dedup.schema.json");
 pub const REFUTATION_SCHEMA: &str = include_str!("../schemas/refutation.schema.json");
+pub const DAMAGE_SCHEMA: &str = include_str!("../schemas/damage.schema.json");
 
 /// Validate a value against an embedded JSON schema and return the violations
 /// as human-readable strings. Shared by the finding submission and the dedup
@@ -43,6 +44,10 @@ pub fn dedup_schema_errors(value: &Value) -> Result<Vec<String>> {
 
 pub fn refutation_schema_errors(value: &Value) -> Result<Vec<String>> {
     schema_violations(REFUTATION_SCHEMA, value)
+}
+
+pub fn damage_schema_errors(value: &Value) -> Result<Vec<String>> {
+    schema_violations(DAMAGE_SCHEMA, value)
 }
 
 pub fn semantic_errors(
