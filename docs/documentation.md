@@ -642,7 +642,7 @@ Written to `--output` (default `.errwise/`):
 ## Tokens and cost
 
 Every command that reviews code ends with one line that sums all of its model calls: planner,
-review, deduplication, counter-check and verification.
+review, deduplication, counter-check, damage classification and verification.
 
 ```
 errwise: usage 7 call(s), 24023 tokens (21329 in, 2694 out), $0.00348
@@ -660,8 +660,12 @@ another price. Without either, the line says `cost unknown`: Errwise keeps no pr
 
 `action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
 code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
-`rules`, `errwise-version`. Without `rules`, a run cannot be told to soften anything, so every finding
-blocks — pass a rule file. SARIF upload to code scanning needs `security-events: write`.
+`rules`, `default-disposition`, `damage-category`, `damage-model`, `refute`, `refute-model`,
+`baseline`, `baseline-aware`, `include`, `exclude`, `errwise-version` and a few size limits; see
+[`action.yml`](../action.yml). Without `rules`, a run cannot be told to soften anything, so every
+finding blocks — pass a rule file, or set `default-disposition: advisory`. `default-disposition` and
+`damage-category` need errwise v0.8.0 or newer. SARIF upload to code scanning needs
+`security-events: write`.
 
 A copy-paste example that reviews a pull request and gates on the exit code is in
 [`examples/errwise-review.yml`](examples/errwise-review.yml).

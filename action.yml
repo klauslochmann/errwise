@@ -37,7 +37,7 @@ inputs:
     required: false
     default: ""
   default-disposition:
-    description: What a finding gets when no rule decides it (blocking, advisory). blocking blocks every finding a rule does not downgrade; advisory blocks only findings of rules marked blocking. advisory needs an errwise release newer than v0.7.0
+    description: What a finding gets when no rule decides it (blocking, advisory). blocking blocks every finding a rule does not downgrade; advisory blocks only findings of rules marked blocking. advisory needs errwise v0.8.0 or newer
     required: false
     default: blocking
   baseline:
@@ -61,7 +61,7 @@ inputs:
     required: false
     default: ""
   damage-category:
-    description: Classify the damage of every finding the counter-check did not refute (data_loss, data_corruption, hang, crash, silent_failure, none, unsure); recorded in the reports, does not change the gate. Needs an errwise release newer than v0.7.0
+    description: Classify the damage of every finding the counter-check did not refute (data_loss, data_corruption, hang, crash, silent_failure, none, unsure); recorded in the reports, does not change the gate. Needs errwise v0.8.0 or newer
     required: false
     default: "false"
   damage-model:
@@ -101,7 +101,7 @@ inputs:
     required: false
     default: "30"
   errwise-version:
-    description: Release tag to install, for example v0.7.0
+    description: Release tag to install, for example v0.8.0
     required: false
     default: latest
   upload-sarif:

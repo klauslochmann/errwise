@@ -7,6 +7,8 @@ repository: swallowed errors, dropped results, partial writes. Several independe
 same code, a second model pass tries to refute each finding, and a rule file you accepted decides
 which kinds of finding fail the build.
 
+Website: <https://klauslochmann.github.io/errwise/>
+
 It is an LLM reviewer with guard rails, not a static analyser. Read [What it does not
 promise](#what-it-does-not-promise) before you make it a required check.
 
@@ -130,7 +132,7 @@ curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/instal
 ```
 
 The installer picks the binary for your machine from the latest release, verifies its SHA-256 and
-installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.7.0`);
+installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.8.0`);
 `ERRWISE_INSTALL_DIR` changes the directory.
 
 Release binaries: Linux x86_64, aarch64 and armv7 (static musl), macOS x86_64 and aarch64, and
@@ -261,8 +263,10 @@ throwaway container. [The documentation](docs/documentation.md#verification-with
 ## Status
 
 Built: `exploration`, `curate` with batched curation, questions, a terminal dialogue and project
-guidance, `review` with the rule gate, the run quorum, the refutation pass and baselines, SARIF
-output, the GitHub Action and the gym.
+guidance, `review` with the rule gate (`--default-disposition blocking|advisory`), the run quorum,
+the refutation pass and baselines, the damage classification (`--damage-category`, and `errwise
+damage` for an existing review), reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
+token and cost totals, SARIF output, the GitHub Action and the gym.
 
 Not built: any measured threshold a rule must meet before it may block. The gym measures, it does
 not decide; curation relies on a human reading the candidate. A batched curation keeps every existing rule
