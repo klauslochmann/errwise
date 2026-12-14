@@ -799,7 +799,7 @@ impl Curation {
             rules.push(Rule {
                 id: proposed.id.clone(),
                 statement: proposed.statement.trim().to_string(),
-                disposition,
+                disposition: Some(disposition),
                 gym_labels: dedup(proposed.gym_labels),
                 evidence: evidence_from(&standing),
                 benign_twins,
@@ -942,7 +942,7 @@ mod tests {
             rules: vec![Rule {
                 id: "old-rule".into(),
                 statement: "An old rule.".into(),
-                disposition: Disposition::Advisory,
+                disposition: Some(Disposition::Advisory),
                 gym_labels: vec![],
                 evidence: vec![],
                 benign_twins: vec![],
@@ -1053,7 +1053,7 @@ mod tests {
         )
         .unwrap();
         let rule = &curation.file.rules[0];
-        assert_eq!(rule.disposition, Disposition::Blocking);
+        assert_eq!(rule.disposition, Some(Disposition::Blocking));
         assert_eq!(rule.evidence[0].path, "src/config.rs");
         assert_eq!(rule.evidence[0].lines.as_deref(), Some("561-563"));
         assert_eq!(rule.evidence[0].learned_in.as_deref(), Some("expl"));
@@ -1074,7 +1074,10 @@ mod tests {
             &observations,
         )
         .unwrap();
-        assert_eq!(curation.file.rules[0].disposition, Disposition::Advisory);
+        assert_eq!(
+            curation.file.rules[0].disposition,
+            Some(Disposition::Advisory)
+        );
         assert!(curation.report.corrected.is_empty());
     }
 
@@ -1121,7 +1124,7 @@ mod tests {
             Submission {
                 rules: vec![
                     ProposedRule {
-                        ..proposed("old-rule", same.disposition, &["a/obs-0001"])
+                        ..proposed("old-rule", same.disposition.unwrap(), &["a/obs-0001"])
                     },
                     proposed("new-rule", Disposition::Advisory, &["a/obs-0002"]),
                 ],
@@ -1209,8 +1212,14 @@ mod tests {
             &observations,
         )
         .unwrap();
-        assert_eq!(curation.file.rules[0].disposition, Disposition::Advisory);
-        assert_eq!(curation.file.rules[1].disposition, Disposition::Blocking);
+        assert_eq!(
+            curation.file.rules[0].disposition,
+            Some(Disposition::Advisory)
+        );
+        assert_eq!(
+            curation.file.rules[1].disposition,
+            Some(Disposition::Blocking)
+        );
         assert_eq!(curation.report.corrected.len(), 1);
         assert_eq!(curation.report.corrected[0].kind, "single_report");
         assert_eq!(curation.report.corrected[0].rule_id, "single");

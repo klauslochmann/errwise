@@ -7,8 +7,12 @@
 //!
 //! The design is in `docs/Legacy/rule-lifecycle.md`. Two properties matter here:
 //!
-//! - **Blocking is the default.** A finding blocks unless its rule says
-//!   `advisory`; a rule that names no disposition blocks. Nothing about the
+//! - **The run sets the default, and it is blocking unless asked otherwise.**
+//!   A finding takes its rule's disposition; a rule that names none, a finding
+//!   that names no known rule, and a finding outside `applies_to` take the
+//!   run's default disposition (`--default-disposition`). With the default
+//!   `blocking`, a rule can only downgrade a finding to advisory; with
+//!   `advisory`, a rule can only upgrade one to blocking. Nothing about the
 //!   source lines changes the decision.
 //! - **The file is the contract.** `review` refuses a rule file whose scope does
 //!   not match, whose ids repeat, or whose statement is empty, because a run
@@ -27,14 +31,23 @@ use crate::scope::{ReviewPrompt, ReviewScope};
 pub const KIND: &str = "errwise-rules";
 
 /// Whether a rule's findings block the gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Disposition {
-    /// A finding of this rule stops the gate. The default.
+    /// The finding stops the gate. The default.
     #[default]
     Blocking,
-    /// A finding of this rule is reported and does not stop anything.
+    /// The finding is reported and does not stop anything.
     Advisory,
+}
+
+impl Disposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Disposition::Blocking => "blocking",
+            Disposition::Advisory => "advisory",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,8 +69,10 @@ pub struct Rule {
     /// The rule as prose. This is what the model applies.
     pub statement: String,
     /// The gate decision, authored here rather than computed per finding.
-    #[serde(rename = "default", default)]
-    pub disposition: Disposition,
+    /// `None` when the rule names no disposition: it then follows the run's
+    /// default disposition.
+    #[serde(rename = "default", default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<Disposition>,
     /// The taxonomy a derivation came from. Used to measure the rule against the
     /// gym answer key and to group a report; never read for a decision.
     #[serde(default)]
@@ -73,10 +88,15 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Whether this rule's findings block. Blocking is the disposition the gate
-    /// reads; nothing else decides it.
-    pub fn can_block(&self) -> bool {
-        self.disposition == Disposition::Blocking
+    /// The disposition this rule's findings get when the run's default is
+    /// `default`: the rule's own, if it names one.
+    pub fn disposition_or(&self, default: Disposition) -> Disposition {
+        self.disposition.unwrap_or(default)
+    }
+
+    /// Whether this rule's findings block under the run default `default`.
+    pub fn can_block(&self, default: Disposition) -> bool {
+        self.disposition_or(default) == Disposition::Blocking
     }
 }
 
@@ -153,12 +173,16 @@ impl RuleFile {
     }
 }
 
-/// A rule file as a run uses it: where it came from, its digest, its content.
+/// A rule file as a run uses it: where it came from, its digest, its content,
+/// and the run's default disposition it is applied with.
 #[derive(Debug, Clone)]
 pub struct LoadedRules {
     pub path: PathBuf,
     pub sha256: String,
     pub file: RuleFile,
+    /// What a finding gets when no rule decides it. `Blocking` unless the run
+    /// asked for `--default-disposition advisory`.
+    pub default: Disposition,
 }
 
 impl LoadedRules {
@@ -173,7 +197,14 @@ impl LoadedRules {
             path: path.to_path_buf(),
             sha256: format!("sha256:{}", crate::hash::sha256_hex(text.as_bytes())),
             file,
+            default: Disposition::Blocking,
         })
+    }
+
+    /// The same rules, applied with another default disposition.
+    pub fn with_default(mut self, default: Disposition) -> Self {
+        self.default = default;
+        self
     }
 
     /// The rules as the prompt text the model applies.
@@ -185,26 +216,31 @@ impl LoadedRules {
              addition to the guidance above. A rule marked `blocking` is one this project has \
              decided must not ship; a rule marked `advisory` is reported and does not block.\n",
         );
-        out.push_str(
-            "\nGive every finding the `rule_id` of the rule it is an instance of. A finding \
-             blocks the build unless its rule is marked `advisory`; a finding whose `rule_id` is \
-             unknown, or which names no rule at all, blocks too. Blocking is the default.\n",
-        );
+        out.push_str(&match self.default {
+            Disposition::Blocking => "\nGive every finding the `rule_id` of the rule it is an \
+                 instance of. A finding blocks the build unless its rule is marked `advisory`; a \
+                 finding whose `rule_id` is unknown, or which names no rule at all, blocks too. \
+                 Blocking is the default.\n"
+                .to_string(),
+            Disposition::Advisory => "\nGive every finding the `rule_id` of the rule it is an \
+                 instance of. A finding blocks the build only if its rule is marked `blocking`; a \
+                 finding whose `rule_id` is unknown, or which names no rule at all, is advisory. \
+                 Advisory is the default.\n"
+                .to_string(),
+        });
         out.push_str(&format!(
-            "\nThese rules govern files matching {}. A finding in any other file blocks \
+            "\nThese rules govern files matching {}. A finding in any other file is {} \
              whatever rule it names.\n",
             self.file
                 .applies_to
                 .iter()
                 .map(|glob| format!("`{glob}`"))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            self.default.as_str()
         ));
         for rule in &self.file.rules {
-            let label = match rule.disposition {
-                Disposition::Blocking => "blocking",
-                Disposition::Advisory => "advisory",
-            };
+            let label = rule.disposition_or(self.default).as_str();
             out.push_str(&format!(
                 "\n### {} ({label})\n{}\n",
                 rule.id,
@@ -251,24 +287,25 @@ impl LoadedRules {
 
     /// The gate decision for one finding.
     ///
-    /// Blocking is the default: a rule moves a finding to advisory only by
-    /// saying so. A finding that names no rule, names one the file does not
-    /// contain, or sits in a file outside the rule file's `applies_to`, is not
-    /// routed by anything and therefore blocks.
+    /// The run's default decides unless a rule says otherwise: a finding that
+    /// names no rule, names one the file does not contain, or sits in a file
+    /// outside the rule file's `applies_to`, is not routed by anything and
+    /// takes the default (blocking, unless the run asked for advisory). So
+    /// does a finding of a rule that names no disposition.
     pub fn gate_for(&self, claimed: Option<&str>, path: &str) -> Gate {
-        let blocking = Gate {
+        let unrouted = Gate {
             rule_id: None,
-            disposition: Disposition::Blocking,
+            disposition: self.default,
         };
         if !self.applies_to(path) {
-            return blocking;
+            return unrouted;
         }
         let Some(rule) = claimed.and_then(|id| self.rule(id)) else {
-            return blocking;
+            return unrouted;
         };
         Gate {
             rule_id: Some(rule.id.clone()),
-            disposition: rule.disposition,
+            disposition: rule.disposition_or(self.default),
         }
     }
 
@@ -290,7 +327,7 @@ impl LoadedRules {
             Some(blocking) => blocking.clone(),
             None => gates.into_iter().next().unwrap_or(Gate {
                 rule_id: None,
-                disposition: Disposition::Blocking,
+                disposition: self.default,
             }),
         }
     }
@@ -298,17 +335,22 @@ impl LoadedRules {
     /// One line for the run log: how many rules, and how many of each
     /// disposition.
     pub fn summary(&self) -> String {
-        let blocking = self.file.rules.iter().filter(|r| r.can_block()).count();
-        let advisory = self
-            .file
+        let blocking = self.blocking_rules();
+        let advisory = self.file.rules.len() - blocking;
+        format!(
+            "{} rule(s), {blocking} blocking, {advisory} advisory; default {}",
+            self.file.rules.len(),
+            self.default.as_str()
+        )
+    }
+
+    /// How many rules' findings block under this run's default.
+    pub fn blocking_rules(&self) -> usize {
+        self.file
             .rules
             .iter()
-            .filter(|r| r.disposition == Disposition::Advisory)
-            .count();
-        format!(
-            "{} rule(s), {blocking} blocking, {advisory} advisory",
-            self.file.rules.len()
-        )
+            .filter(|rule| rule.can_block(self.default))
+            .count()
     }
 }
 
@@ -354,12 +396,14 @@ rules:
     fn a_valid_file_loads_and_each_rule_carries_its_disposition() {
         let parsed = load(&file("error-handling")).unwrap();
         assert_eq!(parsed.rules.len(), 2);
-        // Blocking is the default disposition.
-        assert!(parsed.rules[0].can_block());
-        assert_eq!(parsed.rules[0].disposition, Disposition::Blocking);
+        assert!(parsed.rules[0].can_block(Disposition::Blocking));
+        assert_eq!(parsed.rules[0].disposition, Some(Disposition::Blocking));
         // An advisory rule is reported and does not block.
-        assert!(!parsed.rules[1].can_block());
-        assert_eq!(parsed.rules[1].disposition, Disposition::Advisory);
+        assert!(!parsed.rules[1].can_block(Disposition::Blocking));
+        assert_eq!(parsed.rules[1].disposition, Some(Disposition::Advisory));
+        // A rule's own disposition wins over the run default either way.
+        assert!(parsed.rules[0].can_block(Disposition::Advisory));
+        assert!(!parsed.rules[1].can_block(Disposition::Blocking));
     }
 
     #[test]
@@ -395,6 +439,7 @@ rules:
             path: PathBuf::from("rules/error-handling.yaml"),
             sha256: "sha256:0".into(),
             file: parsed,
+            default: Disposition::Blocking,
         };
         let block = loaded.render();
         assert!(block.contains("### R1 (blocking)"));
@@ -402,7 +447,10 @@ rules:
         assert!(block.contains("Known benign"));
         assert!(block.contains("src/config.rs:245-260"));
         assert!(block.contains("### R2 (advisory)"));
-        assert_eq!(loaded.summary(), "2 rule(s), 1 blocking, 1 advisory");
+        assert_eq!(
+            loaded.summary(),
+            "2 rule(s), 1 blocking, 1 advisory; default blocking"
+        );
     }
 
     fn loaded() -> LoadedRules {
@@ -410,7 +458,63 @@ rules:
             path: PathBuf::from("rules/error-handling.yaml"),
             sha256: "sha256:0".into(),
             file: load(&file("error-handling")).unwrap(),
+            default: Disposition::Blocking,
         }
+    }
+
+    /// A rule file whose R3 names no disposition.
+    fn with_open_rule() -> LoadedRules {
+        let text = format!(
+            "{}  - id: R3\n    statement: A rule that leaves its disposition to the run.\n",
+            file("error-handling")
+        );
+        LoadedRules {
+            path: PathBuf::from("rules/error-handling.yaml"),
+            sha256: "sha256:0".into(),
+            file: load(&text).unwrap(),
+            default: Disposition::Blocking,
+        }
+    }
+
+    #[test]
+    fn a_rule_without_a_disposition_follows_the_run_default() {
+        let blocking = with_open_rule();
+        assert_eq!(blocking.file.rules[2].disposition, None);
+        assert!(blocking.gate_for(Some("R3"), "src/lib.rs").blocks());
+        let advisory = with_open_rule().with_default(Disposition::Advisory);
+        let gate = advisory.gate_for(Some("R3"), "src/lib.rs");
+        assert!(!gate.blocks());
+        assert_eq!(gate.rule_id.as_deref(), Some("R3"));
+        assert!(advisory.render().contains("### R3 (advisory)"));
+        assert_eq!(advisory.blocking_rules(), 1);
+    }
+
+    #[test]
+    fn under_an_advisory_default_only_a_blocking_rule_blocks() {
+        let rules = loaded().with_default(Disposition::Advisory);
+        let path = "src/lib.rs";
+        assert!(rules.gate_for(Some("R1"), path).blocks());
+        assert!(!rules.gate_for(Some("R2"), path).blocks());
+        // Unrouted findings take the default.
+        assert!(!rules.gate_for(Some("R-typo"), path).blocks());
+        assert!(!rules.gate_for(None, path).blocks());
+        assert!(!rules.gate_for(Some("R1"), "tools/build.py").blocks());
+        // One run naming the blocking rule still keeps the finding blocking.
+        assert!(rules.gate_for_claims(&[None, Some("R1")], path).blocks());
+        assert!(!rules.gate_for_claims(&[None, Some("R2")], path).blocks());
+        assert!(!rules.gate_for_claims(&[], path).blocks());
+        let prompt = rules.render();
+        assert!(prompt.contains("Advisory is the default"), "{prompt}");
+        assert!(!prompt.contains("Blocking is the default"), "{prompt}");
+    }
+
+    #[test]
+    fn a_rule_without_a_disposition_is_written_back_without_one() {
+        let rules = with_open_rule();
+        let yaml = serde_yaml::to_string(&rules.file).unwrap();
+        let reread = RuleFile::from_yaml(&yaml).unwrap();
+        assert_eq!(reread.rules[2].disposition, None);
+        assert_eq!(reread.rules[0].disposition, Some(Disposition::Blocking));
     }
 
     #[test]
@@ -484,6 +588,7 @@ rules:
             path: PathBuf::from("rules/error-handling.yaml"),
             sha256: "sha256:0".into(),
             file: parsed,
+            default: Disposition::Blocking,
         };
         let profile = ReviewScope::ErrorHandling.profile();
         let prompt = loaded.apply_to(ReviewPrompt::builtin(profile));

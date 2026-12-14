@@ -240,6 +240,7 @@ impl KernelOptions {
             phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
             rules: None,
+            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             baseline_aware: false,
         }
@@ -265,6 +266,10 @@ pub struct ReviewOptions {
     /// The rule file this run applies, when the caller gave one. `None` means
     /// the run reviews with the built-in prompt alone.
     pub rules: Option<crate::rules::LoadedRules>,
+    /// What a finding gets when no rule decides it: no rule file, no rule
+    /// named, an unknown rule, a file outside `applies_to`, or a rule that
+    /// names no disposition. `Blocking` unless the caller asked otherwise.
+    pub default_disposition: crate::rules::Disposition,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -409,6 +414,11 @@ pub struct RunEnvironment {
     /// to point at the rules that were in force, and at which version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<RulesRecord>,
+    /// What a finding no rule decides gets: `blocking` unless the run asked
+    /// for `--default-disposition advisory`. Left out when blocking, so a
+    /// record of an older run reads as what it was.
+    #[serde(default, skip_serializing_if = "is_blocking")]
+    pub default_disposition: crate::rules::Disposition,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
     /// environment variable, and the *names* of the extra headers that were
@@ -442,6 +452,10 @@ pub struct RulesRecord {
     pub version: u32,
     pub rules: usize,
     pub blocking: usize,
+}
+
+fn is_blocking(disposition: &crate::rules::Disposition) -> bool {
+    *disposition == crate::rules::Disposition::Blocking
 }
 
 fn default_scope_name() -> String {
@@ -1804,6 +1818,10 @@ impl<'a> Reviewer<'a> {
             for finding in &mut report.findings {
                 finding.gate = Some(rules.gate_for(finding.rule_id.as_deref(), &finding.path));
             }
+        } else {
+            for finding in &mut report.findings {
+                finding.gate = crate::model::Gate::without_rules(options.default_disposition);
+            }
         }
         let reviewed_files = selected.len();
         let skipped_files = skipped.len();
@@ -1926,13 +1944,9 @@ impl<'a> Reviewer<'a> {
                 sha256: rules.sha256.clone(),
                 version: rules.file.version,
                 rules: rules.file.rules.len(),
-                blocking: rules
-                    .file
-                    .rules
-                    .iter()
-                    .filter(|rule| rule.can_block())
-                    .count(),
+                blocking: rules.blocking_rules(),
             }),
+            default_disposition: options.default_disposition,
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -2769,6 +2783,7 @@ mod tests {
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
+            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -3490,6 +3505,7 @@ mod tests {
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
+            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),

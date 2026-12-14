@@ -238,13 +238,14 @@ impl Refutation {
 /// The gate decision of one finding, when the run applied a rule file.
 ///
 /// One thing decides it: the rule's own disposition, authored in the file.
-/// Blocking is the default, and a rule moves a finding to advisory only by
-/// saying so. A finding the rules did not route, or one from a run with no rule
-/// file at all, blocks too — nothing has pulled it to advisory.
+/// Otherwise the run's default disposition decides, and that is blocking unless
+/// the run asked for `--default-disposition advisory`: by default a rule moves
+/// a finding to advisory only by saying so, and a finding the rules did not
+/// route, or one from a run with no rule file at all, blocks too.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
     /// The rule the finding was routed to. `None` when it named none, or named
-    /// one the file does not contain — and it blocks either way.
+    /// one the file does not contain — and the run's default decides either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
     pub disposition: Disposition,
@@ -256,6 +257,20 @@ impl Gate {
     /// advisory.
     pub fn blocks(&self) -> bool {
         self.disposition == Disposition::Blocking
+    }
+
+    /// The gate of a finding from a run without a rule file. `None` under the
+    /// blocking default, which is what a finding without a gate already means,
+    /// so such a run's report is the same as before the default existed; an
+    /// advisory gate with no rule under the advisory default.
+    pub fn without_rules(default: Disposition) -> Option<Gate> {
+        match default {
+            Disposition::Blocking => None,
+            Disposition::Advisory => Some(Gate {
+                rule_id: None,
+                disposition: Disposition::Advisory,
+            }),
+        }
     }
 }
 
@@ -382,8 +397,9 @@ impl ScoredFinding {
             // The run applies a rule file, so the rule's disposition decides:
             // blocking unless the rule says advisory.
             Some(gate) => gate.blocks(),
-            // No rule file: nothing has pulled the finding to advisory, so it
-            // blocks. Blocking is the default.
+            // No rule file and the blocking default: nothing has pulled the
+            // finding to advisory, so it blocks. (Under the advisory default a
+            // run without rules gives every finding an advisory gate.)
             None => true,
         }
     }
