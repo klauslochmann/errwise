@@ -55,7 +55,7 @@ and the rule file marks `EH-PARTIAL-WRITE` blocking, so the run exits `1`.
 
 ## How a finding is checked
 
-Every finding goes through up to three stages before the gate looks at it:
+Every finding goes through up to four stages before the gate looks at it:
 
 1. **Find candidates.** Several independent runs review the same code (`--runs 3` by default). Code
    checks that every cited file, line and quote exists in the source and that the model read the file
@@ -63,7 +63,12 @@ Every finding goes through up to three stages before the gate looks at it:
    reported as a hint.
 2. **Try to refute it.** A second pass reads the callers, the configuration and the surrounding code
    and returns `refuted`, `stands` or `unsure`. Only `stands` keeps the block.
-3. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
+3. **Classify the damage (optional).** With `--damage-category`, a separate call names what the
+   defect does in normal use: `data_loss`, `data_corruption`, `hang`, `crash`, `silent_failure`,
+   `none` or `unsure`, with the trigger and the consequence in one sentence each. A category other
+   than `none` needs a realistic trigger, such as a documented EIO or a user input. The category is
+   recorded in the reports and does not change the gate.
+4. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
    for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
    makes the finding a likely false positive and removes its block; a reproduced defect never adds
    one. The model gets a shell for this, so run it inside a container.
@@ -81,6 +86,7 @@ rule it belongs to and `--default-disposition` (see [Rules](#what-is-checked-and
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
 | Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
+| What damage the finding does in normal use (opt-in, `--damage-category`); recorded, not gating | the model, after it has read code |
 | Whether the finding's rule blocks or is advisory | the rule file |
 | The exit code | code |
 

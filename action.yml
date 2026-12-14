@@ -37,7 +37,7 @@ inputs:
     required: false
     default: ""
   default-disposition:
-    description: What a finding gets when no rule decides it (blocking, advisory). blocking blocks every finding a rule does not downgrade; advisory blocks only findings of rules marked blocking
+    description: What a finding gets when no rule decides it (blocking, advisory). blocking blocks every finding a rule does not downgrade; advisory blocks only findings of rules marked blocking. advisory needs an errwise release newer than v0.7.0
     required: false
     default: blocking
   baseline:
@@ -58,6 +58,14 @@ inputs:
     default: all
   refute-model:
     description: Optional model for the counter-check; defaults to the review model
+    required: false
+    default: ""
+  damage-category:
+    description: Classify the damage of every finding the counter-check did not refute (data_loss, data_corruption, hang, crash, silent_failure, none, unsure); recorded in the reports, does not change the gate. Needs an errwise release newer than v0.7.0
+    required: false
+    default: "false"
+  damage-model:
+    description: Optional model for the damage classification; defaults to the review model
     required: false
     default: ""
   output:
@@ -180,6 +188,8 @@ runs:
         INPUT_RUNS: ${{ inputs.runs }}
         INPUT_REFUTE: ${{ inputs.refute }}
         INPUT_REFUTE_MODEL: ${{ inputs.refute-model }}
+        INPUT_DAMAGE_CATEGORY: ${{ inputs.damage-category }}
+        INPUT_DAMAGE_MODEL: ${{ inputs.damage-model }}
       run: |
         set -uo pipefail
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
@@ -187,13 +197,21 @@ runs:
         case "$INPUT_SCOPE" in error-handling|reliability|all) ;; *) echo "scope must be error-handling, reliability or all" >&2; exit 2 ;; esac
         case "$INPUT_REFUTE" in all|blocking|off) ;; *) echo "refute must be all, blocking or off" >&2; exit 2 ;; esac
         case "$INPUT_DEFAULT_DISPOSITION" in blocking|advisory) ;; *) echo "default-disposition must be blocking or advisory" >&2; exit 2 ;; esac
+        case "$INPUT_DAMAGE_CATEGORY" in true|false) ;; *) echo "damage-category must be true or false" >&2; exit 2 ;; esac
+        if [[ "$INPUT_DAMAGE_CATEGORY" != "true" && -n "$INPUT_DAMAGE_MODEL" ]]; then
+          echo "damage-model needs damage-category: true" >&2; exit 2
+        fi
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
           --scope "$INPUT_SCOPE" --output "$INPUT_OUTPUT"
           --unit-bytes "$INPUT_UNIT_BYTES" --unit-files "$INPUT_UNIT_FILES"
           --unit-parallel "$INPUT_UNIT_PARALLEL"
           --max-file-bytes "$INPUT_MAX_FILE_BYTES" --context-lines "$INPUT_CONTEXT_LINES"
-          --runs "$INPUT_RUNS" --refute "$INPUT_REFUTE"
-          --default-disposition "$INPUT_DEFAULT_DISPOSITION")
+          --runs "$INPUT_RUNS" --refute "$INPUT_REFUTE")
+        # Newer flags are passed only when they differ from the default, so the
+        # action keeps working with an `errwise-version` that predates them.
+        [[ "$INPUT_DEFAULT_DISPOSITION" == "blocking" ]] || args+=(--default-disposition "$INPUT_DEFAULT_DISPOSITION")
+        [[ "$INPUT_DAMAGE_CATEGORY" != "true" ]] || args+=(--damage-category)
+        [[ -z "$INPUT_DAMAGE_MODEL" ]] || args+=(--damage-model "$INPUT_DAMAGE_MODEL")
         [[ -z "$INPUT_REFUTE_MODEL" ]] || args+=(--refute-model "$INPUT_REFUTE_MODEL")
         if [[ "$INPUT_MODE" == "diff" ]]; then
           args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")

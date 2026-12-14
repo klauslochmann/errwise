@@ -168,7 +168,13 @@ the original file content is already destroyed and the file is left truncated.
             refuted, stands or unsure. Only <em>stands</em> keeps the block.</p>
         </div>
         <div class="card">
-          <h3>3 · Reproduce it with a test <span class="pill">optional</span></h3>
+          <h3>3 · Classify the damage <span class="pill">optional</span></h3>
+          <p>A separate call names what the defect does in normal use: data loss, data corruption, hang,
+            crash, silent failure, or none, with the trigger and the consequence. It needs a realistic
+            trigger and is recorded, not gating.</p>
+        </div>
+        <div class="card">
+          <h3>4 · Reproduce it with a test <span class="pill">optional</span></h3>
           <p>A model writes a test and runs it; errwise runs it again. A passing test makes the finding a
             likely false positive. This hands the model a shell (<code>--unsafe</code>), so run it in a
             container.</p>
