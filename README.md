@@ -53,6 +53,24 @@ formats the error and the user is left with a corrupted file.
 All three runs reported it, the refutation pass read the surrounding code and could not refute it,
 and the rule file marks `EH-PARTIAL-WRITE` blocking, so the run exits `1`.
 
+## How a finding is checked
+
+Every finding goes through up to three stages before the gate looks at it:
+
+1. **Find candidates.** Several independent runs review the same code (`--runs 3` by default). Code
+   checks that every cited file, line and quote exists in the source and that the model read the file
+   first. A finding blocks only if a majority of the runs reported it; one that a single run saw is
+   reported as a hint.
+2. **Try to refute it.** A second pass reads the callers, the configuration and the surrounding code
+   and returns `refuted`, `stands` or `unsure`. Only `stands` keeps the block.
+3. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
+   for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
+   makes the finding a likely false positive and removes its block; a reproduced defect never adds
+   one. The model gets a shell for this, so run it inside a container.
+
+At the end the rule file decides: a finding that survived blocks or is only advisory, according to the
+rule it belongs to and `--default-disposition` (see [Rules](#what-is-checked-and-by-whom) below).
+
 ## What is checked, and by whom
 
 | Step | Decided by |

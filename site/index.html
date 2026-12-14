@@ -75,6 +75,7 @@
   <div class="wrap">
     <a class="brand" href="./">errwise</a>
     <nav>
+      <a class="hide-sm" href="#stages">Checks</a>
       <a href="#how">How it works</a>
       <a class="hide-sm" href="#install">Install</a>
       <a href="https://github.com/klauslochmann/errwise/blob/master/docs/documentation.md">Docs</a>
@@ -149,6 +150,32 @@ the original file content is already destroyed and the file is left truncated.
 - Suggestion: write to a temporary file in the same directory and atomically
   rename it over the target</code></pre>
       <p class="caption">Abridged from <code>review.md</code>. Results are also written as JSON and SARIF.</p>
+    </div>
+  </section>
+
+  <section id="stages">
+    <div class="wrap">
+      <h2>How a finding is checked</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>1 · Find candidates</h3>
+          <p>Several independent runs review the same code. Code checks that every cited file, line and
+            quote exists. A finding needs a majority of the runs; one seen by a single run is a hint.</p>
+        </div>
+        <div class="card">
+          <h3>2 · Try to refute it</h3>
+          <p>A second pass reads the callers, the configuration and the surrounding code and returns
+            refuted, stands or unsure. Only <em>stands</em> keeps the block.</p>
+        </div>
+        <div class="card">
+          <h3>3 · Reproduce it with a test <span class="pill">optional</span></h3>
+          <p>A model writes a test and runs it; errwise runs it again. A passing test makes the finding a
+            likely false positive. This hands the model a shell (<code>--unsafe</code>), so run it in a
+            container.</p>
+        </div>
+      </div>
+      <p class="caption">At the end your rule file decides whether a surviving finding blocks the build
+        or is only advisory.</p>
     </div>
   </section>
 
