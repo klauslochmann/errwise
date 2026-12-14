@@ -78,7 +78,8 @@ would block first; any beyond that keep their decision unchecked, and stderr say
 
 **Rules.** Blocking is the default. A finding blocks unless the rule it names is marked `advisory`.
 It also blocks when it names no rule or an unknown one, when its file is outside the rule file's
-`applies_to`, or when the run has no rule file. With several runs, a finding is advisory only if every
+`applies_to`, or when the run has no rule file. `--default-disposition advisory` turns this around:
+then only findings of rules marked `blocking` block, and everything else is reported as advisory. With several runs, a finding is advisory only if every
 run that reported it named an advisory rule. With `--runs 1`, the one run's choice of rule stands.
 
 ## What it does not promise
@@ -172,7 +173,7 @@ the run stops with exit `2`.
 Exit codes: `0` no blocking finding, `1` at least one, `2` a technical failure (an error, a run that
 failed, or a refutation that returned no verdict). A failed review is never reported as a clean pass.
 A run without `--rules` blocks on every finding that survives agreement and refutation, and warns on
-stderr.
+stderr; with `--default-disposition advisory` it blocks on none.
 
 ## How it works
 

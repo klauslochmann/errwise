@@ -83,7 +83,8 @@ Key flags and defaults:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--rules` | none | the project rule file. Without it, **every finding blocks** (see [The gate](#the-gate)) |
+| `--rules` | none | the project rule file. Without it, **every finding blocks** under the default disposition (see [The gate](#the-gate)) |
+| `--default-disposition` | `blocking` | `blocking` or `advisory`: what a finding gets when no rule decides it (see [The gate](#the-gate)); also `ERRWISE_DEFAULT_DISPOSITION` |
 | `--scope` | `error-handling` | `error-handling` (EH01–EH12), `reliability` (RE13–RE16) or `all` |
 | `--include` / `--exclude` | `**` / built-in list | globs; repeatable; the glob matches whole paths |
 | `--runs` | `3` | independent reviews merged by the union; `1` is the cheap single pass |
@@ -310,14 +311,27 @@ it, review applies it.
 
 ## The gate
 
-Blocking is the default.
+Blocking is the default — unless the run asks for the other mode. `--default-disposition` (action
+input `default-disposition`) sets what a finding gets when no rule decides it:
 
-- A finding blocks unless the rule it names is marked `advisory`.
-- A finding that names **no** rule, or a rule id the file does not contain, blocks too — nothing
-  pulled it to advisory.
-- A finding in a file outside the rule file's `applies_to` blocks: the rules do not govern it, so no
-  rule can pull it to advisory.
-- A run given **no rule file at all** blocks every finding it reports, and says so on stderr.
+- **`blocking`** (the default): every finding blocks unless a rule downgrades it. A rule marked
+  `advisory` is the only way to open the gate.
+- **`advisory`**: findings are reported and do not block unless a rule upgrades them. A rule marked
+  `blocking` is the only way to close the gate. Use it to introduce errwise on a code base without
+  failing builds on everything at once, and to promote rules to `blocking` one at a time.
+
+The default disposition applies, in either mode:
+
+- A finding takes the disposition of the rule it names. A rule without its own `default:` takes the
+  run's default disposition; a rule with one keeps it in either mode.
+- A finding that names **no** rule, or a rule id the file does not contain, takes the default
+  disposition — no rule decided it.
+- A finding in a file outside the rule file's `applies_to` takes the default disposition: the rules do
+  not govern it.
+- A run given **no rule file at all** gives every finding the default disposition, and says so on
+  stderr: under `blocking` every finding blocks, under `advisory` none does.
+
+`run.json` records `default_disposition` when it is `advisory`; a record without it was a blocking run.
 
 The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
 the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
@@ -325,8 +339,8 @@ authored disposition is the decision; which rule a finding belongs to is still t
 
 That call is the one place a model can open the gate: naming an advisory rule for a defect that
 belongs to a blocking one. A multi-run review guards it: a merged finding is advisory only when every
-run that reported it named an advisory rule. One run that names a blocking rule, an unknown one or
-none keeps it blocking, and the gate records the blocking rule. With `--runs 1` there is nothing to
+run that reported it named an advisory rule. One run that names a blocking rule — or, under the
+blocking default, an unknown one or none — keeps it blocking, and the gate records the blocking rule. With `--runs 1` there is nothing to
 compare, and the run's own choice stands; keep advisory rules narrow, or use several runs, where that
 matters.
 

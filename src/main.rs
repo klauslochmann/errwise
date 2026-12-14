@@ -20,7 +20,7 @@ use errwise::{EXIT_ERROR, EXIT_OK};
     name = "errwise",
     version,
     about = "Error-handling and reliability review: an LLM observes, your rule file decides what blocks",
-    long_about = "Errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and gates on a rule file a human accepted.\nThe model names the rule a finding belongs to; the rule's disposition decides whether it blocks. There is no severity and no confidence gate.\nExit codes: 0 no blocking finding, 1 at least one, 2 a technical failure. Invalid submissions never pass silently."
+    long_about = "Errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and gates on a rule file a human accepted.\nThe model names the rule a finding belongs to; the rule's disposition decides whether it blocks, and --default-disposition (blocking unless set) decides for findings no rule decides. There is no severity and no confidence gate.\nExit codes: 0 no blocking finding, 1 at least one, 2 a technical failure. Invalid submissions never pass silently."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -330,6 +330,19 @@ struct ReviewArgs {
     /// dispositions are what the gate will read once a finding carries a rule.
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
+    /// What a finding gets when no rule decides it: no rule file, no rule
+    /// named, an unknown rule, a file outside the rule file's `applies_to`, or
+    /// a rule without its own `default:`. `blocking` (the default): every
+    /// finding blocks unless a rule downgrades it to advisory. `advisory`:
+    /// findings are reported and block only when a rule marks them blocking.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "DISPOSITION",
+        default_value = "blocking",
+        env = "ERRWISE_DEFAULT_DISPOSITION"
+    )]
+    default_disposition: errwise::rules::Disposition,
     /// Existing baseline JSON.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -627,6 +640,7 @@ fn pipeline_options(
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
         rules: None,
+        default_disposition: errwise::rules::Disposition::Blocking,
         baseline_path,
         include: common.include.clone(),
         exclude,
@@ -1098,6 +1112,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 common,
                 output,
                 rules: rules_path,
+                default_disposition,
                 baseline,
                 baseline_aware,
                 verify_with_tests,
@@ -1140,7 +1155,10 @@ async fn run(cli: Cli) -> Result<i32> {
             // prompt extension is loaded up front: a bad rule file has to fail
             // once, not after a multi-run has created output directories.
             let rules = match &rules_path {
-                Some(path) => Some(errwise::rules::LoadedRules::load(path, common.scope)?),
+                Some(path) => Some(
+                    errwise::rules::LoadedRules::load(path, common.scope)?
+                        .with_default(default_disposition),
+                ),
                 None => None,
             };
             // `args` keeps naming the shared flags: the rest of this arm reads
@@ -1175,6 +1193,7 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             // Kept for the run's closing line; the run gets its own copy.
             options.rules = rules.clone();
+            options.default_disposition = default_disposition;
             options.verify = errwise::review::VerifyOptions {
                 enabled: verify_with_tests,
                 integrate: integrate_tests,
@@ -1210,9 +1229,14 @@ async fn run(cli: Cli) -> Result<i32> {
                     rules.summary()
                 );
             } else {
-                eprintln!(
-                    "errwise: warning: no --rules given; every finding this run reports blocks (see docs/documentation.md)"
-                );
+                match default_disposition {
+                    errwise::rules::Disposition::Blocking => eprintln!(
+                        "errwise: warning: no --rules given; every finding this run reports blocks (see docs/documentation.md)"
+                    ),
+                    errwise::rules::Disposition::Advisory => eprintln!(
+                        "errwise: warning: no --rules given and --default-disposition advisory; no finding this run reports blocks"
+                    ),
+                }
             }
             if args.runs <= 1 {
                 let mut reviewer = Reviewer::new(&provider);

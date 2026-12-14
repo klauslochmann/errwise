@@ -468,6 +468,11 @@ impl<'a> MultiReviewer<'a> {
                 };
                 finding.gate = Some(rules.gate_for_claims(&claims, &finding.path));
             }
+        } else {
+            for finding in &mut report.findings {
+                finding.gate =
+                    crate::model::Gate::without_rules(options.review.default_disposition);
+            }
         }
         if gate_enabled {
             // After the baseline and the gate, so `advisory` sees the final
@@ -1325,9 +1330,9 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            // No gate means a run without rules, where every finding blocks
-            // by default; missing the quorum is then what keeps it from
-            // blocking, and the reader has to be told.
+            // No gate means a run without rules under the blocking default,
+            // where every finding blocks; missing the quorum is then what
+            // keeps it from blocking, and the reader has to be told.
             advisory: finding.gate.as_ref().is_none_or(|gate| gate.blocks())
                 && baseline_blocks
                 && !quorum,
@@ -2384,6 +2389,7 @@ mod tests {
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
                 rules: Some(blocking_rules()),
+                default_disposition: crate::rules::Disposition::Blocking,
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
@@ -3703,6 +3709,29 @@ mod tests {
             let gate = outcome.report.findings[0].gate.as_ref().unwrap();
             assert_eq!(gate.blocks(), blocks, "both advisory: {both_advisory}");
             assert_eq!(outcome.run.blocking, blocks);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_rules_the_default_disposition_decides_the_gate() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let finding = payload(17, 19, "commit failure is swallowed");
+        for (default, blocks) in [
+            (crate::rules::Disposition::Blocking, true),
+            (crate::rules::Disposition::Advisory, false),
+        ] {
+            let provider = ScriptedProvider::new(vec![finding.clone(), finding.clone()], vec![]);
+            let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+            options.review.rules = None;
+            options.review.default_disposition = default;
+            let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+            assert_eq!(outcome.report.findings.len(), 1);
+            let finding = &outcome.report.findings[0];
+            // The blocking default leaves the gate unset, as before the switch.
+            assert_eq!(finding.gate.is_none(), blocks, "{default:?}");
+            assert_eq!(outcome.report.blocks(false), blocks, "{default:?}");
+            assert_eq!(outcome.run.blocking, blocks, "{default:?}");
         }
     }
 
