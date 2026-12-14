@@ -35,7 +35,10 @@ jobs:
   # target that had already succeeded.
   build-macos-retry:
     needs: build
-    if: ${{ needs.build.result == 'failure' || needs.build.result == 'cancelled' }}
+    # A job whose need failed is skipped unless its condition uses a status
+    # function, so without `!cancelled()` this retry never ran when it was
+    # needed. `!cancelled()` still skips it when the whole run is cancelled.
+    if: ${{ !cancelled() && (needs.build.result == 'failure' || needs.build.result == 'cancelled') }}
     strategy:
       fail-fast: false
       matrix:

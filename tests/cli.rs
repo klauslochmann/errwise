@@ -853,7 +853,8 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
             output_dir.path().to_str().unwrap(),
         ])
         .env("ERRWISE_ENDPOINT_OPENAI", &url)
-        .env("ERRWISE_HEADERS", "X-Trace-Id: abc")
+        // Not hex: "abc" turned up inside a commit hash in run.json.
+        .env("ERRWISE_HEADERS", "X-Trace-Id: trace-value-xyz")
         .env("OPENAI_API_KEY", "test-key")
         .output()
         .unwrap();
@@ -862,7 +863,7 @@ fn the_run_record_names_the_endpoint_and_the_header_names() {
     assert!(text.contains("\"overridden\": true"), "{text}");
     assert!(text.contains("\"x-trace-id\""), "{text}");
     assert!(
-        !text.contains("abc"),
+        !text.contains("trace-value-xyz"),
         "run.json carries a header value:\n{text}"
     );
 }
