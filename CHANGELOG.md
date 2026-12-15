@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 — unreleased
+## 0.9.0 — 2026-12-15
 
 **Breaking.** Damage decides the gate. A rule no longer says "blocking" or "advisory", and the run
 no longer has a default disposition.
