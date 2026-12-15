@@ -183,13 +183,13 @@ cost $8.61.
 ```sh
 export OPENROUTER_API_KEY=...   # or OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
 
-# 1. Explore: look at the code and record what was seen. Never gates.
-errwise exploration repo --repo . --include 'src/**' \
-  --provider openrouter --model <model> --output .errwise/exploration
+# 1. Review without rules: what errwise finds on its own. Exits 1 when a finding blocks.
+errwise review repo --repo . --include 'src/**' \
+  --provider openrouter --model <model> --output .errwise/first
 
-# 2. Curate: a model drafts rules from what was seen and asks you what the code
+# 2. Curate: a model drafts rules from the findings and asks you what the code
 #    does not settle; you read the candidate.
-errwise curate --from .errwise/exploration/exploration.json \
+errwise curate --from .errwise/first/findings.json \
   --out errwise-rules.next.yaml --provider openrouter --model <model>
 mv errwise-rules.next.yaml errwise-rules.yaml      # accept it once you have read it
 
@@ -200,8 +200,8 @@ errwise review repo --rules errwise-rules.yaml \
 
 To revise an existing rule file later, pass it with `--rules errwise-rules.yaml`: the candidate is
 written to `errwise-rules.next.yaml`, and `--write` replaces the rule file with it instead.
-`--from` also takes the `findings.json` of a review, takes several files, and expands a quoted
-pattern, so many review rounds can be curated together: `--from '.errwise/runs/*/findings.json'`.
+`--from` takes several files and expands a quoted pattern, so many review rounds can be curated
+together: `--from '.errwise/runs/*/findings.json'`.
 
 In a terminal, `curate` asks its questions one at a time. Elsewhere it writes them to
 `errwise-rules.next.session.yaml`: answer them there and run `errwise curate --resume
@@ -219,12 +219,11 @@ that survives agreement and refutation and does real damage.
 
 ## How it works
 
-The three commands answer three different questions:
+Two commands answer three different questions:
 
-1. **What was seen?** `errwise exploration` reviews the code and writes observations to
-   `exploration.json`, each with its refutation verdict. It carries no blocking decision, and a
-   finding never makes it exit `1`, so it cannot be used as a gate by accident.
-2. **What is worth a rule?** `errwise curate` sends the observations to a model, which drafts a rule
+1. **What was seen?** `errwise review` without `--rules` reviews the code and writes
+   `findings.json`: every finding with its refutation verdict and the damage it does.
+2. **What is worth a rule?** `errwise curate` sends the findings to a model, which drafts a rule
    file. The same report from several review rounds counts once, with how often it recurred; material
    too large for one call is curated in parallel batches whose candidates one more call merges, with
    every call cached. Code then checks the draft: every rule cites the observations it was learned
@@ -234,7 +233,7 @@ The three commands answer three different questions:
    the model asks you, and errwise asks about every single-report rule: a practice, or a one-off bug?
    Your answers become the project's guidance, so a dropped rule does not come back. A human reads
    the candidate and accepts it.
-3. **What blocks the build?** `errwise review` appends the rules to the prompt, runs the review, and
+3. **What blocks the build?** `errwise review --rules` appends the rules to the prompt, runs the review, and
    gates as described above.
 
 Every finding ends in one of three categories, and `review.md`, the SARIF file and the exit code use
@@ -278,7 +277,7 @@ throwaway container. [The documentation](docs/documentation.md#verification-with
 
 ## Status
 
-Built: `exploration`, `curate` with batched curation, questions, a terminal dialogue and project
+Built: `curate` with batched curation, questions, a terminal dialogue and project
 guidance, `review` with the damage gate, the run quorum, the refutation pass and baselines, the
 damage classification (on every review, and `errwise damage` for an existing review), reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
 token and cost totals, SARIF output, the GitHub Action and the gym.

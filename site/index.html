@@ -191,10 +191,10 @@ the original file content is already destroyed and the file is left truncated.
     <div class="wrap">
       <h2>How it works</h2>
       <ol class="steps">
-        <li><strong>Explore — what was seen?</strong> <code>errwise exploration</code> reviews the code and
-          records observations, each with its refutation verdict. It never gates.</li>
+        <li><strong>First review — what was seen?</strong> <code>errwise review</code> without rules
+          reviews the code and records every finding with its refutation verdict and its damage.</li>
         <li><strong>Curate — what is worth a rule?</strong> <code>errwise curate</code> drafts a rule file
-          from the observations, asks you what the code does not settle, and a human accepts it.</li>
+          from the findings, asks you what the code does not settle, and a human accepts it.</li>
         <li><strong>Review — what blocks the build?</strong> <code>errwise review</code> applies the
           accepted rules in CI. Exit <code>0</code> no blocking finding, <code>1</code> at least one,
           <code>2</code> a technical failure.</li>
@@ -229,7 +229,7 @@ errwise review repo --repo . --include 'docs/demo/payments/**' \
   --provider openrouter --model deepseek/deepseek-v4.1-flash</code></pre>
 
       <h3>In GitHub Actions</h3>
-      <pre><code>- uses: klauslochmann/errwise@v0.9.0
+      <pre><code>- uses: klauslochmann/errwise@v0.9.1
   with:
     mode: diff
     provider: openrouter

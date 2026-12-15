@@ -78,6 +78,11 @@ pub struct ObservationRef {
     /// not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refutation: Option<String>,
+    /// The damage category the damage pass named for a review finding
+    /// (`data_loss`, `none`, ...), or `null` for an exploration observation
+    /// and a finding the pass did not classify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<String>,
     /// Keys of the observations merged into this one: the same place and quote
     /// reported by other material files. See [`merge_duplicates`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,6 +141,7 @@ fn observations_from(path: &Path, label: &str) -> Result<Vec<ObservationRef>> {
                     .refutation
                     .as_ref()
                     .map(|refutation| refutation.verdict.clone()),
+                damage: None,
                 merged: Vec::new(),
             })
             .collect());
@@ -178,6 +184,10 @@ fn observations_from(path: &Path, label: &str) -> Result<Vec<ObservationRef>> {
                     .refutation
                     .as_ref()
                     .map(|refutation| refutation.verdict.clone()),
+                damage: finding
+                    .damage
+                    .as_ref()
+                    .map(|damage| damage.category.clone()),
                 merged: Vec::new(),
             })
             .collect());
@@ -463,6 +473,18 @@ pub fn merge_duplicates(observations: Vec<ObservationRef>) -> Vec<ObservationRef
                 kept.of += observation.of;
                 kept.merged.push(observation.key.clone());
                 kept.merged.extend(observation.merged.iter().cloned());
+                // Damage that one report saw outweighs another's `none`.
+                if !kept
+                    .damage
+                    .as_deref()
+                    .is_some_and(crate::model::is_damaging)
+                {
+                    if let Some(damage) = &observation.damage {
+                        if kept.damage.is_none() || crate::model::is_damaging(damage) {
+                            kept.damage = Some(damage.clone());
+                        }
+                    }
+                }
                 tally(verdicts, observation.refutation.as_deref());
                 continue;
             }
@@ -508,7 +530,8 @@ pub(crate) const GUIDE: &str = "\
          `silent_failure`, or an id from the current rule file's `damage_categories`) only if every \
          instance of it does that damage in normal use and this \
          project would not ship it: its findings then block. Otherwise `damage` is null and each \
-         finding is judged by its own damage.\n\
+         finding is judged by its own damage. An observation's `damage` is what a separate damage \
+         pass found for that finding; a rule whose observations show no damage has none.\n\
          5. Write every statement in English, in the terms of the code, not of the observation.\n\
          6. A rule states a practice, not a bug: name the kind of code it applies to, not one \
          function or one variable. One observation alone rarely shows a practice; a rule learned \
@@ -540,8 +563,9 @@ pub fn prompt_with(
         "Rewrite the review rules of this project.\n\n\
          The current rule file is below, then the observations a review agent collected. Each \
          observation is what the agent reported and how many runs agreed; `refutation` is what an \
-         adversarial counter-check said about it. An observation comes from an exploration or \
-         from the findings of a review run; both are material to learn a rule from.\n\n\
+         adversarial counter-check said about it, and `damage` what the damage pass found. An \
+         observation comes from the findings of a review run or from an exploration; both are \
+         material to learn a rule from.\n\n\
          Rules to follow:\n",
     );
     out.push_str(GUIDE);
@@ -779,6 +803,31 @@ impl Curation {
                 });
                 damage = None;
             }
+            if damage.is_some() && !options.confirmed_blocking.contains(&proposed.id) {
+                // The damage pass judged every finding the rule stands on and
+                // found no damage in any of them: the rule cannot claim one.
+                let classified: Vec<&str> = refs
+                    .iter()
+                    .filter(|observation| !observation.refuted())
+                    .filter_map(|observation| observation.damage.as_deref())
+                    .collect();
+                let standing_count = refs.len() - refuted;
+                if standing_count > 0
+                    && classified.len() == standing_count
+                    && !classified
+                        .iter()
+                        .any(|category| crate::model::is_damaging(category))
+                {
+                    report.corrected.push(Correction {
+                        rule_id: proposed.id.clone(),
+                        kind: "damage_unsupported".into(),
+                        detail: "the damage pass found no damage in any finding it cites; \
+                                 no damage category"
+                            .into(),
+                    });
+                    damage = None;
+                }
+            }
             if refuted > 0 {
                 report.corrected.push(Correction {
                     rule_id: proposed.id.clone(),
@@ -990,6 +1039,7 @@ mod tests {
                 seen: 2,
                 of: 2,
                 refutation: refutation.map(str::to_string),
+                damage: None,
                 merged: Vec::new(),
             },
         )
@@ -1239,6 +1289,74 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_whose_findings_show_no_damage_loses_its_category() {
+        let with = |key: &str, damage: &str| {
+            let (key, mut observation) = observation(key, Some("stands"));
+            observation.damage = Some(damage.into());
+            (key, observation)
+        };
+        let observations: BTreeMap<_, _> = [
+            with("a/obs-0001", "none"),
+            with("a/obs-0002", "unsure"),
+            with("a/obs-0003", "none"),
+            with("a/obs-0004", "data_loss"),
+            // Not classified: an exploration says nothing about damage.
+            observation("a/obs-0005", Some("stands")),
+            observation("a/obs-0006", Some("stands")),
+        ]
+        .into_iter()
+        .collect();
+        let curation = Curation::apply(
+            Submission {
+                rules: vec![
+                    proposed("harmless", Some("data_loss"), &["a/obs-0001", "a/obs-0002"]),
+                    proposed(
+                        "one_damaging",
+                        Some("data_loss"),
+                        &["a/obs-0003", "a/obs-0004"],
+                    ),
+                    proposed(
+                        "unclassified",
+                        Some("data_loss"),
+                        &["a/obs-0005", "a/obs-0006"],
+                    ),
+                ],
+                questions: vec![],
+            },
+            &existing(),
+            &observations,
+        )
+        .unwrap();
+        let damage: Vec<Option<&str>> = curation
+            .file
+            .rules
+            .iter()
+            .map(|rule| rule.damage.as_deref())
+            .collect();
+        assert_eq!(damage, vec![None, Some("data_loss"), Some("data_loss")]);
+        assert_eq!(curation.report.corrected.len(), 1);
+        assert_eq!(curation.report.corrected[0].kind, "damage_unsupported");
+        assert_eq!(curation.report.corrected[0].rule_id, "harmless");
+    }
+
+    #[test]
+    fn merged_reports_keep_the_damage_one_of_them_saw() {
+        let report = |key: &str, damage: Option<&str>| {
+            let (_, mut observation) = observation(key, Some("stands"));
+            observation.damage = damage.map(str::to_string);
+            observation
+        };
+        let merged = merge_duplicates(vec![
+            report("a/obs-0001", None),
+            report("b/obs-0001", Some("none")),
+            report("c/obs-0001", Some("crash")),
+            report("d/obs-0001", Some("none")),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].damage.as_deref(), Some("crash"));
+    }
+
+    #[test]
     fn a_rule_the_submission_does_not_name_is_kept_when_asked() {
         let observations: BTreeMap<_, _> = [observation("a/obs-0001", Some("stands"))]
             .into_iter()
@@ -1446,6 +1564,10 @@ mod tests {
                     "verdict": "refuted", "reason": "the caller checks it",
                     "evidence": [], "model": "m",
                     "prompt_sha256": "p", "schema_sha256": "s"
+                },
+                "damage": {
+                    "category": "silent_failure", "trigger": "t", "consequence": "c",
+                    "reason": "r", "model": "m", "prompt_sha256": "p", "schema_sha256": "s"
                 }
             }]
         })
@@ -1465,6 +1587,7 @@ mod tests {
         assert_eq!(observation.note, "the read error is dropped");
         assert_eq!((observation.seen, observation.of), (2, 3));
         assert_eq!(observation.refutation.as_deref(), Some("refuted"));
+        assert_eq!(observation.damage.as_deref(), Some("silent_failure"));
         assert!(observation.refuted());
     }
 

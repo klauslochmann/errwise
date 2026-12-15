@@ -34,14 +34,15 @@ enum Command {
         #[command(subcommand)]
         mode: Box<ReviewCommand>,
     },
-    /// Look at code and write exploration.json: what was seen, and how uncertain
-    /// it was. Never gates, and never exits non-zero for a finding.
+    /// Deprecated: use `review repo|diff` without `--rules`, whose
+    /// `findings.json` is curation material. Removed in 0.10.
+    #[command(hide = true)]
     Exploration {
         #[command(subcommand)]
         mode: Box<ExplorationCommand>,
     },
-    /// Turn exploration files into a rule file. Writes a candidate; a human
-    /// accepts it.
+    /// Turn the findings of review runs into a rule file. Writes a candidate;
+    /// a human accepts it.
     Curate(CurateArgs),
     /// Validate a findings JSON file against the schema and source evidence.
     Validate(ValidateArgs),
@@ -500,7 +501,7 @@ struct CurateArgs {
     /// The rule file to revise. Omitted starts an empty one.
     #[arg(long, value_name = "FILE", conflicts_with = "resume")]
     rules: Option<PathBuf>,
-    /// Exploration or findings files to learn from: one or more after each
+    /// Findings files (or older exploration files) to learn from: one or more after each
     /// `--from`, repeatable. A quoted pattern is expanded by errwise:
     /// `--from '~/runs/*/findings.json'` (`*` within a directory, `**` across
     /// directories, `{a,b}` alternatives).
@@ -1486,6 +1487,12 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(outcome.run.exit_code)
         }
         Command::Exploration { mode } => {
+            eprintln!(
+                "errwise: `exploration` is deprecated and will be removed in 0.10. Run \
+                 `errwise review repo|diff` without `--rules` instead: its findings.json is \
+                 curation material (`errwise curate --from <dir>/findings.json`) and adds the \
+                 damage each finding does."
+            );
             let (review_mode, args) = match *mode {
                 ExplorationCommand::Diff(args) => (
                     ReviewMode::Diff {

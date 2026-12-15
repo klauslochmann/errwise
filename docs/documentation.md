@@ -10,23 +10,23 @@ assigns a severity, and nothing it says alone stops a merge.
 
 ## Pipeline
 
-Three commands, three artefacts:
+Two commands, three stages:
 
 | Stage | Command | Artefact | Gates CI? |
 | --- | --- | --- | --- |
-| exploration | `errwise exploration repo\|diff` | `exploration.json` | no |
+| first review | `errwise review repo\|diff` without `--rules` | `findings.json` and the rest | yes, on damage alone |
 | curation | `errwise curate` | a rule file (candidate; a human accepts it) | no |
-| review | `errwise review repo\|diff` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
+| review | `errwise review repo\|diff --rules <file>` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
 
-`curate` reads either artefact back: an `exploration.json` or the `findings.json` a review writes. `--from` takes
+`curate` reads the `findings.json` a review writes, with each finding's refutation verdict and damage
+category. It still reads an `exploration.json` from the deprecated `exploration` command. `--from` takes
 one or more files and repeats; a quoted pattern is expanded by errwise (`--from
 '~/runs/*/findings.json'`: `*` within one directory, `**` across directories, `{a,b}` alternatives).
 A pattern that matches nothing is an error.
 
-`exploration` and `review` share a decision-free kernel — file selection, the agent turn, the union of
-several runs (`KernelOptions`, `select_unit`, `run_unit_turn`, `build_union`). They differ above it:
-exploration writes an artefact that carries **no verdict**, review applies the rules and writes the
-SARIF a scanner reads.
+Until 0.9.0 a separate `errwise exploration` wrote the material for curation. A review without
+`--rules` sees the same and adds the damage pass, so `exploration` is deprecated: it is hidden, prints
+a warning and is removed in 0.10.
 
 ## Install
 
@@ -114,7 +114,10 @@ usual result files (`findings.json`, `review.md`, `results.sarif`, `run.json`), 
 `"status": "partial"`, `coverage.json` lists the unreviewed files as skipped, an `error.json` names
 the failed units, and the exit code is `2`. Only when nothing completed is there no result file.
 
-### `errwise exploration repo|diff`
+### `errwise exploration repo|diff` (deprecated)
+
+Deprecated in 0.9.1 and removed in 0.10: run `errwise review repo|diff` without `--rules` and curate
+its `findings.json`. Until then the command still works, and prints a warning.
 
 Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.
 It exits `2` only for a technical failure: when a run or a unit failed, `exploration.json` is still
@@ -131,9 +134,10 @@ as a gate — anything that carries a verdict will eventually be used as one.
 
 ### `errwise curate`
 
-Turns one or more exploration or findings files plus the current rule file into a **candidate**
-rule file. `--from` takes either kind and repeats, so a batch mixes what an exploration saw and what
-a review reported; the findings of many runs are one curation's material.
+Turns one or more findings files plus the current rule file into a **candidate** rule file. `--from`
+repeats, so the findings of many runs are one curation's material; an `exploration.json` from the
+deprecated command is still read and can be mixed in. Each finding goes to the model with its
+refutation verdict and the damage category the damage pass named.
 
 The same report from different material files (same path, overlapping lines, same quote) is merged
 into one observation that records how often it recurred. When the material fits `--max-material-bytes`
@@ -198,7 +202,7 @@ Edit or delete an entry to change a decision. `--no-guidance` neither reads nor 
 
 ```sh
 errwise curate --rules errwise-rules.next.yaml \
-  --from .errwise/exploration/exploration.json \
+  --from .errwise/first/findings.json \
   --from .errwise/findings.json \
   --provider openrouter --model <model>
 ```
@@ -208,6 +212,8 @@ silently:
 
 - every rule must cite the observations it was learned from, and they must exist;
 - a rule whose observations were all refuted is dropped;
+- a rule loses its damage category when the damage pass classified every finding it stands on and
+  found damage in none of them (`damage_unsupported`), unless you confirmed it;
 - ids must be unique and statements non-empty;
 - evidence is assembled from the cited observations, not written by the model.
 

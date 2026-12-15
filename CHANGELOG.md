@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.1 — 2026-12-15
+
+### Changed
+
+- Curation reads the damage category of each finding: `curate` sends it to the model with the
+  refutation verdict, and a merged report keeps the damage any of its reports saw.
+- A curated rule loses its damage category when the damage pass classified every finding it stands
+  on and found damage in none of them (correction `damage_unsupported`), unless you confirmed it.
+- README, documentation and website: the first step is a review without `--rules`; curate its
+  `findings.json`.
+
+### Deprecated
+
+- `errwise exploration`. Run `errwise review repo|diff` without `--rules` and curate its
+  `findings.json`: it sees the same and adds the damage each finding does. The command is hidden,
+  prints a warning, still works, and is removed in 0.10. `curate` still reads `exploration.json`.
+
 ## 0.9.0 — 2026-12-15
 
 **Breaking.** Damage decides the gate. A rule no longer says "blocking" or "advisory", and the run
