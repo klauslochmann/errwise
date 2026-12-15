@@ -3382,6 +3382,10 @@ fn support_names_the_run_that_reported_the_observation() {
         serde_json::json!([2]),
         "the observation is credited to the run that failed"
     );
+    assert!(
+        stderr.contains("`exploration` is deprecated"),
+        "the deprecated command names its replacement: {stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------

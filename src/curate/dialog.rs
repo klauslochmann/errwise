@@ -262,6 +262,7 @@ mod tests {
                 seen: 1,
                 of: 1,
                 refutation: None,
+                damage: None,
                 merged: vec![],
             },
         )
