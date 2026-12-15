@@ -78,6 +78,10 @@ struct DamageCommandArgs {
     /// The repository the findings point into.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+    /// The rule file of the review, when it adds its own damage categories:
+    /// they are offered as in the review.
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
     /// Output directory for findings.json, damage.json and the call log.
     #[arg(long, default_value = ".errwise-damage")]
     output: PathBuf,
@@ -448,6 +452,7 @@ impl DamageArgs {
             steps: self.damage_steps,
             parallel: self.damage_parallel,
             cache_path: self.damage_cache.clone(),
+            categories: Vec::new(),
         }
     }
 
@@ -1327,6 +1332,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 parallel: verify_parallel,
             };
             options.damage = damage.options(true);
+            if let Some(rules) = &options.rules {
+                options.damage.categories = rules.file.damage_categories.clone();
+            }
             let damage_provider = match &damage.damage_model {
                 Some(model) => Some(errwise::providers::make_provider(
                     args.provider,
@@ -1743,9 +1751,27 @@ async fn run(cli: Cli) -> Result<i32> {
             std::fs::create_dir_all(&args.output)
                 .with_context(|| format!("create {}", args.output.display()))?;
             args.damage.check_removed()?;
+            let mut options = args.damage.options(true);
+            if let Some(path) = &args.rules {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("read rule file {}", path.display()))?;
+                let file = errwise::rules::RuleFile::from_yaml(&text)
+                    .with_context(|| format!("rule file {}", path.display()))?;
+                let scope: errwise::ReviewScope =
+                    serde_yaml::from_str(&file.scope).with_context(|| {
+                        format!(
+                            "rule file {}: unknown scope `{}`",
+                            path.display(),
+                            file.scope
+                        )
+                    })?;
+                file.validate(scope)
+                    .with_context(|| format!("rule file {}", path.display()))?;
+                options.categories = file.damage_categories;
+            }
             let summary = errwise::review::damage::classify_findings(
                 &mut report,
-                &args.damage.options(true),
+                &options,
                 workspace.root(),
                 &files,
                 &revision,

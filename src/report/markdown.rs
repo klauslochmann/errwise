@@ -214,7 +214,8 @@ pub fn render_markdown(
 }
 
 /// One line counting the damage categories, in the order of precedence the
-/// classification uses: the damaging ones first, then `none`, `unsure` and
+/// classification uses: a rule file's own first, then the built-in damaging
+/// ones, then `none`, `unsure` and
 /// `error`, then the findings left unclassified (refuted, or from a report
 /// written before every review classified). `None` when no finding was
 /// classified.
@@ -238,9 +239,25 @@ fn damage_line(report: &ScoredReport) -> Option<String> {
             })
             .count()
     };
-    let mut parts: Vec<String> = Damage::DAMAGING
+    // A rule file's own categories come first, as the damage pass ranks
+    // them, in the order the findings name them.
+    let builtin: Vec<&str> = Damage::DAMAGING
         .iter()
-        .chain(&["none", "unsure", "error"])
+        .chain(&Damage::HARMLESS)
+        .copied()
+        .collect();
+    let mut order: Vec<&str> = Vec::new();
+    for finding in &report.findings {
+        if let Some(damage) = &finding.damage {
+            let category = damage.category.as_str();
+            if !builtin.contains(&category) && !order.contains(&category) {
+                order.push(category);
+            }
+        }
+    }
+    order.extend(builtin);
+    let mut parts: Vec<String> = order
+        .into_iter()
         .map(|category| (category, count(category)))
         .filter(|(_, n)| *n > 0)
         .map(|(category, n)| format!("{n} {category}"))
@@ -308,6 +325,17 @@ mod tests {
         );
         assert!(
             markdown.contains("- Damage: `data_loss` — the payment is lost (trigger: disk full)")
+        );
+    }
+
+    #[test]
+    fn a_project_category_is_counted_first_and_blocks() {
+        let report = report(&[Some("crash"), Some("privilege_escalation"), Some("none")]);
+        assert!(report.findings[1].blocks(false));
+        let markdown = render_markdown(&report, None, false);
+        assert!(
+            markdown.contains("Damage: 1 privilege_escalation, 1 crash, 1 none"),
+            "{markdown}"
         );
     }
 

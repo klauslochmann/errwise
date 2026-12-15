@@ -285,10 +285,13 @@ kind: errwise-rules
 version: 1
 scope: error-handling
 applies_to: ["**/*.rs"]
+damage_categories:             # optional: the project's own, on top of the built-in ones
+  - id: privilege_escalation
+    description: a user gains rights the policy does not grant them
 rules:
   - id: EH-PARTIAL-WRITE
     statement: A file must not be truncated in place; a failed write must leave the original content intact.
-    damage: data_loss            # optional: data_corruption | data_loss | crash | hang | silent_failure
+    damage: data_loss            # optional: a built-in category or one of damage_categories
     gym_labels: [EH08]           # measurement and reporting only; never read by the gate
     evidence:
       - repo: example
@@ -303,13 +306,20 @@ rules:
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
 match the run, `applies_to` non-empty with valid globs, at least one rule, ids unique, statements
-non-empty, and `damage`, where given, one of the five damage categories. Unknown
+non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
+description, and `damage`, where given, one of the five built-in categories or of the file's own. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
 
 A rule says nothing about "blocking" or "advisory". `damage` is optional: a rule that names one makes
 every finding of the rule block, whatever the damage pass says; a rule without it leaves each finding
 to the damage pass. The `default: blocking|advisory` field of errwise 0.8 and earlier is refused with
 a message that says what to write instead.
+
+`damage_categories` adds the project's own kinds of damage to the five built-in ones — a
+`privilege_escalation`, a `security_bypass`, whatever this project will not ship. They are damage
+like the built-in ones: the damage pass offers them with their description, ranks them before the
+built-in ones in the order the file lists them, and a finding classified as one blocks. A rule may
+name them under `damage:`.
 
 The rules are appended to the review prompt as text; the model applies them as prose — they are
 judgements about code, not patterns. The file is the contract and the memory both: curation maintains
@@ -326,8 +336,8 @@ read the same one. They are decided in this order; the first that applies wins:
 3. The counter-check could not settle it (`unsure`), the baseline already knows it (with
    `--baseline-aware`), or it missed the run quorum → **non-blocking**.
 4. The rule it names has a damage category (`damage:` in the rule file) → **blocking**.
-5. The damage pass found real damage — `data_corruption`, `data_loss`, `crash`, `hang` or
-   `silent_failure` → **blocking**.
+5. The damage pass found real damage — `data_corruption`, `data_loss`, `crash`, `hang`,
+   `silent_failure`, or one of the rule file's own `damage_categories` → **blocking**.
 6. Otherwise (`none`, `unsure`) → **non-blocking**.
 
 So a finding blocks when it is still believed and does real damage in normal use — by its rule's
@@ -404,7 +414,8 @@ append-only progress log, flushed line by line. `run.json` carries a `refutation
 Every review asks one bounded call per finding what harm the defect does in normal use, and records
 the answer as `damage` on the finding. It runs after the counter-check, on every finding it did not
 refute, and the category decides whether the finding blocks (see [The gate](#the-gate)). The
-categories are fixed:
+built-in categories are fixed; a rule file can add its own (see [The rule file](#the-rule-file)),
+which the damage pass offers first:
 
 | Category | Meaning |
 | --- | --- |
@@ -431,8 +442,9 @@ Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-steps` (default
 finding the counter-check did not refute is classified; there is no cap. `--damage-category` is no
 longer needed and does nothing.
 
-`errwise damage --findings <findings.json> --repo <path>` classifies the findings of an existing
-review without running it again, and writes `findings.json`, `damage.json` and the call log
+`errwise damage --findings <findings.json> --repo <path> [--rules <file>]` classifies the findings
+of an existing review without running it again — with the rule file's own categories when `--rules`
+is given — and writes `findings.json`, `damage.json` and the call log
 `damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
 flags.
 

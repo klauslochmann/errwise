@@ -25,6 +25,14 @@ A finding is now decided in this order; the first that applies wins:
   only raise a finding to blocking, never lower one. A rule without `damage:` leaves each finding to
   the damage pass.
 - A run without a rule file is decided by the damage pass alone. Before, every finding blocked.
+- A rule file may add its own damage categories under `damage_categories` (`id`, `description`).
+  The damage pass offers them before the built-in ones, a finding classified as one blocks, and a
+  rule may name them under `damage:`. `errwise damage --rules <file>` offers them too.
+- The damage prompt is stricter: a trigger must be reachable at that point (not a call that only
+  fails on invalid arguments or just succeeded), and losing a cache, lock, time stamp or other
+  state the program recreates is `none`.
+- The counter-check refutes a finding whose behaviour the project documents as intended, in its
+  documentation or a comment at the site.
 - `review.md` and SARIF honour `--baseline-aware`: a finding the baseline knows is non-blocking there
   too, as it already was in the exit code.
 - `review.md` opens with a count per damage category, and shows the rule's damage category.

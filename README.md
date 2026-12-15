@@ -119,7 +119,9 @@ pass decides that for every finding; a rule can decide it up front with `damage:
 then every finding of the rule blocks, whatever the damage pass says. A rule can only raise a finding
 to blocking, never lower one. A finding that names no rule, an unknown one, or sits outside the rule
 file's `applies_to` is decided by the damage pass alone, as is every finding of a run without a rule
-file. With several runs, one run naming a rule with a damage category is enough.
+file. With several runs, one run naming a rule with a damage category is enough. A rule file can also
+add the project's own damage categories (`damage_categories`, for example `privilege_escalation`);
+the damage pass offers them first, and they block like the built-in ones.
 
 ## What it does not promise
 

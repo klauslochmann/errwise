@@ -204,10 +204,22 @@ impl Damage {
         "silent_failure",
     ];
 
-    /// Whether the category names real damage.
+    /// The categories that name no damage: nothing happens, the call could
+    /// not decide, or the call failed.
+    pub const HARMLESS: [&'static str; 3] = ["none", "unsure", "error"];
+
+    /// Whether the category names real damage: a built-in one of
+    /// [`Self::DAMAGING`], or one a rule file added. The damage pass only
+    /// accepts a category its schema offers, so anything not harmless is
+    /// damage.
     pub fn damaging(&self) -> bool {
-        Self::DAMAGING.contains(&self.category.as_str())
+        is_damaging(&self.category)
     }
+}
+
+/// Whether a damage category names real damage. See [`Damage::damaging`].
+pub fn is_damaging(category: &str) -> bool {
+    !category.trim().is_empty() && !Damage::HARMLESS.contains(&category)
 }
 
 /// The outcome of `--verify-with-tests` on one finding: the model wrote a test
@@ -286,19 +298,18 @@ pub struct Gate {
     /// the file does not contain, or sits outside the file's `applies_to`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// The damage category the rule names, one of [`Damage::DAMAGING`]. `None`
-    /// when the finding was not routed, or its rule names no category: the
-    /// damage pass alone then decides.
+    /// The damage category the rule names: one of [`Damage::DAMAGING`] or of
+    /// the rule file's own. `None` when the finding was not routed, or its
+    /// rule names no category: the damage pass alone then decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage: Option<String>,
 }
 
 impl Gate {
-    /// Whether the rule alone makes the finding blocking.
+    /// Whether the rule alone makes the finding blocking. The rule file was
+    /// checked when it was loaded, so any category it names is damage.
     pub fn blocks(&self) -> bool {
-        self.damage
-            .as_deref()
-            .is_some_and(|category| Damage::DAMAGING.contains(&category))
+        self.damage.is_some()
     }
 }
 
@@ -426,8 +437,7 @@ impl ScoredFinding {
     }
 
     /// Whether the rule the finding names, or the damage pass, says the finding
-    /// does real damage: one of [`Damage::DAMAGING`]. `none`, `unsure` and
-    /// `error` are not damage.
+    /// does real damage. `none`, `unsure` and `error` are not damage.
     pub fn damaging(&self) -> bool {
         self.gate.as_ref().is_some_and(Gate::blocks)
             || self.damage.as_ref().is_some_and(Damage::damaging)

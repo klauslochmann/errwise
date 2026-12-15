@@ -32,7 +32,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exploration::ExplorationDocument;
-use crate::model::Damage;
 use crate::model::ScoredReport;
 use crate::rules::{BenignTwin, EvidenceRef, Rule, RuleFile};
 
@@ -506,7 +505,8 @@ pub(crate) const GUIDE: &str = "\
          checkable over many that are plausible. It is fine to return the current rules unchanged \
          when the new observations add nothing.\n\
          4. Give a rule a `damage` category (`data_corruption`, `data_loss`, `crash`, `hang`, \
-         `silent_failure`) only if every instance of it does that damage in normal use and this \
+         `silent_failure`, or an id from the current rule file's `damage_categories`) only if every \
+         instance of it does that damage in normal use and this \
          project would not ship it: its findings then block. Otherwise `damage` is null and each \
          finding is judged by its own damage.\n\
          5. Write every statement in English, in the terms of the code, not of the observation.\n\
@@ -584,8 +584,9 @@ pub struct Submission {
 pub struct ProposedRule {
     pub id: String,
     pub statement: String,
-    /// The damage category that makes the rule's findings block, one of
-    /// [`Damage::DAMAGING`]; `None` leaves each finding to the damage pass.
+    /// The damage category that makes the rule's findings block: one of
+    /// [`crate::model::Damage::DAMAGING`] or of the rule file's own; `None`
+    /// leaves each finding to the damage pass.
     #[serde(default)]
     pub damage: Option<String>,
     /// `default: blocking|advisory` from a session written before errwise 0.9.
@@ -758,7 +759,7 @@ impl Curation {
             let reports = standing_reports(&proposed.observation_ids, observations);
             let mut damage = proposed.damage.clone();
             if let Some(category) = &damage {
-                if !Damage::DAMAGING.contains(&category.as_str()) {
+                if !existing.is_damage_category(category) {
                     report.corrected.push(Correction {
                         rule_id: proposed.id.clone(),
                         kind: "invalid_damage".into(),
@@ -868,6 +869,7 @@ impl Curation {
                 },
                 scope: existing.scope.clone(),
                 applies_to: existing.applies_to.clone(),
+                damage_categories: existing.damage_categories.clone(),
                 rules,
             },
             report,
@@ -927,6 +929,7 @@ pub fn load_or_start(path: Option<&Path>, scope: crate::ReviewScope) -> Result<R
             version: 0,
             scope: scope.as_str().to_string(),
             applies_to: vec!["**".into()],
+            damage_categories: Vec::new(),
             rules: Vec::new(),
         });
     };
@@ -959,6 +962,7 @@ mod tests {
             version: 1,
             scope: "error-handling".into(),
             applies_to: vec!["**/*.rs".into()],
+            damage_categories: vec![],
             rules: vec![Rule {
                 id: "old-rule".into(),
                 statement: "An old rule.".into(),
@@ -1261,6 +1265,38 @@ mod tests {
         assert_eq!(ids, vec!["other", "old-rule"]);
         assert_eq!(curation.report.kept, vec!["old-rule".to_string()]);
         assert!(curation.report.retired.is_empty());
+    }
+
+    #[test]
+    fn a_rule_may_name_a_category_the_rule_file_adds() {
+        let (key, mut repeated) = observation("a/obs-0001", Some("stands"));
+        repeated.merged = vec!["b/obs-0007".into()];
+        let observations: BTreeMap<_, _> = [(key, repeated)].into_iter().collect();
+        let mut current = existing();
+        current.damage_categories = vec![crate::rules::DamageCategory {
+            id: "privilege_escalation".into(),
+            description: "a user gains rights the policy does not grant".into(),
+        }];
+        let curation = Curation::apply(
+            Submission {
+                rules: vec![
+                    proposed("known", Some("privilege_escalation"), &["a/obs-0001"]),
+                    proposed("unknown", Some("data_leak"), &["a/obs-0001"]),
+                ],
+                questions: vec![],
+            },
+            &current,
+            &observations,
+        )
+        .unwrap();
+        assert_eq!(
+            curation.file.rules[0].damage.as_deref(),
+            Some("privilege_escalation")
+        );
+        assert_eq!(curation.file.rules[1].damage, None);
+        assert_eq!(curation.file.damage_categories, current.damage_categories);
+        assert_eq!(curation.report.corrected.len(), 1);
+        assert_eq!(curation.report.corrected[0].kind, "invalid_damage");
     }
 
     #[test]

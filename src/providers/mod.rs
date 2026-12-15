@@ -523,7 +523,7 @@ pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
 
 /// Strip the documentation-only keys from an embedded JSON schema so it can be
 /// used as the `parameters` object of a tool definition.
-fn schema_parameters(schema_text: &str) -> Result<Value> {
+pub(crate) fn schema_parameters(schema_text: &str) -> Result<Value> {
     let mut schema: Value = serde_json::from_str(schema_text)?;
     if let Some(object) = schema.as_object_mut() {
         object.remove("$schema");

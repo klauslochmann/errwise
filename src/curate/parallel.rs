@@ -431,7 +431,9 @@ fn reduce_prompt(
          Revise a current rule by keeping its id. Drop candidates that are trivia. Prefer few \
          rules that are checkable over many that are plausible.\n\
          3. A current rule you do not submit is kept as it is. Submit it only to revise it.\n\
-         4. Give a rule a `damage` category only if every instance of it does that damage in \
+         4. Give a rule a `damage` category (`data_corruption`, `data_loss`, `crash`, `hang`, \
+         `silent_failure`, or an id from the current rule file's `damage_categories`) only if \
+         every instance of it does that damage in \
          normal use and this project would not ship it: its findings then block. Otherwise \
          `damage` is null. A rule backed by a single report has no `damage` category.\n\
          5. Write every statement in English, in the terms of the code. A rule states a \

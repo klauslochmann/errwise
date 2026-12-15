@@ -37,7 +37,24 @@ pub struct RuleFile {
     /// Globs the file governs. A rule file for Rust is not applied to another
     /// language's files.
     pub applies_to: Vec<String>,
+    /// Damage categories this project adds to the built-in ones
+    /// ([`Damage::DAMAGING`]). The damage pass offers them, before the
+    /// built-in ones, and a rule may name them under `damage:`. Every one of
+    /// them is damage, so a finding classified as one blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damage_categories: Vec<DamageCategory>,
     pub rules: Vec<Rule>,
+}
+
+/// A damage category a rule file adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DamageCategory {
+    /// Lower snake case, like the built-in ones: `privilege_escalation`.
+    pub id: String,
+    /// What the damage is, as the damage pass is told it: what the user or
+    /// the caller finds afterwards.
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,9 +63,9 @@ pub struct Rule {
     pub id: String,
     /// The rule as prose. This is what the model applies.
     pub statement: String,
-    /// The damage this rule's findings do, one of [`Damage::DAMAGING`]. A rule
-    /// that names one makes its findings blocking; `None` leaves the decision
-    /// to the damage pass.
+    /// The damage this rule's findings do: one of [`Damage::DAMAGING`] or of
+    /// the file's own `damage_categories`. A rule that names one makes its
+    /// findings blocking; `None` leaves the decision to the damage pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage: Option<String>,
     /// `default: blocking|advisory`, which errwise 0.9 removed. Read only so the
@@ -70,11 +87,10 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Whether the rule alone makes its findings blocking.
+    /// Whether the rule alone makes its findings blocking. The category was
+    /// checked when the file was loaded, so any category is damage.
     pub fn blocks(&self) -> bool {
-        self.damage
-            .as_deref()
-            .is_some_and(|category| Damage::DAMAGING.contains(&category))
+        self.damage.is_some()
     }
 }
 
@@ -144,6 +160,28 @@ impl RuleFile {
         if self.rules.is_empty() {
             bail!("rule file has no rules");
         }
+        let mut categories = BTreeSet::new();
+        for category in &self.damage_categories {
+            let id = category.id.as_str();
+            let well_formed = id.starts_with(|c: char| c.is_ascii_lowercase())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !well_formed {
+                bail!(
+                    "damage category `{id}` must be lower snake case, like `privilege_escalation`"
+                );
+            }
+            if Damage::DAMAGING.contains(&id) || matches!(id, "none" | "unsure" | "error") {
+                bail!("damage category `{id}` is built in; give the project's own category another id");
+            }
+            if !categories.insert(id) {
+                bail!("duplicate damage category `{id}`");
+            }
+            if category.description.trim().is_empty() {
+                bail!("damage category `{id}` has an empty description");
+            }
+        }
         if let Err(error) = crate::review::build_globs(&self.applies_to) {
             bail!("rule file `applies_to` has an invalid glob: {error:#}");
         }
@@ -159,17 +197,32 @@ impl RuleFile {
                 bail!("rule `{}` has an empty statement", rule.id);
             }
             if let Some(category) = &rule.damage {
-                if !Damage::DAMAGING.contains(&category.as_str()) {
+                if !self.is_damage_category(category) {
                     bail!(
                         "rule `{}` names damage `{category}`; it must be one of {}, or \
                          left out to let the damage pass decide",
                         rule.id,
-                        Damage::DAMAGING.join(", ")
+                        self.damage_category_ids().join(", ")
                     );
                 }
             }
         }
         Ok(())
+    }
+
+    /// Every damage category a finding of this file can block for: the
+    /// file's own first, in its order, then the built-in ones.
+    pub fn damage_category_ids(&self) -> Vec<&str> {
+        self.damage_categories
+            .iter()
+            .map(|category| category.id.as_str())
+            .chain(Damage::DAMAGING)
+            .collect()
+    }
+
+    /// Whether `category` is one of [`Self::damage_category_ids`].
+    pub fn is_damage_category(&self, category: &str) -> bool {
+        self.damage_category_ids().contains(&category)
     }
 }
 
@@ -386,6 +439,61 @@ rules:
             assert!(error.contains("`default:`"), "{error}");
             assert!(error.contains("damage: <category>"), "{error}");
         }
+    }
+
+    fn with_project_category(extra: &str) -> String {
+        file("error-handling").replace(
+            "applies_to: [\"**/*.rs\"]\n",
+            &format!(
+                "applies_to: [\"**/*.rs\"]\ndamage_categories:\n  - id: privilege_escalation\n    \
+                 description: a user gains rights the policy does not grant\n{extra}"
+            ),
+        )
+    }
+
+    #[test]
+    fn a_rule_file_may_add_damage_categories_and_name_them() {
+        let text = with_project_category("")
+            .replace("damage: silent_failure", "damage: privilege_escalation");
+        let parsed = load(&text).unwrap();
+        assert_eq!(parsed.damage_categories.len(), 1);
+        assert_eq!(
+            parsed.damage_category_ids(),
+            vec![
+                "privilege_escalation",
+                "data_corruption",
+                "data_loss",
+                "crash",
+                "hang",
+                "silent_failure"
+            ]
+        );
+        assert!(parsed.rules[0].blocks());
+        let yaml = serde_yaml::to_string(&parsed).unwrap();
+        assert_eq!(RuleFile::from_yaml(&yaml).unwrap(), parsed);
+    }
+
+    #[test]
+    fn a_bad_project_category_is_refused() {
+        for (extra, expected) in [
+            ("  - id: data_loss\n    description: again\n", "built in"),
+            ("  - id: Leak\n    description: x\n", "lower snake case"),
+            (
+                "  - id: privilege_escalation\n    description: twice\n",
+                "duplicate",
+            ),
+            (
+                "  - id: leak\n    description: \" \"\n",
+                "empty description",
+            ),
+        ] {
+            let error = load(&with_project_category(extra)).unwrap_err().to_string();
+            assert!(error.contains(expected), "{extra}: {error}");
+        }
+        // A rule may not name a category the file does not declare.
+        let text = file("error-handling").replace("damage: silent_failure", "damage: leak");
+        let error = load(&text).unwrap_err().to_string();
+        assert!(error.contains("must be one of"), "{error}");
     }
 
     #[test]

@@ -4138,3 +4138,71 @@ fn the_removed_gate_settings_fail_with_what_replaced_them() {
     assert!(stderr.contains("`default:`"), "{stderr}");
     assert!(stderr.contains("damage: <category>"), "{stderr}");
 }
+
+/// A rule file adds its own damage category; the damage pass may answer it,
+/// and a finding in it blocks.
+#[test]
+fn a_project_damage_category_blocks() {
+    let (url, requests, _handle) = mock_server(
+        [read_body(), submission_body()]
+            .into_iter()
+            .chain(damage_bodies("privilege_escalation"))
+            .collect(),
+    );
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let rules = output_dir.path().join("rules.yaml");
+    std::fs::write(
+        &rules,
+        "kind: errwise-rules\nversion: 1\nscope: error-handling\napplies_to: [\"**/*.py\"]\n\
+         damage_categories:\n  - id: privilege_escalation\n    \
+         description: a user gains rights the policy does not grant\n\
+         rules:\n  - id: R1\n    statement: Do not swallow errors.\n",
+    )
+    .unwrap();
+    let out = output_dir.path().join("out");
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--rules",
+            rules.to_str().unwrap(),
+            "--refute",
+            "off",
+            "--runs",
+            "1",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The damage call offered the project category.
+    let bodies: Vec<String> = requests.try_iter().collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("privilege_escalation") && body.contains("submit_damage")),
+        "no damage request offered the project category"
+    );
+    let markdown = std::fs::read_to_string(out.join("review.md")).unwrap();
+    assert!(
+        markdown.contains("Damage: 1 privilege_escalation"),
+        "{markdown}"
+    );
+}
