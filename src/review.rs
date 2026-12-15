@@ -2733,6 +2733,15 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
             object.insert("refutation_reason".into(), json!(refutation.reason));
         }
     }
+    // Likewise the damage fields: only when `--damage-category` classified it.
+    if let Some(damage) = &finding.damage {
+        if let Some(object) = record.as_object_mut() {
+            object.insert("damage_category".into(), json!(damage.category));
+            object.insert("damage_trigger".into(), json!(damage.trigger));
+            object.insert("damage_consequence".into(), json!(damage.consequence));
+            object.insert("damage_reason".into(), json!(damage.reason));
+        }
+    }
     if let (Some(object), Some(extra)) = (record.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
             object.insert(key.clone(), value.clone());
@@ -2791,6 +2800,39 @@ pub fn json_findings(findings: Vec<Finding>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_finding_record_carries_the_damage_category_when_it_was_classified() {
+        let input: ReviewInput = serde_json::from_value(json!({"findings": [{
+            "path": "a.c", "line_start": 3, "line_end": 4,
+            "evidence": [{"path": "a.c", "line": 4, "quote": "fclose(f);"}],
+            "message": "fclose result ignored", "suggestion": null, "confidence": 0.8
+        }]}))
+        .unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+
+        // Without `--damage-category` the record stays as it was.
+        let plain = finding_record(&report.findings[0], json!({}));
+        assert!(plain.get("damage_category").is_none());
+
+        report.findings[0].damage = Some(crate::model::Damage {
+            category: "data_loss".into(),
+            trigger: "disk full".into(),
+            consequence: "truncated file".into(),
+            reason: "the flush error is lost".into(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: String::new(),
+            schema_sha256: String::new(),
+            usage: None,
+        });
+        let record = finding_record(&report.findings[0], json!({"agreement_quorum": true}));
+        assert_eq!(record["damage_category"], "data_loss");
+        assert_eq!(record["damage_trigger"], "disk full");
+        assert_eq!(record["damage_consequence"], "truncated file");
+        assert_eq!(record["damage_reason"], "the flush error is lost");
+        assert_eq!(record["agreement_quorum"], true);
+    }
 
     #[test]
     fn the_gateless_kernel_runs_in_the_exploration_phase() {

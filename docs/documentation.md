@@ -427,8 +427,10 @@ A category other than `none` needs a trigger in normal use — a failure the pla
 ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
 is not. Each answer names the trigger and the consequence in one sentence each.
 
-The category is **recorded, not gating**: it appears in `findings.json`, `review.md`, the SARIF
-properties and `run.json` (`damage`, with a count per category), and it does not change the exit code.
+The category is **recorded, not gating**: it appears in `findings.json`, `findings.jsonl`
+(`damage_category`, `damage_trigger`, `damage_consequence`, `damage_reason`, next to the agreement
+fields of a multi-run review), `review.md`, the SARIF properties and `run.json` (`damage`, with a
+count per category), and it does not change the exit code.
 A call that ends without a category is recorded as `error`, the run is `partial`, and it exits `2`.
 
 Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-max` (default 50; the findings that
