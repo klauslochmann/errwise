@@ -887,6 +887,7 @@ pub(crate) mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition: crate::rules::Disposition::Blocking,
+            damage: None,
         });
         assert!(report.blocks(false));
         report
@@ -987,6 +988,7 @@ pub(crate) mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition: crate::rules::Disposition::Advisory,
+            damage: None,
         });
         assert!(!report.findings[0].blocks(false));
         assert!(report.findings[1].blocks(false));
@@ -1193,6 +1195,7 @@ pub(crate) mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-advisory".into()),
             disposition: crate::rules::Disposition::Advisory,
+            damage: None,
         });
         let output = tempfile::tempdir().unwrap();
         let repo = repo_with_payment();

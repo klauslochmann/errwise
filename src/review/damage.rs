@@ -6,10 +6,20 @@
 //! the trigger and the consequence it rests on, so a category is a claim about
 //! the code that a reader (or a test) can check, not a severity score.
 //!
-//! The pass only records. The category is written to the findings, the
-//! reports and `run.json`; it does not change the gate. It runs after the
-//! counter-check, on the findings the counter-check did not refute, and the
-//! findings that would block go first when `--damage-max` cuts the list.
+//! By default the pass only records. The category is written to the
+//! findings, the reports and `run.json`; it does not change the gate. It runs
+//! after the counter-check, on the findings the counter-check did not refute,
+//! and the findings that would block go first when `--damage-max` cuts the
+//! list.
+//!
+//! `--damage-gate` lets the category decide the gate instead of the rules and
+//! the run's default disposition: a damaging category (`data_loss`,
+//! `data_corruption`, `crash`, `hang`, `silent_failure`) makes the finding
+//! blocking, `none` makes it advisory. `unsure`, `error` and an unclassified
+//! finding keep the gate the rules gave them. The passes that remove a block
+//! still come first: a finding the counter-check refuted or left `unsure`, a
+//! test did not reproduce, below its quorum or known to the baseline does not
+//! block, whatever its category.
 //!
 //! A call that produced no category at all (transport, budget, an answer that
 //! fails the schema) is recorded as `error`, the run's status is `partial`
@@ -26,8 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::refute::LiveLog;
-use crate::model::{Damage, Evidence, ScoredFinding, ScoredReport};
+use crate::model::{Damage, Evidence, Gate, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, DAMAGE_SCHEMA, DAMAGE_SYSTEM_PROMPT};
+use crate::rules::Disposition;
 use crate::validate::damage_schema_errors;
 
 /// Findings classified per run unless the caller asks for a different count.
@@ -41,6 +52,8 @@ pub const DEFAULT_DAMAGE_PARALLEL: usize = 5;
 #[derive(Debug, Clone)]
 pub struct DamageOptions {
     pub enabled: bool,
+    /// `--damage-gate`: let the category decide the gate.
+    pub gate: bool,
     pub max: usize,
     pub steps: usize,
     pub parallel: usize,
@@ -51,6 +64,7 @@ impl Default for DamageOptions {
     fn default() -> Self {
         Self {
             enabled: false,
+            gate: false,
             max: DEFAULT_DAMAGE_MAX,
             steps: DEFAULT_DAMAGE_STEPS,
             parallel: DEFAULT_DAMAGE_PARALLEL,
@@ -74,6 +88,12 @@ pub struct DamageSummary {
     /// Findings `--damage-max` left unclassified.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: usize,
+    /// `--damage-gate`: findings whose category made them blocking.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gated_blocking: usize,
+    /// `--damage-gate`: findings whose category made them advisory.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gated_advisory: usize,
     pub usage: Vec<Value>,
 }
 
@@ -92,6 +112,8 @@ impl DamageSummary {
             cache_hits: 0,
             calls: 0,
             skipped: 0,
+            gated_blocking: 0,
+            gated_advisory: 0,
             usage: Vec::new(),
         }
     }
@@ -178,6 +200,8 @@ pub async fn classify_findings(
         cache_hits: 0,
         calls: 0,
         skipped,
+        gated_blocking: 0,
+        gated_advisory: 0,
         usage: Vec::new(),
     };
     let mut log = LiveLog::create(&output.join("damage.jsonl"))?;
@@ -314,7 +338,44 @@ pub async fn classify_findings(
         "calls": summary.calls,
         "duration_ms": started.elapsed().as_millis(),
     }))?;
+    if options.gate {
+        (summary.gated_blocking, summary.gated_advisory) = apply_damage_gate(report);
+    }
     Ok(summary)
+}
+
+/// `--damage-gate`: let each finding's damage category decide its gate. A
+/// damaging category makes the finding blocking and `none` makes it advisory,
+/// keeping the rule it was routed to; `unsure`, `error` and an unclassified
+/// finding keep the gate they had. Returns how many findings it made blocking
+/// and how many advisory.
+///
+/// Only the gate changes. The passes that remove a block — the baseline, the
+/// counter-check, the test verification and the quorum — are checked before
+/// the gate in [`ScoredFinding::blocks`], so a category never brings back a
+/// finding one of them removed.
+pub fn apply_damage_gate(report: &mut ScoredReport) -> (usize, usize) {
+    let (mut blocking, mut advisory) = (0, 0);
+    for finding in &mut report.findings {
+        let Some(damage) = &finding.damage else {
+            continue;
+        };
+        let disposition = if damage.damaging() {
+            blocking += 1;
+            Disposition::Blocking
+        } else if damage.category == "none" {
+            advisory += 1;
+            Disposition::Advisory
+        } else {
+            continue;
+        };
+        finding.gate = Some(Gate {
+            rule_id: finding.gate.take().and_then(|gate| gate.rule_id),
+            disposition,
+            damage: Some(damage.category.clone()),
+        });
+    }
+    (blocking, advisory)
 }
 
 /// What the model answered, as the schema has it.
@@ -760,5 +821,175 @@ mod tests {
             report.findings[0].damage.as_ref().unwrap().category,
             "error"
         );
+    }
+
+    /// One finding with the given damage category and gate.
+    fn gated(category: Option<&str>, gate: Option<Gate>) -> ScoredReport {
+        let input: ReviewInput = serde_json::from_value(json!({"findings": [{
+            "path": "payment.py", "line_start": 17, "line_end": 19,
+            "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}],
+            "message": "commit failure is swallowed", "suggestion": null, "confidence": 0.9
+        }]}))
+        .unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        report.findings[0].gate = gate;
+        report.findings[0].damage = category.map(|category| Damage {
+            category: category.into(),
+            trigger: "disk full".into(),
+            consequence: "the payment is lost".into(),
+            reason: "the commit error is swallowed".into(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: String::new(),
+            schema_sha256: String::new(),
+            usage: None,
+        });
+        report
+    }
+
+    fn rule_gate(rule: Option<&str>, disposition: Disposition) -> Option<Gate> {
+        Some(Gate {
+            rule_id: rule.map(Into::into),
+            disposition,
+            damage: None,
+        })
+    }
+
+    #[test]
+    fn a_damaging_category_blocks_under_the_advisory_default() {
+        for category in Damage::DAMAGING {
+            let mut report = gated(Some(category), Gate::without_rules(Disposition::Advisory));
+            assert!(
+                !report.blocks(false),
+                "{category}: advisory before the gate"
+            );
+            assert_eq!(apply_damage_gate(&mut report), (1, 0));
+            assert!(report.blocks(false), "{category}");
+            let gate = report.findings[0].gate.as_ref().unwrap();
+            assert_eq!(gate.damage.as_deref(), Some(category));
+        }
+    }
+
+    #[test]
+    fn a_damaging_category_overrides_an_advisory_rule_and_keeps_its_id() {
+        let mut report = gated(
+            Some("data_loss"),
+            rule_gate(Some("R2"), Disposition::Advisory),
+        );
+        apply_damage_gate(&mut report);
+        let gate = report.findings[0].gate.as_ref().unwrap();
+        assert_eq!(gate.disposition, Disposition::Blocking);
+        assert_eq!(gate.rule_id.as_deref(), Some("R2"));
+        assert!(report.blocks(false));
+    }
+
+    #[test]
+    fn no_damage_makes_a_finding_advisory_under_the_blocking_default() {
+        // No rule file and the blocking default: no gate, and the finding blocks.
+        let mut report = gated(Some("none"), None);
+        assert!(report.blocks(false));
+        assert_eq!(apply_damage_gate(&mut report), (0, 1));
+        assert!(!report.blocks(false));
+        // A blocking rule is overridden too.
+        let mut report = gated(Some("none"), rule_gate(Some("R1"), Disposition::Blocking));
+        apply_damage_gate(&mut report);
+        assert!(!report.blocks(false));
+        assert_eq!(
+            report.findings[0].gate.as_ref().unwrap().damage.as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn an_undecided_or_missing_category_keeps_its_gate() {
+        for category in [Some("unsure"), Some("error"), None] {
+            for gate in [
+                None,
+                Gate::without_rules(Disposition::Advisory),
+                rule_gate(Some("R1"), Disposition::Blocking),
+            ] {
+                let mut report = gated(category, gate.clone());
+                assert_eq!(apply_damage_gate(&mut report), (0, 0));
+                assert_eq!(report.findings[0].gate, gate, "{category:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaging_category_never_brings_back_a_removed_block() {
+        let refutation = |verdict: &str| crate::model::Refutation {
+            verdict: verdict.into(),
+            reason: "r".into(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: String::new(),
+            schema_sha256: String::new(),
+            usage: None,
+        };
+        for verdict in ["refuted", "unsure"] {
+            let mut report = gated(
+                Some("data_loss"),
+                Gate::without_rules(Disposition::Advisory),
+            );
+            report.findings[0].refutation = Some(refutation(verdict));
+            apply_damage_gate(&mut report);
+            assert!(!report.blocks(false), "{verdict}");
+        }
+        // Below its quorum.
+        let mut report = gated(Some("crash"), None);
+        report.findings[0].agreement = Some(crate::model::Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
+        });
+        apply_damage_gate(&mut report);
+        assert!(!report.blocks(false));
+        // Known to the baseline, in a baseline-aware run.
+        let mut report = gated(Some("hang"), None);
+        report.findings[0].baseline_status = crate::model::BaselineStatus::Known;
+        apply_damage_gate(&mut report);
+        assert!(!report.blocks(true));
+        assert!(report.blocks(false));
+    }
+
+    /// The pass applies the gate when the run asks for it: the classified
+    /// finding of an advisory run blocks, and the summary counts it.
+    #[tokio::test]
+    async fn the_pass_applies_the_gate_when_asked() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(completion("submit_damage", answer("silent_failure"))),
+        ]);
+        let mut report = report();
+        for finding in &mut report.findings {
+            finding.gate = Gate::without_rules(Disposition::Advisory);
+        }
+        assert!(!report.blocks(false));
+        let output = tempfile::tempdir().unwrap();
+        let summary = classify_findings(
+            &mut report,
+            &DamageOptions {
+                enabled: true,
+                gate: true,
+                parallel: 1,
+                ..DamageOptions::default()
+            },
+            repo().path(),
+            &["payment.py".to_string()],
+            "rev",
+            false,
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((summary.gated_blocking, summary.gated_advisory), (1, 0));
+        assert!(report.findings[0].blocks(false));
+        // The refuted finding was not classified and stays as it was.
+        assert!(report.findings[1].damage.is_none());
+        assert!(!report.findings[1].blocks(false));
+        assert!(report.blocks(false));
     }
 }

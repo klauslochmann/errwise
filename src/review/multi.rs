@@ -3629,6 +3629,7 @@ mod tests {
         crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition: crate::rules::Disposition::Blocking,
+            damage: None,
         }
     }
 

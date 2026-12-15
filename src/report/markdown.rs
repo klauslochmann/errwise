@@ -98,10 +98,10 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                         } else {
                             "advisory, not blocking"
                         },
-                        if finding.rule_id.is_none() {
-                            " · the finding named no rule"
-                        } else {
-                            ""
+                        match (&gate.damage, finding.rule_id.is_none()) {
+                            (Some(damage), _) => format!(" · set by damage category `{damage}`"),
+                            (None, true) => " · the finding named no rule".to_string(),
+                            (None, false) => String::new(),
                         }
                     );
                 }

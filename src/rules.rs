@@ -296,6 +296,7 @@ impl LoadedRules {
         let unrouted = Gate {
             rule_id: None,
             disposition: self.default,
+            damage: None,
         };
         if !self.applies_to(path) {
             return unrouted;
@@ -306,6 +307,7 @@ impl LoadedRules {
         Gate {
             rule_id: Some(rule.id.clone()),
             disposition: rule.disposition_or(self.default),
+            damage: None,
         }
     }
 
@@ -328,6 +330,7 @@ impl LoadedRules {
             None => gates.into_iter().next().unwrap_or(Gate {
                 rule_id: None,
                 disposition: self.default,
+                damage: None,
             }),
         }
     }

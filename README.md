@@ -69,7 +69,8 @@ Every finding goes through up to four stages before the gate looks at it:
    defect does in normal use: `data_loss`, `data_corruption`, `hang`, `crash`, `silent_failure`,
    `none` or `unsure`, with the trigger and the consequence in one sentence each. A category other
    than `none` needs a realistic trigger, such as a documented EIO or a user input. The category is
-   recorded in the reports and does not change the gate.
+   recorded in the reports and does not change the gate, unless `--damage-gate` lets it decide:
+   then a damaging category blocks and `none` does not, over the rules and the default disposition.
 4. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
    for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
    makes the finding a likely false positive and removes its block; a reproduced defect never adds
@@ -88,7 +89,7 @@ rule it belongs to and `--default-disposition` (see [Rules](#what-is-checked-and
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
 | Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
-| What damage the finding does in normal use (opt-in, `--damage-category`); recorded, not gating | the model, after it has read code |
+| What damage the finding does in normal use (opt-in, `--damage-category`); recorded, gating only with `--damage-gate` | the model, after it has read code |
 | Whether the finding's rule blocks or is advisory | the rule file |
 | The exit code | code |
 

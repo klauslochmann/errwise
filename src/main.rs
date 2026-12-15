@@ -425,9 +425,16 @@ struct DamageArgs {
     /// Classify the damage each finding the counter-check did not refute does
     /// in normal use: data_loss, data_corruption, hang, crash, silent_failure,
     /// none or unsure. One model call per finding; recorded in the findings
-    /// and the reports, it does not change the gate.
+    /// and the reports, it does not change the gate unless --damage-gate is set.
     #[arg(long)]
     damage_category: bool,
+    /// Let the damage category decide the gate, over the rules and
+    /// --default-disposition: data_loss, data_corruption, crash, hang and
+    /// silent_failure block, none is advisory; unsure and unclassified findings
+    /// keep their gate. A refuted, unreproduced, below-quorum or baseline-known
+    /// finding still does not block. Implies --damage-category.
+    #[arg(long)]
+    damage_gate: bool,
     /// Model for the damage classification; defaults to the review model.
     #[arg(long, env = "ERRWISE_DAMAGE_MODEL")]
     damage_model: Option<String>,
@@ -449,6 +456,7 @@ impl DamageArgs {
     fn options(&self, enabled: bool) -> errwise::review::DamageOptions {
         errwise::review::DamageOptions {
             enabled,
+            gate: self.damage_gate,
             max: self.damage_max,
             steps: self.damage_steps,
             parallel: self.damage_parallel,
@@ -679,6 +687,12 @@ fn print_damage(summary: &errwise::review::DamageSummary) {
         println!(
             "errwise: damage skipped {} finding(s) past --damage-max",
             summary.skipped
+        );
+    }
+    if summary.gated_blocking + summary.gated_advisory > 0 {
+        println!(
+            "errwise: damage gate made {} finding(s) blocking, {} advisory",
+            summary.gated_blocking, summary.gated_advisory
         );
     }
 }
@@ -1310,9 +1324,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 steps: verify_steps,
                 parallel: verify_parallel,
             };
-            options.damage = damage.options(damage.damage_category);
+            let classify = damage.damage_category || damage.damage_gate;
+            options.damage = damage.options(classify);
             let damage_provider = match &damage.damage_model {
-                Some(model) if damage.damage_category => Some(errwise::providers::make_provider(
+                Some(model) if classify => Some(errwise::providers::make_provider(
                     args.provider,
                     model.clone(),
                     options.sampling.clone(),

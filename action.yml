@@ -61,7 +61,11 @@ inputs:
     required: false
     default: ""
   damage-category:
-    description: Classify the damage of every finding the counter-check did not refute (data_loss, data_corruption, hang, crash, silent_failure, none, unsure); recorded in the reports, does not change the gate. Needs errwise v0.8.0 or newer
+    description: Classify the damage of every finding the counter-check did not refute (data_loss, data_corruption, hang, crash, silent_failure, none, unsure); recorded in the reports, does not change the gate unless damage-gate is set. Needs errwise v0.8.0 or newer
+    required: false
+    default: "false"
+  damage-gate:
+    description: Let the damage category decide the gate (data_loss, data_corruption, crash, hang and silent_failure block, none is advisory, unsure keeps the rule's gate); implies damage-category. Needs errwise v0.9.0 or newer
     required: false
     default: "false"
   damage-model:
@@ -189,6 +193,7 @@ runs:
         INPUT_REFUTE: ${{ inputs.refute }}
         INPUT_REFUTE_MODEL: ${{ inputs.refute-model }}
         INPUT_DAMAGE_CATEGORY: ${{ inputs.damage-category }}
+        INPUT_DAMAGE_GATE: ${{ inputs.damage-gate }}
         INPUT_DAMAGE_MODEL: ${{ inputs.damage-model }}
       run: |
         set -uo pipefail
@@ -198,8 +203,9 @@ runs:
         case "$INPUT_REFUTE" in all|blocking|off) ;; *) echo "refute must be all, blocking or off" >&2; exit 2 ;; esac
         case "$INPUT_DEFAULT_DISPOSITION" in blocking|advisory) ;; *) echo "default-disposition must be blocking or advisory" >&2; exit 2 ;; esac
         case "$INPUT_DAMAGE_CATEGORY" in true|false) ;; *) echo "damage-category must be true or false" >&2; exit 2 ;; esac
-        if [[ "$INPUT_DAMAGE_CATEGORY" != "true" && -n "$INPUT_DAMAGE_MODEL" ]]; then
-          echo "damage-model needs damage-category: true" >&2; exit 2
+        case "$INPUT_DAMAGE_GATE" in true|false) ;; *) echo "damage-gate must be true or false" >&2; exit 2 ;; esac
+        if [[ "$INPUT_DAMAGE_CATEGORY" != "true" && "$INPUT_DAMAGE_GATE" != "true" && -n "$INPUT_DAMAGE_MODEL" ]]; then
+          echo "damage-model needs damage-category: true or damage-gate: true" >&2; exit 2
         fi
         args=(review "$INPUT_MODE" --repo . --provider "$INPUT_PROVIDER" --model "$ERRWISE_MODEL"
           --scope "$INPUT_SCOPE" --output "$INPUT_OUTPUT"
@@ -211,6 +217,7 @@ runs:
         # action keeps working with an `errwise-version` that predates them.
         [[ "$INPUT_DEFAULT_DISPOSITION" == "blocking" ]] || args+=(--default-disposition "$INPUT_DEFAULT_DISPOSITION")
         [[ "$INPUT_DAMAGE_CATEGORY" != "true" ]] || args+=(--damage-category)
+        [[ "$INPUT_DAMAGE_GATE" != "true" ]] || args+=(--damage-gate)
         [[ -z "$INPUT_DAMAGE_MODEL" ]] || args+=(--damage-model "$INPUT_DAMAGE_MODEL")
         [[ -z "$INPUT_REFUTE_MODEL" ]] || args+=(--refute-model "$INPUT_REFUTE_MODEL")
         if [[ "$INPUT_MODE" == "diff" ]]; then

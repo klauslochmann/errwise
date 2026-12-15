@@ -91,6 +91,7 @@ Key flags and defaults:
 | `--dedup` | `llm` | `llm`, `exact` or `off` |
 | `--refute` | `all` | `all`, `blocking` or `off` |
 | `--damage-category` | off | classify the damage of every finding the counter-check did not refute (see [Damage category](#damage-category)) |
+| `--damage-gate` | off | let the damage category decide the gate: damaging blocks, `none` is advisory; implies `--damage-category` (see [Damage gate](#damage-gate)) |
 | `--units` | `plan` | `plan`, `pack` or `off` — how a repo run is split |
 | `--unit-bytes` / `--unit-files` | `65536` / `0` (no cap) | unit size bounds |
 | `--unit-parallel` / `--refute-parallel` | `5` / `5` | concurrency |
@@ -334,6 +335,18 @@ The default disposition applies, in either mode:
 
 `run.json` records `default_disposition` when it is `advisory`; a record without it was a blocking run.
 
+With `--damage-gate` the damage category decides before the rules and the default: a damaging
+category blocks and `none` is advisory; see [Damage gate](#damage-gate). In full, a finding is
+decided by the first of these that applies:
+
+1. known to the baseline, in a `--baseline-aware` run — does not block;
+2. refuted or `unsure` in the counter-check — does not block;
+3. `not_reproduced` by `--verify-with-tests` — does not block;
+4. below its quorum in a multi-run review — does not block;
+5. `--damage-gate` and a damaging category — blocks; `none` — does not block;
+6. the rule the finding names, with that rule's disposition;
+7. the run's default disposition.
+
 The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
 the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
 authored disposition is the decision; which rule a finding belongs to is still the model's call.
@@ -427,10 +440,11 @@ A category other than `none` needs a trigger in normal use — a failure the pla
 ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
 is not. Each answer names the trigger and the consequence in one sentence each.
 
-The category is **recorded, not gating**: it appears in `findings.json`, `findings.jsonl`
-(`damage_category`, `damage_trigger`, `damage_consequence`, `damage_reason`, next to the agreement
-fields of a multi-run review), `review.md`, the SARIF properties and `run.json` (`damage`, with a
-count per category), and it does not change the exit code.
+The category is **recorded, not gating** unless the run adds `--damage-gate`: it appears in
+`findings.json`, `findings.jsonl` (`damage_category`, `damage_trigger`, `damage_consequence`,
+`damage_reason`, next to the agreement fields of a multi-run review), `review.md`, the SARIF
+properties and `run.json` (`damage`, with a count per category), and on its own it does not change
+the exit code.
 A call that ends without a category is recorded as `error`, the run is `partial`, and it exits `2`.
 
 Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-max` (default 50; the findings that
@@ -441,6 +455,25 @@ would block go first), `--damage-steps` (default 100), `--damage-parallel` (defa
 review without running it again, and writes `findings.json`, `damage.json` and the call log
 `damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
 flags.
+
+### Damage gate
+
+`--damage-gate` (implies `--damage-category`) lets the category decide the gate, over the rules and
+`--default-disposition`:
+
+| Category | Gate |
+| --- | --- |
+| `data_loss`, `data_corruption`, `crash`, `hang`, `silent_failure` | **blocking**, even under an advisory rule or `--default-disposition advisory` |
+| `none` | **advisory**, even under a blocking rule or the blocking default |
+| `unsure`, `error`, not classified (refuted, or past `--damage-max`) | unchanged: the rule or the default decides |
+
+The passes that remove a block still come first, so a category never brings a finding back: a
+finding the counter-check refuted or left `unsure`, one a test did not reproduce, one below its
+quorum and, with `--baseline-aware`, one the baseline knows does not block whatever its category.
+The rule the finding was routed to is kept; the gate records the category that decided it as
+`gate.damage` in `findings.json` and as `gateDamage` in the SARIF properties, and `review.md` says
+"set by damage category". The run log prints how many findings the gate made blocking and advisory,
+and `run.json` counts them as `damage.gated_blocking` and `damage.gated_advisory`.
 
 ## Verification with tests
 
@@ -662,7 +695,7 @@ another price. Without either, the line says `cost unknown`: Errwise keeps no pr
 
 `action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
 code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
-`rules`, `default-disposition`, `damage-category`, `damage-model`, `refute`, `refute-model`,
+`rules`, `default-disposition`, `damage-category`, `damage-gate`, `damage-model`, `refute`, `refute-model`,
 `baseline`, `baseline-aware`, `include`, `exclude`, `errwise-version` and a few size limits; see
 [`action.yml`](../action.yml). Without `rules`, a run cannot be told to soften anything, so every
 finding blocks — pass a rule file, or set `default-disposition: advisory`. `default-disposition` and

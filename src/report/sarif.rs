@@ -70,6 +70,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                 },
                 "properties": {
                     "rule": finding.gate.as_ref().and_then(|gate| gate.rule_id.clone()),
+                    "gateDamage": finding.gate.as_ref().and_then(|gate| gate.damage.clone()),
                     "baselineStatus": finding.baseline_status.as_str(),
                     "confidence": finding.confidence,
                     "blocking": category == Category::Blocking,
@@ -141,6 +142,7 @@ mod tests {
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
             disposition,
+            damage: None,
         });
         report
     }

@@ -175,8 +175,9 @@ pub struct Refutation {
 /// it: one of a few fixed categories, with the trigger and the consequence the
 /// classification named.
 ///
-/// It is recorded and reported; it does not change the gate. The quotes in
-/// `evidence` are recorded as given and not checked against the source.
+/// It is recorded and reported, and it changes the gate only under
+/// `--damage-gate`. The quotes in `evidence` are recorded as given and not
+/// checked against the source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Damage {
     /// `data_loss`, `data_corruption`, `hang`, `crash`, `silent_failure`,
@@ -282,6 +283,10 @@ impl Refutation {
 /// the run asked for `--default-disposition advisory`: by default a rule moves
 /// a finding to advisory only by saying so, and a finding the rules did not
 /// route, or one from a run with no rule file at all, blocks too.
+///
+/// `--damage-gate` overrides both with the damage category: a damaging one
+/// makes the finding blocking, `none` makes it advisory, and `damage` records
+/// which category decided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
     /// The rule the finding was routed to. `None` when it named none, or named
@@ -289,6 +294,10 @@ pub struct Gate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
     pub disposition: Disposition,
+    /// The damage category that set `disposition` under `--damage-gate`.
+    /// `None` when the rule or the run's default decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<String>,
 }
 
 impl Gate {
@@ -309,6 +318,7 @@ impl Gate {
             Disposition::Advisory => Some(Gate {
                 rule_id: None,
                 disposition: Disposition::Advisory,
+                damage: None,
             }),
         }
     }
@@ -644,6 +654,7 @@ mod tests {
         scored.gate = Some(Gate {
             rule_id: Some("er-r01".into()),
             disposition: Disposition::Blocking,
+            damage: None,
         });
         scored
     }
