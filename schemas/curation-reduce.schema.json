@@ -17,7 +17,7 @@
       "required": [
         "id",
         "statement",
-        "default",
+        "damage",
         "gym_labels",
         "idiom_hints",
         "candidate_ids",
@@ -26,7 +26,7 @@
       "properties": {
         "id": { "type": "string", "description": "Stable id of the rule. Use the id of an existing rule to revise it." },
         "statement": { "type": "string", "description": "The rule as prose, in the terms of the code." },
-        "default": { "type": "string", "enum": ["blocking", "advisory"], "description": "blocking only if this project would not ship the defect." },
+        "damage": { "type": ["string", "null"], "enum": ["data_corruption", "data_loss", "crash", "hang", "silent_failure", null], "description": "The damage every instance of the rule does in normal use, when this project would not ship it: its findings then block. null to let each finding be judged by its own damage." },
         "gym_labels": { "type": "array", "items": { "type": "string" }, "description": "The old taxonomy labels this rule corresponds to, for measurement." },
         "idiom_hints": { "type": "array", "items": { "type": "string" }, "description": "Literal strings that occur in the source, not patterns." },
         "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "The ids of the candidate rules this rule merges. At least one." },

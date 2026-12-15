@@ -583,7 +583,6 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
         // own artefacts, so it keeps the gate set.
         artefacts: crate::review::ArtefactMode::Gate,
         rules: None,
-        default_disposition: crate::rules::Disposition::Blocking,
         baseline_path: None,
         // Review the seeded source only. The cases file is the answer key and
         // must never be part of the review input.

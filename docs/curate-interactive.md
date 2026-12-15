@@ -77,7 +77,7 @@ The harness walks the proposals, largest evidence first:
   ? Is best-effort cleanup of temporary files (remove_file) an exception?
     (a) yes, carve it out as a benign twin   (b) no, it is a defect too   (c) other…
 
-  [a]ccept  [e]dit  [r]eject  [b]locking/advisory  [s]plit  [m]ore evidence  [l]ater
+  [a]ccept  [e]dit  [r]eject  [d]amage category  [s]plit  [m]ore evidence  [l]ater
 ```
 
 Question kinds:
@@ -85,7 +85,7 @@ Question kinds:
 | Kind | Example | Answer becomes |
 |---|---|---|
 | intent | "Is `unwrap()` in `tests/` acceptable?" | benign twin or `applies_to` exclusion |
-| severity | "Would you ship this?" | `blocking` / `advisory` |
+| severity | "Would you ship this?" | `keep_damage` / `no_damage` |
 | scope | "Specific to `git.rs`, or project-wide?" | statement and paths |
 | conflict | "Cluster A calls X a defect; the counter-check refuted it in B" | which side wins |
 

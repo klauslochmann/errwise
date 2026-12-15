@@ -32,8 +32,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exploration::ExplorationDocument;
+use crate::model::Damage;
 use crate::model::ScoredReport;
-use crate::rules::{BenignTwin, Disposition, EvidenceRef, Rule, RuleFile};
+use crate::rules::{BenignTwin, EvidenceRef, Rule, RuleFile};
 
 pub mod dialog;
 pub mod guidance;
@@ -504,12 +505,14 @@ pub(crate) const GUIDE: &str = "\
          3. Merge duplicates, drop trivia, keep what is durable. Prefer few rules that are \
          checkable over many that are plausible. It is fine to return the current rules unchanged \
          when the new observations add nothing.\n\
-         4. A rule is `blocking` only if this project would not ship the defect it describes. \
-         Otherwise `advisory`. Blocking is the default, so `advisory` is the deliberate exception.\n\
+         4. Give a rule a `damage` category (`data_corruption`, `data_loss`, `crash`, `hang`, \
+         `silent_failure`) only if every instance of it does that damage in normal use and this \
+         project would not ship it: its findings then block. Otherwise `damage` is null and each \
+         finding is judged by its own damage.\n\
          5. Write every statement in English, in the terms of the code, not of the observation.\n\
          6. A rule states a practice, not a bug: name the kind of code it applies to, not one \
          function or one variable. One observation alone rarely shows a practice; a rule learned \
-         from a single report is `advisory`, and when you cannot state the practice it shows in \
+         from a single report has no `damage` category, and when you cannot state the practice it shows in \
          general terms, leave it out.\n";
 
 /// The user prompt of one curation call.
@@ -581,8 +584,14 @@ pub struct Submission {
 pub struct ProposedRule {
     pub id: String,
     pub statement: String,
+    /// The damage category that makes the rule's findings block, one of
+    /// [`Damage::DAMAGING`]; `None` leaves each finding to the damage pass.
     #[serde(default)]
-    pub default: Disposition,
+    pub damage: Option<String>,
+    /// `default: blocking|advisory` from a session written before errwise 0.9.
+    /// Accepted so the file still reads, and ignored.
+    #[serde(rename = "default", default, skip_serializing)]
+    pub legacy_default: Option<serde_json::Value>,
     #[serde(default)]
     pub gym_labels: Vec<String>,
     /// The observations this rule was learned from, by key.
@@ -632,7 +641,8 @@ pub enum Unmentioned {
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
     pub unmentioned: Unmentioned,
-    /// Rules the user decided are blocking: no single-report demotion.
+    /// Rules whose damage category the user confirmed: no single-report
+    /// demotion.
     pub confirmed_blocking: BTreeSet<String>,
     /// Existing rules the user dropped: retired even when unmentioned rules
     /// are kept.
@@ -746,19 +756,28 @@ impl Curation {
             // reports, so the same defect seen in several rounds counts as
             // often as it was seen.
             let reports = standing_reports(&proposed.observation_ids, observations);
-            let disposition = if proposed.default == Disposition::Blocking
-                && reports < 2
-                && !options.confirmed_blocking.contains(&proposed.id)
+            let mut damage = proposed.damage.clone();
+            if let Some(category) = &damage {
+                if !Damage::DAMAGING.contains(&category.as_str()) {
+                    report.corrected.push(Correction {
+                        rule_id: proposed.id.clone(),
+                        kind: "invalid_damage".into(),
+                        detail: format!("`{category}` is not a damage category; left out"),
+                    });
+                    damage = None;
+                }
+            }
+            if damage.is_some() && reports < 2 && !options.confirmed_blocking.contains(&proposed.id)
             {
                 report.corrected.push(Correction {
                     rule_id: proposed.id.clone(),
                     kind: "single_report".into(),
-                    detail: "learned from one report; advisory until more material backs it".into(),
+                    detail: "learned from one report; no damage category until more material \
+                             backs it"
+                        .into(),
                 });
-                Disposition::Advisory
-            } else {
-                proposed.default
-            };
+                damage = None;
+            }
             if refuted > 0 {
                 report.corrected.push(Correction {
                     rule_id: proposed.id.clone(),
@@ -799,7 +818,8 @@ impl Curation {
             rules.push(Rule {
                 id: proposed.id.clone(),
                 statement: proposed.statement.trim().to_string(),
-                disposition: Some(disposition),
+                damage,
+                legacy_default: None,
                 gym_labels: dedup(proposed.gym_labels),
                 evidence: evidence_from(&standing),
                 benign_twins,
@@ -942,7 +962,8 @@ mod tests {
             rules: vec![Rule {
                 id: "old-rule".into(),
                 statement: "An old rule.".into(),
-                disposition: Some(Disposition::Advisory),
+                damage: None,
+                legacy_default: None,
                 gym_labels: vec![],
                 evidence: vec![],
                 benign_twins: vec![],
@@ -970,11 +991,12 @@ mod tests {
         )
     }
 
-    fn proposed(id: &str, default: Disposition, ids: &[&str]) -> ProposedRule {
+    fn proposed(id: &str, damage: Option<&str>, ids: &[&str]) -> ProposedRule {
         ProposedRule {
             id: id.into(),
             statement: "A statement.".into(),
-            default,
+            damage: damage.map(str::to_string),
+            legacy_default: None,
             gym_labels: vec![],
             observation_ids: ids.iter().map(|id| (*id).to_string()).collect(),
             benign_twins: vec![],
@@ -989,7 +1011,7 @@ mod tests {
             .collect();
         let curation = Curation::apply(
             Submission {
-                rules: vec![proposed("R1", Disposition::Advisory, &["a/obs-0001"])],
+                rules: vec![proposed("R1", None, &["a/obs-0001"])],
                 questions: vec![],
             },
             &existing(),
@@ -1011,11 +1033,7 @@ mod tests {
             .collect();
         let curation = Curation::apply(
             Submission {
-                rules: vec![proposed(
-                    "R1",
-                    Disposition::Advisory,
-                    &["a/obs-0001", "a/obs-0002"],
-                )],
+                rules: vec![proposed("R1", None, &["a/obs-0001", "a/obs-0002"])],
                 questions: vec![],
             },
             &existing(),
@@ -1032,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocking_rule_survives_and_carries_evidence() {
+    fn a_rule_with_a_damage_category_survives_and_carries_evidence() {
         let observations: BTreeMap<_, _> = [
             observation("a/obs-0001", Some("stands")),
             observation("a/obs-0002", Some("stands")),
@@ -1043,7 +1061,7 @@ mod tests {
             Submission {
                 rules: vec![proposed(
                     "R1",
-                    Disposition::Blocking,
+                    Some("data_loss"),
                     &["a/obs-0001", "a/obs-0002"],
                 )],
                 questions: vec![],
@@ -1053,7 +1071,7 @@ mod tests {
         )
         .unwrap();
         let rule = &curation.file.rules[0];
-        assert_eq!(rule.disposition, Some(Disposition::Blocking));
+        assert_eq!(rule.damage.as_deref(), Some("data_loss"));
         assert_eq!(rule.evidence[0].path, "src/config.rs");
         assert_eq!(rule.evidence[0].lines.as_deref(), Some("561-563"));
         assert_eq!(rule.evidence[0].learned_in.as_deref(), Some("expl"));
@@ -1061,23 +1079,20 @@ mod tests {
     }
 
     #[test]
-    fn an_advisory_rule_stays_advisory() {
+    fn a_rule_without_a_damage_category_stays_without() {
         let observations: BTreeMap<_, _> = [observation("a/obs-0001", Some("stands"))]
             .into_iter()
             .collect();
         let curation = Curation::apply(
             Submission {
-                rules: vec![proposed("R1", Disposition::Advisory, &["a/obs-0001"])],
+                rules: vec![proposed("R1", None, &["a/obs-0001"])],
                 questions: vec![],
             },
             &existing(),
             &observations,
         )
         .unwrap();
-        assert_eq!(
-            curation.file.rules[0].disposition,
-            Some(Disposition::Advisory)
-        );
+        assert_eq!(curation.file.rules[0].damage, None);
         assert!(curation.report.corrected.is_empty());
     }
 
@@ -1085,7 +1100,7 @@ mod tests {
     fn a_rule_with_no_observation_is_refused() {
         let error = Curation::apply(
             Submission {
-                rules: vec![proposed("R1", Disposition::Advisory, &[])],
+                rules: vec![proposed("R1", None, &[])],
                 questions: vec![],
             },
             &existing(),
@@ -1100,7 +1115,7 @@ mod tests {
     fn an_unknown_observation_key_is_refused() {
         let error = Curation::apply(
             Submission {
-                rules: vec![proposed("R1", Disposition::Advisory, &["nope/obs-9"])],
+                rules: vec![proposed("R1", None, &["nope/obs-9"])],
                 questions: vec![],
             },
             &existing(),
@@ -1124,9 +1139,9 @@ mod tests {
             Submission {
                 rules: vec![
                     ProposedRule {
-                        ..proposed("old-rule", same.disposition.unwrap(), &["a/obs-0001"])
+                        ..proposed("old-rule", same.damage.as_deref(), &["a/obs-0001"])
                     },
-                    proposed("new-rule", Disposition::Advisory, &["a/obs-0002"]),
+                    proposed("new-rule", None, &["a/obs-0002"]),
                 ],
                 questions: vec![],
             },
@@ -1157,7 +1172,7 @@ mod tests {
             Submission {
                 rules: vec![ProposedRule {
                     statement: "An old rule.".into(),
-                    ..proposed("old-rule", Disposition::Advisory, &["a/obs-0001"])
+                    ..proposed("old-rule", None, &["a/obs-0001"])
                 }],
                 questions: vec![],
             },
@@ -1181,7 +1196,7 @@ mod tests {
             .collect();
         let curation = Curation::apply(
             Submission {
-                rules: vec![proposed("other", Disposition::Advisory, &["a/obs-0001"])],
+                rules: vec![proposed("other", None, &["a/obs-0001"])],
                 questions: vec![],
             },
             &existing(),
@@ -1192,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blocking_rule_from_one_report_becomes_advisory() {
+    fn a_rule_from_one_report_loses_its_damage_category() {
         let (key, mut repeated) = observation("a/obs-0002", Some("stands"));
         repeated.merged = vec!["b/obs-0007".into()];
         let observations: BTreeMap<_, _> =
@@ -1202,9 +1217,9 @@ mod tests {
         let curation = Curation::apply(
             Submission {
                 rules: vec![
-                    proposed("single", Disposition::Blocking, &["a/obs-0001"]),
+                    proposed("single", Some("data_loss"), &["a/obs-0001"]),
                     // One observation, but reported in two rounds.
-                    proposed("repeated", Disposition::Blocking, &["a/obs-0002"]),
+                    proposed("repeated", Some("data_loss"), &["a/obs-0002"]),
                 ],
                 questions: vec![],
             },
@@ -1212,14 +1227,8 @@ mod tests {
             &observations,
         )
         .unwrap();
-        assert_eq!(
-            curation.file.rules[0].disposition,
-            Some(Disposition::Advisory)
-        );
-        assert_eq!(
-            curation.file.rules[1].disposition,
-            Some(Disposition::Blocking)
-        );
+        assert_eq!(curation.file.rules[0].damage, None);
+        assert_eq!(curation.file.rules[1].damage.as_deref(), Some("data_loss"));
         assert_eq!(curation.report.corrected.len(), 1);
         assert_eq!(curation.report.corrected[0].kind, "single_report");
         assert_eq!(curation.report.corrected[0].rule_id, "single");
@@ -1232,7 +1241,7 @@ mod tests {
             .collect();
         let curation = Curation::apply_with(
             Submission {
-                rules: vec![proposed("other", Disposition::Advisory, &["a/obs-0001"])],
+                rules: vec![proposed("other", None, &["a/obs-0001"])],
                 questions: vec![],
             },
             &existing(),
@@ -1260,7 +1269,7 @@ mod tests {
         // submission carries it.
         let submission: Submission = serde_json::from_value(serde_json::json!({
             "rules": [{
-                "id": "R1", "statement": "s", "default": "blocking",
+                "id": "R1", "statement": "s", "damage": "hang",
                 "gym_labels": [], "idiom_hints": [".ok()"],
                 "observation_ids": ["a/obs-0001"], "benign_twins": []
             }]

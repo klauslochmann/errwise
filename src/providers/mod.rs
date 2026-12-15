@@ -662,7 +662,7 @@ pub fn refutation_contract() -> Result<ToolContract> {
     })
 }
 
-/// The contract of `--damage-category`: one damage category per finding.
+/// The contract of the damage pass: one damage category per finding.
 pub fn damage_contract() -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: DAMAGE_SYSTEM_PROMPT,

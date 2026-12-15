@@ -64,8 +64,9 @@ enum Command {
     /// Classify the damage of the findings in an existing findings.json, without
     /// reviewing again: one model call per finding the counter-check did not
     /// refute. Writes findings.json with the categories and damage.json with the
-    /// summary to --output. For measuring the classification; `review
-    /// --damage-category` does the same inside a review.
+    /// summary to --output. For measuring the classification, or for a
+    /// report written before every review classified; `review` does the same
+    /// inside every run.
     Damage(DamageCommandArgs),
 }
 
@@ -367,19 +368,10 @@ struct ReviewArgs {
     /// dispositions are what the gate will read once a finding carries a rule.
     #[arg(long, value_name = "FILE")]
     rules: Option<PathBuf>,
-    /// What a finding gets when no rule decides it: no rule file, no rule
-    /// named, an unknown rule, a file outside the rule file's `applies_to`, or
-    /// a rule without its own `default:`. `blocking` (the default): every
-    /// finding blocks unless a rule downgrades it to advisory. `advisory`:
-    /// findings are reported and block only when a rule marks them blocking.
-    #[arg(
-        long,
-        value_enum,
-        value_name = "DISPOSITION",
-        default_value = "blocking",
-        env = "ERRWISE_DEFAULT_DISPOSITION"
-    )]
-    default_disposition: errwise::rules::Disposition,
+    /// Removed in errwise 0.9: a finding blocks when its damage is real.
+    /// Accepted only to fail with a message that says so.
+    #[arg(long, hide = true, env = "ERRWISE_DEFAULT_DISPOSITION")]
+    default_disposition: Option<String>,
     /// Existing baseline JSON.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -419,21 +411,25 @@ struct ReviewArgs {
     damage: DamageArgs,
 }
 
-/// Flags of `--damage-category`, shared by `review` and the `damage` command.
+/// Flags of the damage pass, shared by `review` and the `damage` command.
+///
+/// Every review classifies the damage each finding the counter-check did not
+/// refute does in normal use: data_loss, data_corruption, hang, crash,
+/// silent_failure, none or unsure. One model call per finding; a finding blocks
+/// when its category names real damage.
 #[derive(Debug, Args, Clone)]
 struct DamageArgs {
-    /// Classify the damage each finding the counter-check did not refute does
-    /// in normal use: data_loss, data_corruption, hang, crash, silent_failure,
-    /// none or unsure. One model call per finding; recorded in the findings
-    /// and the reports, it does not change the gate.
-    #[arg(long)]
+    /// Before errwise 0.9 the damage pass was opt-in. It always runs now; the
+    /// flag is accepted and does nothing.
+    #[arg(long, hide = true)]
     damage_category: bool,
     /// Model for the damage classification; defaults to the review model.
     #[arg(long, env = "ERRWISE_DAMAGE_MODEL")]
     damage_model: Option<String>,
-    /// Largest number of findings classified per run.
-    #[arg(long, default_value_t = errwise::review::damage::DEFAULT_DAMAGE_MAX)]
-    damage_max: usize,
+    /// Removed in errwise 0.9: every finding is classified. Accepted only to
+    /// fail with a message that says so.
+    #[arg(long, hide = true)]
+    damage_max: Option<String>,
     /// Model rounds one classification may use.
     #[arg(long, default_value_t = errwise::review::damage::DEFAULT_DAMAGE_STEPS)]
     damage_steps: usize,
@@ -449,11 +445,27 @@ impl DamageArgs {
     fn options(&self, enabled: bool) -> errwise::review::DamageOptions {
         errwise::review::DamageOptions {
             enabled,
-            max: self.damage_max,
             steps: self.damage_steps,
             parallel: self.damage_parallel,
             cache_path: self.damage_cache.clone(),
         }
+    }
+
+    /// Fail on a removed flag, and say once that an obsolete one does nothing.
+    fn check_removed(&self) -> Result<()> {
+        if self.damage_max.is_some() {
+            anyhow::bail!(
+                "--damage-max was removed in errwise 0.9: every finding the counter-check did \
+                 not refute is classified, because the damage category decides whether it \
+                 blocks. Remove the flag"
+            );
+        }
+        if self.damage_category {
+            eprintln!(
+                "errwise: note: --damage-category is no longer needed; every review classifies damage"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -747,7 +759,6 @@ fn pipeline_options(
         output_dir: output,
         artefacts: errwise::review::ArtefactMode::Gate,
         rules: None,
-        default_disposition: errwise::rules::Disposition::Blocking,
         baseline_path,
         include: common.include.clone(),
         exclude,
@@ -1263,11 +1274,17 @@ async fn run(cli: Cli) -> Result<i32> {
             // Load the rules before anything else, for the same reason the
             // prompt extension is loaded up front: a bad rule file has to fail
             // once, not after a multi-run has created output directories.
+            if default_disposition.is_some() {
+                anyhow::bail!(
+                    "--default-disposition (or ERRWISE_DEFAULT_DISPOSITION) was removed in \
+                     errwise 0.9: a finding now blocks when its rule or the damage pass names \
+                     real damage (data_corruption, data_loss, crash, hang, silent_failure). \
+                     Remove the flag; see docs/documentation.md"
+                );
+            }
+            damage.check_removed()?;
             let rules = match &rules_path {
-                Some(path) => Some(
-                    errwise::rules::LoadedRules::load(path, common.scope)?
-                        .with_default(default_disposition),
-                ),
+                Some(path) => Some(errwise::rules::LoadedRules::load(path, common.scope)?),
                 None => None,
             };
             // `args` keeps naming the shared flags: the rest of this arm reads
@@ -1302,7 +1319,6 @@ async fn run(cli: Cli) -> Result<i32> {
             );
             // Kept for the run's closing line; the run gets its own copy.
             options.rules = rules.clone();
-            options.default_disposition = default_disposition;
             options.verify = errwise::review::VerifyOptions {
                 enabled: verify_with_tests,
                 integrate: integrate_tests,
@@ -1310,9 +1326,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 steps: verify_steps,
                 parallel: verify_parallel,
             };
-            options.damage = damage.options(damage.damage_category);
+            options.damage = damage.options(true);
             let damage_provider = match &damage.damage_model {
-                Some(model) if damage.damage_category => Some(errwise::providers::make_provider(
+                Some(model) => Some(errwise::providers::make_provider(
                     args.provider,
                     model.clone(),
                     options.sampling.clone(),
@@ -1346,15 +1362,6 @@ async fn run(cli: Cli) -> Result<i32> {
                     rules.path.display(),
                     rules.summary()
                 );
-            } else {
-                match default_disposition {
-                    errwise::rules::Disposition::Blocking => eprintln!(
-                        "errwise: warning: no --rules given; every finding this run reports blocks (see docs/documentation.md)"
-                    ),
-                    errwise::rules::Disposition::Advisory => eprintln!(
-                        "errwise: warning: no --rules given and --default-disposition advisory; no finding this run reports blocks"
-                    ),
-                }
             }
             if args.runs <= 1 {
                 let mut reviewer = Reviewer::new(&provider);
@@ -1735,18 +1742,13 @@ async fn run(cli: Cli) -> Result<i32> {
             let provider = errwise::providers::make_provider(args.provider, model, sampling)?;
             std::fs::create_dir_all(&args.output)
                 .with_context(|| format!("create {}", args.output.display()))?;
-            if args.damage.damage_category {
-                eprintln!(
-                    "errwise: note: `damage` always classifies; --damage-category is implied"
-                );
-            }
+            args.damage.check_removed()?;
             let summary = errwise::review::damage::classify_findings(
                 &mut report,
                 &args.damage.options(true),
                 workspace.root(),
                 &files,
                 &revision,
-                false,
                 &provider,
                 &args.output,
             )

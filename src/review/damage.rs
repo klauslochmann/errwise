@@ -1,15 +1,15 @@
 //! Damage classification: what harm a finding does in normal use.
 //!
-//! `--damage-category` asks one bounded agentic call per finding which of a few
+//! Every review asks one bounded agentic call per finding which of a few
 //! fixed kinds of harm the defect does: `data_loss`, `data_corruption`,
 //! `hang`, `crash`, `silent_failure` — or `none`, or `unsure`. The call names
 //! the trigger and the consequence it rests on, so a category is a claim about
 //! the code that a reader (or a test) can check, not a severity score.
 //!
-//! The pass only records. The category is written to the findings, the
-//! reports and `run.json`; it does not change the gate. It runs after the
-//! counter-check, on the findings the counter-check did not refute, and the
-//! findings that would block go first when `--damage-max` cuts the list.
+//! The category decides the gate: a finding that is still a candidate to block
+//! blocks when its category names real damage (or its rule names one). The pass
+//! runs after the counter-check, on every finding the counter-check did not
+//! refute, and leaves none unclassified.
 //!
 //! A call that produced no category at all (transport, budget, an answer that
 //! fails the schema) is recorded as `error`, the run's status is `partial`
@@ -30,8 +30,6 @@ use crate::model::{Damage, Evidence, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, DAMAGE_SCHEMA, DAMAGE_SYSTEM_PROMPT};
 use crate::validate::damage_schema_errors;
 
-/// Findings classified per run unless the caller asks for a different count.
-pub const DEFAULT_DAMAGE_MAX: usize = 50;
 /// Rounds one classification may spend before it gives up. A runaway guard,
 /// not a cost control, like the counter-check's.
 pub const DEFAULT_DAMAGE_STEPS: usize = 100;
@@ -40,8 +38,9 @@ pub const DEFAULT_DAMAGE_PARALLEL: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct DamageOptions {
+    /// On for every review; off only for runs that do not gate, such as an
+    /// exploration.
     pub enabled: bool,
-    pub max: usize,
     pub steps: usize,
     pub parallel: usize,
     pub cache_path: Option<PathBuf>,
@@ -51,7 +50,6 @@ impl Default for DamageOptions {
     fn default() -> Self {
         Self {
             enabled: false,
-            max: DEFAULT_DAMAGE_MAX,
             steps: DEFAULT_DAMAGE_STEPS,
             parallel: DEFAULT_DAMAGE_PARALLEL,
             cache_path: None,
@@ -71,7 +69,8 @@ pub struct DamageSummary {
     pub errors: usize,
     pub cache_hits: usize,
     pub calls: usize,
-    /// Findings `--damage-max` left unclassified.
+    /// Findings left unclassified. Always 0 since errwise 0.9; kept so older
+    /// `run.json` files still parse.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: usize,
     pub usage: Vec<Value>,
@@ -97,7 +96,7 @@ impl DamageSummary {
     }
 
     /// True when the pass did not run; the summary is then left out of
-    /// `run.json`, so a run without `--damage-category` is unchanged.
+    /// `run.json`.
     pub fn is_off(&self) -> bool {
         self.mode == "off"
     }
@@ -132,7 +131,6 @@ pub async fn classify_findings(
     repo_root: &Path,
     files: &[String],
     revision: &str,
-    baseline_aware: bool,
     provider: &dyn ReviewProvider,
     output: &Path,
 ) -> Result<DamageSummary> {
@@ -144,25 +142,14 @@ pub async fn classify_findings(
     let prompt_sha = crate::hash::sha256_hex(DAMAGE_SYSTEM_PROMPT.as_bytes());
     let schema_sha = crate::hash::sha256_hex(DAMAGE_SCHEMA.as_bytes());
 
-    // The findings that would block go first, so `--damage-max` leaves the
-    // ones that matter least unclassified.
-    let (mut candidates, rest): (Vec<usize>, Vec<usize>) = report
+    let candidates: Vec<usize> = report
         .findings
         .iter()
         .enumerate()
         .filter(|(_, finding)| is_candidate(finding))
         .map(|(index, _)| index)
-        .partition(|index| report.findings[*index].blocks(baseline_aware));
-    candidates.extend(rest);
-    let skipped = candidates.len().saturating_sub(options.max);
-    candidates.truncate(options.max);
-    candidates.sort_unstable();
-    if skipped > 0 {
-        eprintln!(
-            "errwise: warning: --damage-max {} left {skipped} finding(s) without a damage category",
-            options.max
-        );
-    }
+        .collect();
+    let skipped = 0;
 
     let cache_path = options
         .cache_path
@@ -654,7 +641,6 @@ mod tests {
             repo().path(),
             &["payment.py".to_string()],
             "rev",
-            false,
             &provider,
             output.path(),
         )
@@ -690,7 +676,6 @@ mod tests {
             repo.path(),
             &files,
             "rev",
-            false,
             &provider,
             output.path(),
         )
@@ -703,7 +688,7 @@ mod tests {
         assert_eq!(damage.category, "silent_failure");
         assert_eq!(damage.trigger, "fsync returns EIO");
         assert!(report.findings[1].damage.is_none());
-        // Recorded, never gating: the decision is the one the finding had.
+        // The category decides the gate: `silent_failure` makes it block.
         assert!(report.findings[0].blocks(false));
 
         let mut again = self::report();
@@ -713,7 +698,6 @@ mod tests {
             repo.path(),
             &files,
             "rev",
-            false,
             &MockProvider::new(Vec::new()),
             output.path(),
         )
@@ -748,7 +732,6 @@ mod tests {
             repo().path(),
             &["payment.py".to_string()],
             "rev",
-            false,
             &provider,
             output.path(),
         )

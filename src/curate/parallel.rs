@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 
 use super::{charged_size, ObservationRef, ProposedRule, Submission, GUIDE, MAX_RULES};
 use crate::providers::{ReviewProvider, ToolContract};
-use crate::rules::{BenignTwin, Disposition, RuleFile};
+use crate::rules::{BenignTwin, RuleFile};
 
 /// The tool the reduce step submits through.
 pub const REDUCE_TOOL_NAME: &str = "submit_merged_rules";
@@ -407,7 +407,7 @@ fn reduce_prompt(
                 "batch": candidate.batch,
                 "proposed_id": candidate.rule.id,
                 "statement": candidate.rule.statement,
-                "default": candidate.rule.default,
+                "damage": candidate.rule.damage,
                 "gym_labels": candidate.rule.gym_labels,
                 "observations": cited.len(),
                 "refuted": cited.iter().filter(|observation| observation.refuted()).count(),
@@ -431,8 +431,9 @@ fn reduce_prompt(
          Revise a current rule by keeping its id. Drop candidates that are trivia. Prefer few \
          rules that are checkable over many that are plausible.\n\
          3. A current rule you do not submit is kept as it is. Submit it only to revise it.\n\
-         4. A rule is `blocking` only if this project would not ship the defect it describes. \
-         Otherwise `advisory`. A rule backed by a single report is `advisory`.\n\
+         4. Give a rule a `damage` category only if every instance of it does that damage in \
+         normal use and this project would not ship it: its findings then block. Otherwise \
+         `damage` is null. A rule backed by a single report has no `damage` category.\n\
          5. Write every statement in English, in the terms of the code. A rule states a \
          practice, not a bug: name the kind of code it applies to, not one function. Drop a \
          candidate that only describes one bug and shows no practice.\n\
@@ -537,7 +538,7 @@ struct ReducedRule {
     id: String,
     statement: String,
     #[serde(default)]
-    default: Disposition,
+    damage: Option<String>,
     #[serde(default)]
     gym_labels: Vec<String>,
     #[serde(default)]
@@ -583,7 +584,8 @@ fn expand(reduced: ReduceSubmission, candidates: &[Candidate]) -> Submission {
             ProposedRule {
                 id: rule.id,
                 statement: rule.statement,
-                default: rule.default,
+                damage: rule.damage,
+                legacy_default: None,
                 gym_labels: rule.gym_labels,
                 observation_ids,
                 benign_twins,
@@ -663,7 +665,7 @@ mod tests {
     fn a_map_submission_may_cite_only_its_own_batch() {
         let keys: BTreeSet<String> = ["a/f-0001".to_string()].into_iter().collect();
         let payload = json!({"rules": [{
-            "id": "R1", "statement": "s", "default": "advisory",
+            "id": "R1", "statement": "s", "damage": null,
             "gym_labels": [], "idiom_hints": [], "benign_twins": [],
             "observation_ids": ["a/f-0001", "b/f-0009"]
         }]});
@@ -676,9 +678,9 @@ mod tests {
     fn a_reduce_submission_may_cite_only_existing_candidates() {
         let ids: BTreeSet<String> = ["c01-01".to_string()].into_iter().collect();
         let payload = json!({"rules": [
-            {"id": "R1", "statement": "s", "default": "advisory", "gym_labels": [],
+            {"id": "R1", "statement": "s", "damage": null, "gym_labels": [],
              "idiom_hints": [], "benign_twins": [], "candidate_ids": ["c01-01"]},
-            {"id": "R1", "statement": "", "default": "advisory", "gym_labels": [],
+            {"id": "R1", "statement": "", "damage": null, "gym_labels": [],
              "idiom_hints": [], "benign_twins": [], "candidate_ids": ["c09-09"]}
         ]});
         let errors = check_reduce(&payload, &ids).join("\n");
@@ -695,7 +697,8 @@ mod tests {
             rule: ProposedRule {
                 id: "x".into(),
                 statement: "s".into(),
-                default: Disposition::Advisory,
+                damage: None,
+                legacy_default: None,
                 gym_labels: vec![],
                 observation_ids: keys.iter().map(|key| key.to_string()).collect(),
                 benign_twins: twin
@@ -719,7 +722,7 @@ mod tests {
             rules: vec![ReducedRule {
                 id: "R1".into(),
                 statement: "merged".into(),
-                default: Disposition::Blocking,
+                damage: Some("hang".into()),
                 gym_labels: vec![],
                 idiom_hints: vec![],
                 candidate_ids: vec!["c01-01".into(), "c02-01".into()],
@@ -730,6 +733,6 @@ mod tests {
         let rule = &submission.rules[0];
         assert_eq!(rule.observation_ids, vec!["a/1", "a/2", "b/1"]);
         assert_eq!(rule.benign_twins.len(), 1, "the shared twin once");
-        assert_eq!(rule.default, Disposition::Blocking);
+        assert_eq!(rule.damage.as_deref(), Some("hang"));
     }
 }

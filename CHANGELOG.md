@@ -1,0 +1,59 @@
+# Changelog
+
+## 0.9.0 — unreleased
+
+**Breaking.** Damage decides the gate. A rule no longer says "blocking" or "advisory", and the run
+no longer has a default disposition.
+
+A finding is now decided in this order; the first that applies wins:
+
+1. a `--verify-with-tests` test could not reproduce it → likely false positive;
+2. the counter-check refuted it → likely false positive;
+3. the counter-check was `unsure`, the baseline already knows it (`--baseline-aware`), or it missed
+   the run quorum → non-blocking;
+4. the rule it names has a damage category → blocking;
+5. the damage pass found real damage (`data_corruption`, `data_loss`, `crash`, `hang`,
+   `silent_failure`) → blocking;
+6. otherwise → non-blocking.
+
+### Changed
+
+- Every review classifies the damage of every finding the counter-check did not refute. The
+  category decides whether the finding blocks; it was only recorded before.
+- A rule may name a damage category: `damage: data_loss` (or `data_corruption`, `crash`, `hang`,
+  `silent_failure`). Every finding of such a rule blocks, whatever the damage pass says. A rule can
+  only raise a finding to blocking, never lower one. A rule without `damage:` leaves each finding to
+  the damage pass.
+- A run without a rule file is decided by the damage pass alone. Before, every finding blocked.
+- `review.md` and SARIF honour `--baseline-aware`: a finding the baseline knows is non-blocking there
+  too, as it already was in the exit code.
+- `review.md` opens with a count per damage category, and shows the rule's damage category.
+- SARIF carries the rule's damage category as `ruleDamage`.
+- `--refute blocking` checks every finding that could still block (it runs before the damage pass),
+  and `--refute-max` checks the findings whose rule makes them block first.
+- `curate` proposes `damage:` instead of `default:`. A rule learned from a single report loses its
+  damage category unless you keep it. The fixed answers `blocking` and `advisory` are now
+  `keep_damage` and `no_damage`; session and guidance files with the old words still read.
+
+### Removed
+
+- `--default-disposition`, `ERRWISE_DEFAULT_DISPOSITION` and the action input `default-disposition`.
+  Setting any of them fails with a message.
+- `--damage-max`: nothing stays unclassified. Setting it fails with a message.
+- The rule field `default: blocking|advisory`. A rule file that still has it is refused with a
+  message that says what to write instead.
+- `run.json` no longer records `default_disposition`.
+
+### Deprecated
+
+- `--damage-category` and the action input `damage-category` do nothing; the damage pass always
+  runs. The action still passes the flag on for an older `errwise-version`.
+
+### Upgrading
+
+- In the rule file, delete every `default: advisory` line. Replace `default: blocking` with the
+  damage the rule's findings do (`damage: data_loss`, …), or delete it to let the damage pass decide.
+- Drop `--default-disposition` from scripts and `default-disposition` from workflows. If you ran
+  with `advisory` to keep builds green, note that findings with real damage now block.
+- Drop `--damage-max`. Each review now makes one damage call per believed finding; set
+  `--damage-model` to a cheaper model if that matters.

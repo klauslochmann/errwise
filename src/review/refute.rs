@@ -55,7 +55,10 @@ pub enum RefuteMode {
     /// run: a verdict on the low-priority findings is as useful as one on the
     /// blockers, and an unrefuted finding is one nobody has tried to disprove.
     All,
-    /// Check only the findings that would block, leaving the rest unrefuted.
+    /// Check only the findings that could still block, leaving the rest
+    /// unrefuted. The damage pass runs after the counter-check, so "could
+    /// block" leaves damage out: a finding the baseline knows, or one below
+    /// its quorum, is skipped; every other one is checked.
     Blocking,
     /// Do not check; the report is exactly the one scoring produced.
     #[default]
@@ -168,24 +171,26 @@ pub async fn refute_findings(
     let prompt_sha = crate::hash::sha256_hex(REFUTE_SYSTEM_PROMPT.as_bytes());
     let schema_sha = crate::hash::sha256_hex(REFUTE_SCHEMA.as_bytes());
 
-    // `All` checks every finding; `Blocking` only the ones the rules would let
-    // block. The mode is the only difference — the pass itself and the record it
-    // writes are the same.
+    // `All` checks every finding; `Blocking` only the ones that could still
+    // block. The mode is the only difference — the pass itself and the record
+    // it writes are the same.
     //
-    // `--refute-max` caps the calls. The findings that would block go first:
-    // a counter-check only ever removes a block, so a check spent on a finding
-    // that does not block cannot change the exit code, and a blocking finding
-    // left behind the cap would block without having been checked.
+    // `--refute-max` caps the calls. The findings that could block go first,
+    // and among them the ones whose rule already makes them block: a
+    // counter-check only ever removes a block, so a check spent on a finding
+    // that cannot block cannot change the exit code.
     let (mut candidates, rest): (Vec<usize>, Vec<usize>) = report
         .findings
         .iter()
         .enumerate()
         .filter(|(_, finding)| match options.mode {
-            RefuteMode::Blocking => finding.blocks(baseline_aware),
+            RefuteMode::Blocking => finding.may_block(baseline_aware),
             _ => true,
         })
         .map(|(index, _)| index)
-        .partition(|index| report.findings[*index].blocks(baseline_aware));
+        .partition(|index| report.findings[*index].may_block(baseline_aware));
+    // A stable sort: the rule-raised findings first, the rest in report order.
+    candidates.sort_by_key(|index| !report.findings[*index].blocks(baseline_aware));
     candidates.extend(rest);
     let skipped = candidates.len().saturating_sub(options.max);
     candidates.truncate(options.max);
@@ -886,7 +891,7 @@ pub(crate) mod tests {
         let mut report = ScoredReport::unscored(&input.findings);
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
-            disposition: crate::rules::Disposition::Blocking,
+            damage: Some("data_loss".into()),
         });
         assert!(report.blocks(false));
         report
@@ -983,13 +988,16 @@ pub(crate) mod tests {
             )),
         ]);
         let mut report = two_findings_report();
-        // The first finding is advisory, the second would block.
-        report.findings[0].gate = Some(crate::model::Gate {
-            rule_id: Some("er-r01".into()),
-            disposition: crate::rules::Disposition::Advisory,
+        // The first finding cannot block (below its quorum), the second can.
+        report.findings[0].agreement = Some(crate::model::Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
         });
-        assert!(!report.findings[0].blocks(false));
-        assert!(report.findings[1].blocks(false));
+        assert!(!report.findings[0].may_block(false));
+        assert!(report.findings[1].may_block(false));
         let repo = repo_with_payment();
         let profile = crate::scope::ReviewScope::default().profile();
         let output = tempfile::tempdir().unwrap();
@@ -1185,14 +1193,17 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn blocking_mode_skips_a_finding_an_advisory_rule_pulls_down() {
+    async fn blocking_mode_skips_a_finding_that_cannot_block() {
         // An empty provider would panic if the pass called the model at all.
         let provider = MockProvider::new(vec![]);
         let mut report = blocking_report();
-        // A rule pulls this finding to advisory, so it does not block.
-        report.findings[0].gate = Some(crate::model::Gate {
-            rule_id: Some("er-advisory".into()),
-            disposition: crate::rules::Disposition::Advisory,
+        // Below its quorum, so it cannot block whatever its damage.
+        report.findings[0].agreement = Some(crate::model::Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
         });
         let output = tempfile::tempdir().unwrap();
         let repo = repo_with_payment();
@@ -1215,7 +1226,10 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(summary.mode, "blocking");
-        assert_eq!(summary.candidates, 0, "an advisory finding does not block");
+        assert_eq!(
+            summary.candidates, 0,
+            "a finding below its quorum cannot block"
+        );
         assert_eq!(summary.calls, 0);
     }
 

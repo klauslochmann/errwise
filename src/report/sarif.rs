@@ -18,7 +18,9 @@ fn rule_id_of(finding: &crate::model::ScoredFinding) -> String {
         .unwrap_or_else(|| "errwise".to_string())
 }
 
-pub fn render_sarif(report: &ScoredReport) -> Value {
+/// `baseline_aware` is the run's: with it, a finding the baseline already knows
+/// is a `warning`, as it does not fail the exit code either.
+pub fn render_sarif(report: &ScoredReport, baseline_aware: bool) -> Value {
     let mut rule_ids: Vec<String> = report.findings.iter().map(rule_id_of).collect();
     rule_ids.sort();
     rule_ids.dedup();
@@ -46,7 +48,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
             // a scan. An undecided counter-check is a `warning` like any other
             // non-blocking finding; a refuted one is a `note`, because the run
             // itself says the defect is probably not there.
-            let category = finding.category(false);
+            let category = finding.category(baseline_aware);
             let level = match category {
                 Category::Blocking => "error",
                 Category::NonBlocking => "warning",
@@ -70,6 +72,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
                 },
                 "properties": {
                     "rule": finding.gate.as_ref().and_then(|gate| gate.rule_id.clone()),
+                    "ruleDamage": finding.gate.as_ref().and_then(|gate| gate.damage.clone()),
                     "baselineStatus": finding.baseline_status.as_str(),
                     "confidence": finding.confidence,
                     "blocking": category == Category::Blocking,
@@ -130,9 +133,7 @@ pub fn render_sarif(report: &ScoredReport) -> Value {
 mod tests {
     use super::*;
     use crate::model::{ReviewInput, ScoredReport};
-    use crate::rules::Disposition;
-
-    fn report_with(disposition: Disposition) -> ScoredReport {
+    fn report_with(damage: Option<&str>) -> ScoredReport {
         let input: ReviewInput = serde_json::from_str(
             r#"{"findings":[{"pattern_id":"EH10","path":"src/a.java","line_start":1,"line_end":2,"evidence":[{"path":"src/a.java","line":1,"quote":"x"}],"message":"m","suggestion":null,"confidence":0.9}]}"#,
         )
@@ -140,7 +141,7 @@ mod tests {
         let mut report = ScoredReport::unscored(&input.findings);
         report.findings[0].gate = Some(crate::model::Gate {
             rule_id: Some("er-r01".into()),
-            disposition,
+            damage: damage.map(str::to_string),
         });
         report
     }
@@ -157,12 +158,12 @@ mod tests {
             usage: None,
         };
         let level = |verdict: Option<&str>| {
-            let mut report = report_with(Disposition::Blocking);
+            let mut report = report_with(Some("data_loss"));
             report.findings[0].refutation = verdict.map(refutation);
-            let sarif = render_sarif(&report);
+            let sarif = render_sarif(&report, false);
             sarif["runs"][0]["results"][0]["level"].clone()
         };
-        // A blocking rule is the only hard failure.
+        // A blocking finding is the only hard failure.
         assert_eq!(level(None), "error");
         assert_eq!(level(Some("stands")), "error");
         // A finding nobody could settle is reported, not failed.
@@ -174,8 +175,8 @@ mod tests {
 
     #[test]
     fn sarif_names_the_rule_and_the_fingerprint() {
-        let report = report_with(Disposition::Blocking);
-        let sarif = render_sarif(&report);
+        let report = report_with(Some("data_loss"));
+        let sarif = render_sarif(&report, false);
         assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "er-r01");
         assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
         // Path and range: the legacy pattern is not part of the identity.
@@ -188,8 +189,22 @@ mod tests {
     }
 
     #[test]
-    fn an_advisory_finding_is_only_a_warning() {
-        let advisory = render_sarif(&report_with(Disposition::Advisory));
-        assert_eq!(advisory["runs"][0]["results"][0]["level"], "warning");
+    fn a_finding_without_damage_is_only_a_warning() {
+        let harmless = render_sarif(&report_with(None), false);
+        assert_eq!(harmless["runs"][0]["results"][0]["level"], "warning");
+    }
+
+    #[test]
+    fn a_finding_the_baseline_knows_is_a_warning_when_the_run_is_baseline_aware() {
+        let mut report = report_with(Some("data_loss"));
+        report.findings[0].baseline_status = crate::model::BaselineStatus::Known;
+        assert_eq!(
+            render_sarif(&report, false)["runs"][0]["results"][0]["level"],
+            "error"
+        );
+        assert_eq!(
+            render_sarif(&report, true)["runs"][0]["results"][0]["level"],
+            "warning"
+        );
     }
 }

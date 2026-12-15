@@ -504,6 +504,37 @@ fn submission_body_named(rule: &str) -> String {
     )
 }
 
+/// The damage pass of one finding: a read, then one `submit_damage` answer
+/// with the given category. Every review classifies the damage of the findings
+/// the counter-check left, so a scripted review needs these per finding.
+fn damage_bodies(category: &str) -> [String; 2] {
+    [read_body(), damage_body(category)]
+}
+
+/// [`damage_bodies`] for a finding in another file.
+fn damage_bodies_in(path: &str, category: &str) -> [String; 2] {
+    [
+        tool_call_round(
+            "read",
+            serde_json::json!({"path": path, "offset": 1, "limit": 200}),
+        ),
+        damage_body(category),
+    ]
+}
+
+fn damage_body(category: &str) -> String {
+    tool_call_round(
+        "submit_damage",
+        serde_json::json!({
+            "category": category,
+            "trigger": "the commit fails",
+            "consequence": "the payment is lost",
+            "reason": "the exception is swallowed",
+            "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}]
+        }),
+    )
+}
+
 fn read_body() -> String {
     // Thegan's `read`, not errwise's old `read_file`: a scripted call to a tool
     // the loop does not offer is answered with "unknown tool", and the round is
@@ -1500,7 +1531,13 @@ async fn health_against_a_self_signed_endpoint_needs_the_insecure_switch() {
 async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
     // Read, then submit: the loop refuses a submission with nothing read behind
     // it, so the run needs both answers to reach a `run.json`.
-    let server = tls_server::TlsServer::start_bodies(vec![read_body(), submission_body()]).await;
+    let server = tls_server::TlsServer::start_bodies(vec![
+        read_body(),
+        submission_body(),
+        read_body(),
+        damage_body("none"),
+    ])
+    .await;
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let repo_path = repo.path().to_string_lossy().to_string();
@@ -1542,8 +1579,8 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
     );
     assert_eq!(
         server.seen().len(),
-        2,
-        "read round and submission\n{stderr}"
+        4,
+        "read round and submission, then the damage pass's two\n{stderr}"
     );
     assert!(
         server.seen()[0].body.contains("\"name\":\"read\""),
@@ -1573,7 +1610,12 @@ async fn a_review_over_an_untrusted_certificate_records_that_it_did() {
 /// hold the full body and it must never hold the key.
 #[test]
 fn the_debug_dump_records_the_request_and_never_the_key() {
-    let (url, requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let (url, requests, _handle) = mock_server(
+        [read_body(), submission_body()]
+            .into_iter()
+            .chain(damage_bodies("none"))
+            .collect(),
+    );
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
@@ -1642,7 +1684,12 @@ fn the_debug_dump_records_the_request_and_never_the_key() {
 /// unchanged, including its stderr.
 #[test]
 fn the_debug_dump_is_silent_when_the_variable_is_unset() {
-    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body()]);
+    let (url, _requests, _handle) = mock_server(
+        [read_body(), submission_body()]
+            .into_iter()
+            .chain(damage_bodies("none"))
+            .collect(),
+    );
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
@@ -2066,7 +2113,12 @@ fn a_failed_counter_check_exits_2() {
 /// With the counter-check off, the same finding keeps blocking.
 #[test]
 fn refute_off_keeps_the_block() {
-    let (url, _requests, _handle) = mock_server(vec![read_body(), submission_body_named("R1")]);
+    let (url, _requests, _handle) = mock_server(
+        [read_body(), submission_body_named("R1")]
+            .into_iter()
+            .chain(damage_bodies("none"))
+            .collect(),
+    );
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let output = errwise()
@@ -2096,7 +2148,12 @@ fn refute_off_keeps_the_block() {
         .env("OPENAI_API_KEY", "test-key")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let run: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(output_dir.path().join("run.json")).unwrap())
             .unwrap();
@@ -2154,6 +2211,9 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
     }
     bodies.push(read_body());
     bodies.push(submission_body());
+    for _ in 0..3 {
+        bodies.extend(damage_bodies("crash"));
+    }
     let (url, _requests, _handle) = mock_server(bodies);
     let repo = three_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
@@ -2173,6 +2233,8 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
             "1",
             "--unit-parallel",
             "1",
+            "--damage-parallel",
+            "1",
             "--runs",
             "1",
             "--dedup",
@@ -2188,9 +2250,9 @@ fn units_split_a_repo_run_into_one_turn_per_unit() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // No rule file, so nothing pulls a finding to advisory and every finding
-    // blocks: the run reports and exits 1. The test is about the unit split, not
-    // the gate.
+    // The damage pass calls every finding a crash, so every finding blocks:
+    // the run reports and exits 1. The test is about the unit split, not the
+    // gate.
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -2285,6 +2347,9 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
         ));
     }
 
+    for _ in &pieces {
+        bodies.extend(damage_bodies_in("big.py", "crash"));
+    }
     let (url, _requests, _handle) = mock_server(bodies);
     let output_dir = tempfile::tempdir().unwrap();
     let output = errwise()
@@ -2305,6 +2370,8 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
             "1",
             "--unit-bytes",
             &budget.to_string(),
+            "--damage-parallel",
+            "1",
             "--runs",
             "1",
             "--dedup",
@@ -2320,7 +2387,8 @@ fn a_file_over_the_budget_is_cut_at_its_block_boundaries() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // No rule file, so every finding blocks: the run reports and exits 1. The
+    // The damage pass calls every finding a crash, so every finding blocks:
+    // the run reports and exits 1. The
     // test is about cutting an oversized file, not the gate.
     assert_eq!(
         output.status.code(),
@@ -2372,7 +2440,7 @@ fn curate_learns_from_a_findings_file() {
             "rules": [{
                 "id": "swallowed-commit-error",
                 "statement": "A commit failure must not be swallowed.",
-                "default": "blocking",
+                "damage": "data_loss",
                 "observation_ids": ["findings/f-0001"]
             }]
         }),
@@ -2447,7 +2515,7 @@ fn curate_splits_material_over_the_budget_into_batches_and_merges_them() {
     let rule = |id: &str, keys: &[&str]| {
         serde_json::json!({
             "id": id, "statement": "A commit failure must not be swallowed.",
-            "default": "blocking", "gym_labels": [], "idiom_hints": ["pass"],
+            "damage": "data_loss", "gym_labels": [], "idiom_hints": ["pass"],
             "observation_ids": keys, "benign_twins": []
         })
     };
@@ -2465,7 +2533,7 @@ fn curate_splits_material_over_the_budget_into_batches_and_merges_them() {
             serde_json::json!({"rules": [{
                 "id": "swallowed-commit-error",
                 "statement": "A commit failure must not be swallowed.",
-                "default": "blocking", "gym_labels": [], "idiom_hints": ["pass"],
+                "damage": "data_loss", "gym_labels": [], "idiom_hints": ["pass"],
                 "candidate_ids": ["c01-01", "c02-01"], "benign_twins": []
             }]}),
         ),
@@ -2575,7 +2643,7 @@ fn three_findings_file(dir: &std::path::Path) -> PathBuf {
 fn two_rules(questions: serde_json::Value) -> String {
     let rule = |id: &str, keys: &[&str]| {
         serde_json::json!({
-            "id": id, "statement": format!("Rule {id}."), "default": "blocking",
+            "id": id, "statement": format!("Rule {id}."), "damage": "data_loss",
             "gym_labels": [], "idiom_hints": [], "observation_ids": keys, "benign_twins": []
         })
     };
@@ -2665,7 +2733,7 @@ fn curate_asks_and_a_resume_applies_chosen_options_without_a_model_call() {
     assert!(session.exists(), "no session written:\n{stdout}");
     assert!(!out.exists(), "a candidate was written with questions open");
 
-    // Keep the backed rule; make the single-report one blocking anyway.
+    // Keep the backed rule; keep the single-report one's damage category anyway.
     answer(&session, &[("q1", "b"), ("q2", "b")]);
     let stdout = assert_ok(&curate_command(
         dir.path(),
@@ -2675,18 +2743,18 @@ fn curate_asks_and_a_resume_applies_chosen_options_without_a_model_call() {
     assert!(stdout.contains("no model call needed"), "{stdout}");
     let rules: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-    let disposition = |id: &str| {
+    let damage = |id: &str| {
         rules["rules"]
             .as_sequence()
             .unwrap()
             .iter()
             .find(|rule| rule["id"] == id)
-            .map(|rule| rule["default"].as_str().unwrap().to_string())
+            .and_then(|rule| rule["damage"].as_str().map(str::to_string))
     };
-    assert_eq!(disposition("backed").as_deref(), Some("blocking"));
+    assert_eq!(damage("backed").as_deref(), Some("data_loss"));
     assert_eq!(
-        disposition("single").as_deref(),
-        Some("blocking"),
+        damage("single").as_deref(),
+        Some("data_loss"),
         "the user's decision outranks the single-report demotion"
     );
 }
@@ -2805,7 +2873,8 @@ fn curate_dialog_asks_fixed_effects_first_and_writes_the_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let from = three_findings_file(dir.path());
     let out = dir.path().join("rules.next.yaml");
-    // First the single-report question (fixed effects): blocking. Then the
+    // First the single-report question (fixed effects): keep the damage
+    // category. Then the
     // model's (it can rewrite): keep the rule.
     let stdout = assert_ok(&curate_dialog(
         dir.path(),
@@ -2831,7 +2900,7 @@ fn curate_dialog_asks_fixed_effects_first_and_writes_the_candidate() {
     assert!(rules.contains("id: single"), "{rules}");
     assert!(
         !rules.contains("single_report"),
-        "the user's blocking answer was demoted anyway:\n{rules}"
+        "the user's answer to keep the damage category was demoted anyway:\n{rules}"
     );
 }
 
@@ -2952,7 +3021,7 @@ fn curate_from_takes_a_pattern_and_several_files() {
     }
     let rule = serde_json::json!({"rules": [{
         "id": "swallowed", "statement": "A failure must not be swallowed.",
-        "default": "blocking", "gym_labels": [], "idiom_hints": [],
+        "damage": "data_loss", "gym_labels": [], "idiom_hints": [],
         "observation_ids": ["findings/f-0001", "findings-2/f-0001"], "benign_twins": []
     }]});
     let out = dir.path().join("rules.next.yaml");
@@ -3001,7 +3070,7 @@ fn openrouter_calls_name_errwise_unless_turned_off() {
     let out = dir.path().join("rules.next.yaml");
     let rule = serde_json::json!({"rules": [{
         "id": "swallowed", "statement": "A commit failure must not be swallowed.",
-        "default": "advisory", "gym_labels": [], "idiom_hints": [],
+        "damage": null, "gym_labels": [], "idiom_hints": [],
         "observation_ids": ["findings/f-0001"], "benign_twins": []
     }]});
     for (off, expected) in [(None, true), (Some("1"), false)] {
@@ -3121,7 +3190,12 @@ fn a_turn_that_stops_without_submitting_is_nudged() {
     // Round 1 is prose with no tool call, so the turn would end without a
     // submission. The nudge follows; the model then reads and submits. Without
     // it the run would fail with "the model never called submit_findings".
-    let (url, _requests, _handle) = mock_server(vec![text_round(), read_body(), submission_body()]);
+    let (url, _requests, _handle) = mock_server(
+        [text_round(), read_body(), submission_body()]
+            .into_iter()
+            .chain(damage_bodies("data_loss"))
+            .collect(),
+    );
     let repo = single_file_repo();
     let output_dir = tempfile::tempdir().unwrap();
     let output = errwise()
@@ -3149,7 +3223,7 @@ fn a_turn_that_stops_without_submitting_is_nudged() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // One finding and no rules, so every finding blocks: exit 1.
+    // One finding the damage pass calls data loss, so it blocks: exit 1.
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -3462,7 +3536,7 @@ fn curate_write_without_rules_fails_before_any_request() {
             "rules": [{
                 "id": "swallowed-commit-error",
                 "statement": "A commit failure must not be swallowed.",
-                "default": "blocking",
+                "damage": "data_loss",
                 "observation_ids": ["findings/f-0001"]
             }]
         }),
@@ -3646,6 +3720,8 @@ fn partial_run(output: &std::path::Path) -> (std::process::Output, usize) {
         ),
         (200, read_body()),
         (200, submission_body()),
+        (200, read_body()),
+        (200, damage_body("none")),
     ]);
     let repo = two_file_repo();
     let output = errwise()
@@ -3709,11 +3785,12 @@ fn a_partial_run_accounts_for_the_calls_of_its_failed_unit() {
         .iter()
         .map(|entry| entry["calls"].as_u64().unwrap_or(0))
         .sum();
-    // Four requests reached the provider; three of them were answered 200.
-    assert_eq!(served, 4, "{stderr}");
+    // Six requests reached the provider; five of them were answered 200, two
+    // of those for the damage pass, which `usage` does not list.
+    assert_eq!(served, 6, "{stderr}");
     assert!(
         calls >= 3,
-        "{calls} call(s) in run.json, but 3 answered calls were made\n{:#}",
+        "{calls} call(s) in run.json, but 3 answered review calls were made\n{:#}",
         run["usage"]
     );
 }
@@ -3748,7 +3825,11 @@ fn a_changed_context_file_changes_the_revision() {
         read_body(),
         submission_body(),
         read_body(),
+        damage_body("none"),
+        read_body(),
         submission_body(),
+        read_body(),
+        damage_body("none"),
     ]);
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
@@ -4002,4 +4083,58 @@ fn an_endless_prompt_extension_is_refused_at_the_cap() {
         output.status,
         stderr.chars().take(600).collect::<String>()
     );
+}
+
+/// errwise 0.9 removed `--default-disposition`, `--damage-max` and the rule
+/// field `default:`. Each fails before any model call, with a message that
+/// says what replaced it.
+#[test]
+fn the_removed_gate_settings_fail_with_what_replaced_them() {
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let run = |extra: &[&str], env: Option<(&str, &str)>| {
+        let mut command = errwise();
+        command
+            .args([
+                "review",
+                "repo",
+                "--repo",
+                repo.path().to_str().unwrap(),
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.1",
+                "--output",
+                output_dir.path().to_str().unwrap(),
+            ])
+            .args(extra)
+            .env("ERRWISE_ENDPOINT_OPENAI", NO_MODEL)
+            .env("OPENAI_API_KEY", "test-key")
+            .env_remove("ERRWISE_DEFAULT_DISPOSITION");
+        if let Some((key, value)) = env {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        assert_ne!(output.status.code(), Some(0));
+        assert_ne!(output.status.code(), Some(1));
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    let stderr = run(&["--default-disposition", "advisory"], None);
+    assert!(stderr.contains("--default-disposition"), "{stderr}");
+    assert!(stderr.contains("removed in errwise 0.9"), "{stderr}");
+    let stderr = run(&[], Some(("ERRWISE_DEFAULT_DISPOSITION", "advisory")));
+    assert!(stderr.contains("removed in errwise 0.9"), "{stderr}");
+    let stderr = run(&["--damage-max", "10"], None);
+    assert!(stderr.contains("--damage-max was removed"), "{stderr}");
+
+    let rules = output_dir.path().join("old-rules.yaml");
+    std::fs::write(
+        &rules,
+        "kind: errwise-rules\nversion: 1\nscope: error-handling\napplies_to: [\"**/*.py\"]\n\
+         rules:\n  - id: R1\n    statement: Do not swallow errors.\n    default: advisory\n",
+    )
+    .unwrap();
+    let stderr = run(&["--rules", rules.to_str().unwrap()], None);
+    assert!(stderr.contains("`default:`"), "{stderr}");
+    assert!(stderr.contains("damage: <category>"), "{stderr}");
 }

@@ -20,8 +20,8 @@
             "label": { "type": "string" },
             "effect": {
               "type": "string",
-              "enum": ["accept", "blocking", "advisory", "drop", "revise"],
-              "description": "What the answer does to the rule: keep it as submitted, make it blocking or advisory, drop it, or have it rewritten with the answer."
+              "enum": ["accept", "keep_damage", "no_damage", "drop", "revise"],
+              "description": "What the answer does to the rule: keep it as submitted, keep its damage category (its findings block) or remove it (each finding is judged by its own damage), drop it, or have it rewritten with the answer."
             }
           }
         }

@@ -21,10 +21,11 @@ a cent. [Try it yourself](#try-it-in-a-minute).*
 
 - **One defect class.** It looks only at error handling and reliability, not at style, naming or
   general bugs.
-- **The consequence is written down.** The model names the rule it thinks a finding belongs to; the
-  rule file says whether that rule blocks or is only advisory. There is no severity and no confidence
-  score in the decision. Whether something is a finding, and which rule it belongs to, is still the
-  model's call.
+- **The consequence is written down.** A finding blocks when it does real damage in normal use —
+  `data_loss`, `data_corruption`, `crash`, `hang` or `silent_failure` — with the trigger and the
+  consequence named in one sentence each. A rule in the project's rule file can name that damage up
+  front. There is no severity and no confidence score in the decision. Whether something is a
+  finding, and what it does, is still the model's call.
 - **A finding has to survive.** With the defaults it blocks only when a majority of the runs reported
   it and the refutation pass did not refute it or leave it unsure.
 
@@ -43,40 +44,50 @@ full, I/O error, the process is killed), the original file content is already
 destroyed and the file is left truncated or partially written; the error path only
 formats the error and the user is left with a corrupted file.
 
-- Rule: EH-PARTIAL-WRITE · blocking
+- Rule: EH-PARTIAL-WRITE · damage data_loss, blocks
 - Agreement: 3/3 runs (required 2)
 - Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
+- Damage: data_loss — the original file is left truncated (trigger: the disk
+  fills up during the write)
 - Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
 - Suggestion: write the new content to a temporary file in the same directory and
   atomically rename it over the target, so a failed write leaves the original intact
 ```
 
 All three runs reported it, the refutation pass read the surrounding code and could not refute it,
-and the rule file marks `EH-PARTIAL-WRITE` blocking, so the run exits `1`.
+and it loses data — the damage pass says so, and the rule file names `data_loss` for
+`EH-PARTIAL-WRITE` — so the run exits `1`.
 
 ## How a finding is checked
 
-Every finding goes through up to four stages before the gate looks at it:
+Every finding goes through up to four stages before the gate decides:
 
 1. **Find candidates.** Several independent runs review the same code (`--runs 3` by default). Code
    checks that every cited file, line and quote exists in the source and that the model read the file
    first. A finding blocks only if a majority of the runs reported it; one that a single run saw is
    reported as a hint.
 2. **Try to refute it.** A second pass reads the callers, the configuration and the surrounding code
-   and returns `refuted`, `stands` or `unsure`. Only `stands` keeps the block.
-3. **Classify the damage (optional).** With `--damage-category`, a separate call names what the
-   defect does in normal use: `data_loss`, `data_corruption`, `hang`, `crash`, `silent_failure`,
-   `none` or `unsure`, with the trigger and the consequence in one sentence each. A category other
-   than `none` needs a realistic trigger, such as a documented EIO or a user input. The category is
-   recorded in the reports and does not change the gate.
+   and returns `refuted`, `stands` or `unsure`. `refuted` makes it a likely false positive, `unsure`
+   keeps it from blocking.
+3. **Classify the damage.** A separate call names what the defect does in normal use: `data_loss`,
+   `data_corruption`, `hang`, `crash`, `silent_failure`, `none` or `unsure`, with the trigger and the
+   consequence in one sentence each. A category other than `none` needs a realistic trigger, such as
+   a documented EIO or a user input. The category decides whether the finding blocks.
 4. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
    for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
    makes the finding a likely false positive and removes its block; a reproduced defect never adds
    one. The model gets a shell for this, so run it inside a container.
 
-At the end the rule file decides: a finding that survived blocks or is only advisory, according to the
-rule it belongs to and `--default-disposition` (see [Rules](#what-is-checked-and-by-whom) below).
+At the end the gate decides, in this order:
+
+1. a test could not reproduce it → **likely false positive**;
+2. the refutation pass refuted it → **likely false positive**;
+3. the refutation pass was unsure, the baseline already knows it (`--baseline-aware`), or too few
+   runs reported it → **non-blocking**;
+4. the rule it names has a damage category → **blocking**;
+5. the damage pass found real damage → **blocking**;
+6. otherwise → **non-blocking**.
 
 ## What is checked, and by whom
 
@@ -88,8 +99,9 @@ rule it belongs to and `--default-disposition` (see [Rules](#what-is-checked-and
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
 | Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
-| What damage the finding does in normal use (opt-in, `--damage-category`); recorded, not gating | the model, after it has read code |
-| Whether the finding's rule blocks or is advisory | the rule file |
+| What damage the finding does in normal use | the model, after it has read code |
+| Whether the finding's rule names a damage category up front | the rule file |
+| Whether the finding blocks, from all of the above | code |
 | The exit code | code |
 
 **Agreement.** With `--runs 3` (the default) a finding blocks only if at least two runs reported it.
@@ -102,11 +114,12 @@ not verified. A check that returns no verdict at all (a provider error, an exhau
 nothing: the finding keeps its block and the run exits `2`. By default (`--refute all`) up to 50 findings per review are checked, the ones that
 would block first; any beyond that keep their decision unchecked, and stderr says so.
 
-**Rules.** Blocking is the default. A finding blocks unless the rule it names is marked `advisory`.
-It also blocks when it names no rule or an unknown one, when its file is outside the rule file's
-`applies_to`, or when the run has no rule file. `--default-disposition advisory` turns this around:
-then only findings of rules marked `blocking` block, and everything else is reported as advisory. With several runs, a finding is advisory only if every
-run that reported it named an advisory rule. With `--runs 1`, the one run's choice of rule stands.
+**Damage and rules.** A finding that is still believed blocks when it does real damage. The damage
+pass decides that for every finding; a rule can decide it up front with `damage: <category>`, and
+then every finding of the rule blocks, whatever the damage pass says. A rule can only raise a finding
+to blocking, never lower one. A finding that names no rule, an unknown one, or sits outside the rule
+file's `applies_to` is decided by the damage pass alone, as is every finding of a run without a rule
+file. With several runs, one run naming a rule with a damage category is enough.
 
 ## What it does not promise
 
@@ -132,7 +145,7 @@ curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/instal
 ```
 
 The installer picks the binary for your machine from the latest release, verifies its SHA-256 and
-installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.8.0`);
+installs it in `~/.local/bin`. `ERRWISE_VERSION` pins a tag (for example `v0.9.0`);
 `ERRWISE_INSTALL_DIR` changes the directory.
 
 Release binaries: Linux x86_64, aarch64 and armv7 (static musl), macOS x86_64 and aarch64, and
@@ -144,8 +157,8 @@ There is also a GitHub Action ([action.yml](action.yml)); an example workflow is
 
 ## Try it in a minute
 
-The repository has a small payments module with three planted defects and a rule file with two
-blocking rules and one advisory ([docs/demo](docs/demo)). With an OpenRouter key:
+The repository has a small payments module with three planted defects and a rule file with three
+rules, two of which name the damage they do ([docs/demo](docs/demo)). With an OpenRouter key:
 
 ```sh
 git clone https://github.com/klauslochmann/errwise && cd errwise
@@ -155,10 +168,11 @@ errwise review repo --repo . --include 'docs/demo/payments/**' \
   --provider openrouter --model deepseek/deepseek-v4.1-flash
 ```
 
-It finds the swallowed charge failure and the ledger that is truncated in place (both blocking, exit
-`1`) and the unreadable limits file that silently becomes `{}` (advisory). Each finding has been
-through a refutation attempt; `.errwise/review.md` shows why it stands. On our run this took 14
-seconds and cost $0.004. Cost grows with the code, the model and the number of runs: the [thegan
+It finds the swallowed charge failure and the ledger that is truncated in place, both blocking by
+their rules' damage category, and the unreadable limits file that silently becomes `{}`, which the
+damage pass classifies as `silent_failure`, so it blocks too (exit `1`). Each finding has been
+through a refutation attempt and a damage classification; `.errwise/review.md` shows why it stands.
+On our run this cost under a cent. Cost grows with the code, the model and the number of runs: the [thegan
 case study](#a-first-case-study-thegan) (22,800 lines, `amazon/ergo-1.0`, every finding refuted)
 cost $8.61.
 
@@ -197,9 +211,9 @@ must be the checked-out commit, and the reviewed files must have no uncommitted 
 the run stops with exit `2`.
 
 Exit codes: `0` no blocking finding, `1` at least one, `2` a technical failure (an error, a run that
-failed, or a refutation that returned no verdict). A failed review is never reported as a clean pass.
-A run without `--rules` blocks on every finding that survives agreement and refutation, and warns on
-stderr; with `--default-disposition advisory` it blocks on none.
+failed, a refutation that returned no verdict, or a damage classification that returned no category).
+A failed review is never reported as a clean pass. A run without `--rules` blocks on every finding
+that survives agreement and refutation and does real damage.
 
 ## How it works
 
@@ -214,7 +228,7 @@ The three commands answer three different questions:
    every call cached. Code then checks the draft: every rule cites the observations it was learned
    from, ids are unique, statements are not empty, a rule whose cited observations were all refuted is
    dropped, refuted observations are kept as `benign_twins` (code that looks like the defect but is
-   not), and a rule resting on a single report may not block. Where the code does not settle a point,
+   not), and a rule resting on a single report may not name a damage category. Where the code does not settle a point,
    the model asks you, and errwise asks about every single-report rule: a practice, or a one-off bug?
    Your answers become the project's guidance, so a dropped rule does not come back. A human reads
    the candidate and accepts it.
@@ -227,9 +241,9 @@ the same one:
 - **likely false positive**: the refutation pass refuted it, or a test from `--verify-with-tests`
   ran the reported path and passed. Listed last in `review.md`, a `note` in
   SARIF.
-- **non-blocking**: reported, but it does not stop the build: its rule is advisory, it missed the
-  run quorum, the refutation was `unsure`, or, with `--baseline-aware`, the baseline already knows
-  it. A `warning` in SARIF.
+- **non-blocking**: reported, but it does not stop the build: it missed the run quorum, the
+  refutation was `unsure`, with `--baseline-aware` the baseline already knows it, or neither its
+  rule nor the damage pass names real damage. A `warning` in SARIF.
 - **blocking**: it stops the build. An `error` in SARIF, and the exit code is `1`.
 
 ### Units
@@ -263,9 +277,8 @@ throwaway container. [The documentation](docs/documentation.md#verification-with
 ## Status
 
 Built: `exploration`, `curate` with batched curation, questions, a terminal dialogue and project
-guidance, `review` with the rule gate (`--default-disposition blocking|advisory`), the run quorum,
-the refutation pass and baselines, the damage classification (`--damage-category`, and `errwise
-damage` for an existing review), reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
+guidance, `review` with the damage gate, the run quorum, the refutation pass and baselines, the
+damage classification (on every review, and `errwise damage` for an existing review), reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
 token and cost totals, SARIF output, the GitHub Action and the gym.
 
 Not built: any measured threshold a rule must meet before it may block. The gym measures, it does

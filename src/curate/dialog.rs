@@ -180,9 +180,9 @@ fn show(
             out,
             "  rule {} ({})\n  \"{}\"",
             rule.id,
-            match rule.default {
-                crate::rules::Disposition::Blocking => "blocking",
-                crate::rules::Disposition::Advisory => "advisory",
+            match &rule.damage {
+                Some(category) => format!("damage: {category}"),
+                None => "no damage category".to_string(),
             },
             rule.statement.trim()
         )?;
@@ -246,7 +246,6 @@ mod tests {
     use super::*;
     use crate::curate::session::{Inputs, QuestionKind, QuestionOption, KIND, VERSION};
     use crate::curate::Unmentioned;
-    use crate::rules::Disposition;
 
     fn observation(key: &str) -> (String, ObservationRef) {
         (
@@ -272,7 +271,8 @@ mod tests {
         ProposedRule {
             id: id.into(),
             statement: format!("Rule {id}."),
-            default: Disposition::Blocking,
+            damage: Some("data_loss".into()),
+            legacy_default: None,
             gym_labels: vec![],
             observation_ids: keys.iter().map(|key| key.to_string()).collect(),
             benign_twins: vec![],
