@@ -3,8 +3,6 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use crate::rules::Disposition;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PatternId {
     EH01,
@@ -97,7 +95,7 @@ pub struct Finding {
     ///
     /// The model picks the id from the file. It is not a priority and not a
     /// severity: it names which rule the finding is an instance of, and that
-    /// rule's own disposition is what decides whether the finding blocks.
+    /// rule's damage category is what can make the finding block.
     ///
     /// Always serialized, as `null` when there is none: the submission schema is
     /// sent to the model as a strict tool contract, which requires every
@@ -171,11 +169,12 @@ pub struct Refutation {
     pub usage: Option<serde_json::Value>,
 }
 
-/// The damage a finding does in normal use, as `--damage-category` classified
+/// The damage a finding does in normal use, as the damage pass classified
 /// it: one of a few fixed categories, with the trigger and the consequence the
 /// classification named.
 ///
-/// It is recorded and reported; it does not change the gate. The quotes in
+/// A damaging category makes a finding that is still believed block (see
+/// [`ScoredFinding::blocks`]); `none`, `unsure` and `error` do not. The quotes in
 /// `evidence` are recorded as given and not checked against the source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Damage {
@@ -205,10 +204,22 @@ impl Damage {
         "silent_failure",
     ];
 
-    /// Whether the category names real damage.
+    /// The categories that name no damage: nothing happens, the call could
+    /// not decide, or the call failed.
+    pub const HARMLESS: [&'static str; 3] = ["none", "unsure", "error"];
+
+    /// Whether the category names real damage: a built-in one of
+    /// [`Self::DAMAGING`], or one a rule file added. The damage pass only
+    /// accepts a category its schema offers, so anything not harmless is
+    /// damage.
     pub fn damaging(&self) -> bool {
-        Self::DAMAGING.contains(&self.category.as_str())
+        is_damaging(&self.category)
     }
+}
+
+/// Whether a damage category names real damage. See [`Damage::damaging`].
+pub fn is_damaging(category: &str) -> bool {
+    !category.trim().is_empty() && !Damage::HARMLESS.contains(&category)
 }
 
 /// The outcome of `--verify-with-tests` on one finding: the model wrote a test
@@ -275,42 +286,30 @@ impl Refutation {
     }
 }
 
-/// The gate decision of one finding, when the run applied a rule file.
+/// The rule side of the gate decision, when the run applied a rule file.
 ///
-/// One thing decides it: the rule's own disposition, authored in the file.
-/// Otherwise the run's default disposition decides, and that is blocking unless
-/// the run asked for `--default-disposition advisory`: by default a rule moves
-/// a finding to advisory only by saying so, and a finding the rules did not
-/// route, or one from a run with no rule file at all, blocks too.
+/// A rule does not say "blocking" or "advisory". It names the damage its
+/// findings do, and a finding blocks when that damage is real — or when the
+/// damage pass finds real damage of its own. A rule can only raise a finding to
+/// blocking; it can never lower one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
-    /// The rule the finding was routed to. `None` when it named none, or named
-    /// one the file does not contain — and the run's default decides either way.
+    /// The rule the finding was routed to. `None` when it named none, named one
+    /// the file does not contain, or sits outside the file's `applies_to`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    pub disposition: Disposition,
+    /// The damage category the rule names: one of [`Damage::DAMAGING`] or of
+    /// the rule file's own. `None` when the finding was not routed, or its
+    /// rule names no category: the damage pass alone then decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<String>,
 }
 
 impl Gate {
-    /// Whether this finding stops the gate. The rule's disposition is the only
-    /// thing that can open it: a finding blocks unless a rule pulls it to
-    /// advisory.
+    /// Whether the rule alone makes the finding blocking. The rule file was
+    /// checked when it was loaded, so any category it names is damage.
     pub fn blocks(&self) -> bool {
-        self.disposition == Disposition::Blocking
-    }
-
-    /// The gate of a finding from a run without a rule file. `None` under the
-    /// blocking default, which is what a finding without a gate already means,
-    /// so such a run's report is the same as before the default existed; an
-    /// advisory gate with no rule under the advisory default.
-    pub fn without_rules(default: Disposition) -> Option<Gate> {
-        match default {
-            Disposition::Blocking => None,
-            Disposition::Advisory => Some(Gate {
-                rule_id: None,
-                disposition: Disposition::Advisory,
-            }),
-        }
+        self.damage.is_some()
     }
 }
 
@@ -326,8 +325,9 @@ impl Gate {
 pub enum Category {
     /// The counter-check refuted it: probably not a defect.
     LikelyFalsePositive,
-    /// Reported, but not worth a gate: the counter-check could not settle it, a
-    /// rule put it below blocking, or the run had no rules at all.
+    /// Reported, but not worth a gate: the counter-check could not settle it,
+    /// the baseline already knows it, too few runs agreed, or neither its rule
+    /// nor the damage pass named real damage.
     NonBlocking,
     /// It stops the gate.
     Blocking,
@@ -356,8 +356,8 @@ pub struct ScoredFinding {
     /// The rule the finding claimed, when the run applied a rule file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// The gate decision, when the run applied a rule file. `None` means the run
-    /// had no rules, so nothing it found can block.
+    /// The rule side of the gate, when the run applied a rule file. `None` means
+    /// the run had no rules, and the damage pass alone decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
     pub message: String,
@@ -372,7 +372,9 @@ pub struct ScoredFinding {
     /// Set only when `--verify-with-tests` ran on this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
-    /// Set only when `--damage-category` ran on this finding.
+    /// The damage the finding does in normal use. Every review classifies the
+    /// findings that are still candidates to block; `None` for a finding that
+    /// was already out, or a report written before the pass existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage: Option<Damage>,
 }
@@ -401,17 +403,14 @@ impl ScoredFinding {
         }
     }
 
-    /// Whether this single finding blocks. The default is blocking, and a rule
-    /// moves a finding to advisory only by saying so: a finding from a run with
-    /// no rule file, or one no rule claimed, blocks too. A finding below its
-    /// agreement quorum does not block either.
-    /// `baseline_aware` keeps a finding the baseline already knows from
-    /// blocking.
+    /// Whether this finding is still a candidate to block once every check
+    /// that is not about damage has had its say. Damage is then what decides
+    /// ([`Self::blocks`]); the damage pass classifies exactly these findings.
     ///
-    /// The counter-check can only ever *remove* a block, and it removes two:
-    /// `refuted` says the defect is not there, `unsure` says nobody could settle
-    /// it. Only a verdict of `stands` leaves the question to the rules.
-    pub fn blocks(&self, baseline_aware: bool) -> bool {
+    /// A finding drops out when a test could not reproduce it, the
+    /// counter-check refuted it or could not settle it, too few runs agreed on
+    /// it, or — with `baseline_aware` — the baseline already knows it.
+    pub fn may_block(&self, baseline_aware: bool) -> bool {
         if baseline_aware
             && !matches!(
                 self.baseline_status,
@@ -434,42 +433,47 @@ impl ScoredFinding {
         {
             return false;
         }
-        if !self.agreement.as_ref().is_none_or(|a| a.quorum) {
-            return false;
-        }
-        match &self.gate {
-            // The run applies a rule file, so the rule's disposition decides:
-            // blocking unless the rule says advisory.
-            Some(gate) => gate.blocks(),
-            // No rule file and the blocking default: nothing has pulled the
-            // finding to advisory, so it blocks. (Under the advisory default a
-            // run without rules gives every finding an advisory gate.)
-            None => true,
-        }
+        self.agreement.as_ref().is_none_or(|a| a.quorum)
     }
 
-    /// Which of the three categories this finding falls in.
+    /// Whether the rule the finding names, or the damage pass, says the finding
+    /// does real damage. `none`, `unsure` and `error` are not damage.
+    pub fn damaging(&self) -> bool {
+        self.gate.as_ref().is_some_and(Gate::blocks)
+            || self.damage.as_ref().is_some_and(Damage::damaging)
+    }
+
+    /// Whether this single finding blocks: it is still a candidate
+    /// ([`Self::may_block`]) and its rule or the damage pass names real damage.
+    pub fn blocks(&self, baseline_aware: bool) -> bool {
+        self.may_block(baseline_aware) && self.damaging()
+    }
+
+    /// Which of the three categories this finding falls in. In order:
     ///
-    /// The counter-check comes first, because it is the only pass that makes a
-    /// claim about the code rather than about the rules: a refuted finding is
-    /// probably not a defect whatever the rules said, and an undecided one is a
-    /// finding nobody could settle. Only `stands` leaves the question to the
-    /// gate — which is [`Self::blocks`], so the two can never disagree.
+    /// 1. a test could not reproduce it: likely false positive;
+    /// 2. the counter-check refuted it: likely false positive;
+    /// 3. the counter-check could not settle it, the baseline knows it
+    ///    (`baseline_aware`), or too few runs agreed: non-blocking;
+    /// 4. its rule names a damage category: blocking;
+    /// 5. the damage pass found real damage: blocking;
+    /// 6. otherwise: non-blocking.
+    ///
+    /// Blocking is exactly [`Self::blocks`], so the report and the exit code
+    /// can never disagree.
     pub fn category(&self, baseline_aware: bool) -> Category {
-        // A test that ran the reported path and passed is evidence from the
-        // code itself, so it counts like a refutation.
         if self
             .verification
             .as_ref()
             .is_some_and(Verification::not_reproduced)
+            || self.refutation.as_ref().is_some_and(Refutation::refuted)
         {
             return Category::LikelyFalsePositive;
         }
-        match self.refutation.as_ref().map(|r| r.verdict.as_str()) {
-            Some("refuted") => Category::LikelyFalsePositive,
-            Some("unsure") => Category::NonBlocking,
-            _ if self.blocks(baseline_aware) => Category::Blocking,
-            _ => Category::NonBlocking,
+        if self.blocks(baseline_aware) {
+            Category::Blocking
+        } else {
+            Category::NonBlocking
         }
     }
 }
@@ -616,36 +620,101 @@ mod tests {
         .unwrap()
     }
 
-    /// A finding nothing routed: no rule file, so nothing pulled it to advisory.
-    /// Blocking is the default, and the record still carries no words a verdict
-    /// would be read from.
+    fn damage(category: &str) -> Damage {
+        Damage {
+            category: category.into(),
+            trigger: String::new(),
+            consequence: String::new(),
+            reason: String::new(),
+            evidence: Vec::new(),
+            model: "m".into(),
+            prompt_sha256: "p".into(),
+            schema_sha256: "s".into(),
+            usage: None,
+        }
+    }
+
+    /// A finding nothing routed and nothing classified: no damage named, so it
+    /// does not block. The record still carries no words a verdict would be
+    /// read from.
     #[test]
-    fn an_unscored_finding_blocks_by_default_and_carries_no_verdict() {
+    fn an_unscored_finding_does_not_block_and_carries_no_verdict() {
         let report = ScoredReport::unscored(&[finding()]);
         let scored = &report.findings[0];
-        // No rule routes it, and nothing pulls it to advisory: it blocks.
         assert!(scored.gate.is_none());
-        assert!(scored.blocks(false));
-        assert_eq!(scored.category(false), Category::Blocking);
-        // And the record is free of the words a verdict would be read from.
+        assert!(scored.may_block(false));
+        assert!(!scored.blocks(false));
+        assert_eq!(scored.category(false), Category::NonBlocking);
         let json = serde_json::to_string(scored).unwrap();
         for banned in ["priority", "matched_rule", "reason", "anchor", "facts"] {
             assert!(!json.contains(banned), "{banned} leaked into {json}");
         }
-        // What was reported rides along untouched.
         assert_eq!(scored.message, "commit failure is swallowed");
         assert_eq!(scored.evidence.len(), 1);
     }
 
-    /// A finding routed to a blocking rule: the default case, and the three
-    /// things the counter-check can do to it.
+    /// A finding routed to a rule that names `data_loss`.
     fn blocking_finding() -> ScoredFinding {
         let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
         scored.gate = Some(Gate {
             rule_id: Some("er-r01".into()),
-            disposition: Disposition::Blocking,
+            damage: Some("data_loss".into()),
         });
         scored
+    }
+
+    #[test]
+    fn the_damage_pass_alone_can_make_a_finding_block() {
+        for category in Damage::DAMAGING {
+            let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
+            scored.damage = Some(damage(category));
+            assert!(scored.blocks(false), "{category}");
+            assert_eq!(scored.category(false), Category::Blocking);
+        }
+        for category in ["none", "unsure", "error"] {
+            let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
+            scored.damage = Some(damage(category));
+            assert!(!scored.blocks(false), "{category}");
+            assert_eq!(scored.category(false), Category::NonBlocking);
+        }
+    }
+
+    /// A rule only raises: its category blocks even when the damage pass says
+    /// `none`, and a rule that names no category leaves it to the damage pass.
+    #[test]
+    fn a_rule_category_raises_and_never_lowers() {
+        let mut ruled = blocking_finding();
+        ruled.damage = Some(damage("none"));
+        assert!(ruled.blocks(false));
+
+        let mut open = blocking_finding();
+        open.gate.as_mut().unwrap().damage = None;
+        assert!(!open.blocks(false));
+        open.damage = Some(damage("hang"));
+        assert!(open.blocks(false));
+    }
+
+    #[test]
+    fn a_finding_the_baseline_knows_is_non_blocking_in_the_report_too() {
+        let mut known = blocking_finding();
+        known.baseline_status = BaselineStatus::Known;
+        assert!(known.blocks(false));
+        assert!(!known.blocks(true));
+        assert_eq!(known.category(true), Category::NonBlocking);
+    }
+
+    #[test]
+    fn a_finding_below_its_quorum_does_not_block() {
+        let mut lonely = blocking_finding();
+        lonely.agreement = Some(Agreement {
+            runs_seen: 1,
+            runs_total: 3,
+            required: 2,
+            quorum: false,
+            advisory: true,
+        });
+        assert!(!lonely.may_block(false));
+        assert_eq!(lonely.category(false), Category::NonBlocking);
     }
 
     fn refutation(verdict: &str) -> Refutation {
@@ -685,16 +754,10 @@ mod tests {
         assert_eq!(unsure.category(false), Category::NonBlocking);
         assert!(!unsure.blocks(false));
 
-        // A rule that pulls the finding to advisory: non-blocking.
-        let mut advisory = blocking_finding();
-        advisory.gate.as_mut().unwrap().disposition = Disposition::Advisory;
-        assert_eq!(advisory.category(false), Category::NonBlocking);
-
-        // A run with no rule file: nothing pulled it to advisory, so it blocks.
-        let mut no_rules = blocking_finding();
-        no_rules.gate = None;
-        assert_eq!(no_rules.category(false), Category::Blocking);
-        assert!(no_rules.blocks(false));
+        // Neither the rule nor the damage pass names damage: non-blocking.
+        let mut harmless = blocking_finding();
+        harmless.gate.as_mut().unwrap().damage = None;
+        assert_eq!(harmless.category(false), Category::NonBlocking);
     }
 
     fn verification(verdict: &str) -> Verification {
@@ -734,9 +797,9 @@ mod tests {
             assert!(other.blocks(false), "{verdict}");
         }
 
-        // A reproduction never adds a block the gate did not give.
+        // A reproduction never adds a block the damage did not give.
         let mut advisory = blocking_finding();
-        advisory.gate.as_mut().unwrap().disposition = Disposition::Advisory;
+        advisory.gate.as_mut().unwrap().damage = None;
         advisory.verification = Some(verification("reproduced"));
         assert_eq!(advisory.category(false), Category::NonBlocking);
         assert!(!advisory.blocks(false));

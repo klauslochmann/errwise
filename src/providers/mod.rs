@@ -523,7 +523,7 @@ pub fn tool_parameters_for(schema_text: &str) -> Result<Value> {
 
 /// Strip the documentation-only keys from an embedded JSON schema so it can be
 /// used as the `parameters` object of a tool definition.
-fn schema_parameters(schema_text: &str) -> Result<Value> {
+pub(crate) fn schema_parameters(schema_text: &str) -> Result<Value> {
     let mut schema: Value = serde_json::from_str(schema_text)?;
     if let Some(object) = schema.as_object_mut() {
         object.remove("$schema");
@@ -662,7 +662,7 @@ pub fn refutation_contract() -> Result<ToolContract> {
     })
 }
 
-/// The contract of `--damage-category`: one damage category per finding.
+/// The contract of the damage pass: one damage category per finding.
 pub fn damage_contract() -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: DAMAGE_SYSTEM_PROMPT,

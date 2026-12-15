@@ -467,10 +467,9 @@ impl<'a> MultiReviewer<'a> {
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
-        // The rules gate the union from the rule every run named for the
-        // finding: it is advisory only when all of them named an advisory rule.
-        // One run that names a blocking rule, or none, keeps it blocking, so a
-        // single run's choice of rule cannot open the gate.
+        // The rules route the union from the rule every run named for the
+        // finding. A rule can only raise, so one run naming a rule with a
+        // damage category is enough to make it block.
         if let Some(rules) = &options.review.rules {
             for finding in &mut report.findings {
                 let claims: Vec<Option<&str>> = match rule_claims.get(&finding.fingerprint) {
@@ -480,11 +479,6 @@ impl<'a> MultiReviewer<'a> {
                     _ => vec![finding.rule_id.as_deref()],
                 };
                 finding.gate = Some(rules.gate_for_claims(&claims, &finding.path));
-            }
-        } else {
-            for finding in &mut report.findings {
-                finding.gate =
-                    crate::model::Gate::without_rules(options.review.default_disposition);
             }
         }
         if gate_enabled {
@@ -528,7 +522,6 @@ impl<'a> MultiReviewer<'a> {
             workspace.root(),
             &files,
             &revision,
-            options.review.baseline_aware,
             self.damage_provider.unwrap_or(self.provider),
             &output,
         )
@@ -665,6 +658,7 @@ impl<'a> MultiReviewer<'a> {
             baseline_diff.as_ref(),
             &run_runs,
             options.review.artefacts,
+            options.review.baseline_aware,
         )?;
         write_json(
             &output.join("runs.json"),
@@ -1363,12 +1357,9 @@ fn annotate_agreement(
             runs_total,
             required,
             quorum,
-            // No gate means a run without rules under the blocking default,
-            // where every finding blocks; missing the quorum is then what
-            // keeps it from blocking, and the reader has to be told.
-            advisory: finding.gate.as_ref().is_none_or(|gate| gate.blocks())
-                && baseline_blocks
-                && !quorum,
+            // Missing the quorum keeps the finding from blocking whatever its
+            // damage, and the reader has to be told.
+            advisory: baseline_blocks && !quorum,
         });
     }
 }
@@ -1624,6 +1615,7 @@ fn write_union_artifacts(
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     artefacts: crate::review::ArtefactMode,
+    baseline_aware: bool,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
     write_json(&output.join("findings.union.json"), union)?;
@@ -1654,14 +1646,17 @@ fn write_union_artifacts(
     std::fs::write(
         output.join("review.md"),
         crate::report::with_usage(
-            crate::report::render_markdown(report, baseline_diff),
+            crate::report::render_markdown(report, baseline_diff, baseline_aware),
             &run.usage_total,
         ),
     )?;
     if artefacts.writes_sarif() {
         write_json(
             &output.join("results.sarif"),
-            &crate::report::sarif_with_usage(crate::report::render_sarif(report), &run.usage_total),
+            &crate::report::sarif_with_usage(
+                crate::report::render_sarif(report, baseline_aware),
+                &run.usage_total,
+            ),
         )?;
     }
     Ok(())
@@ -2422,7 +2417,6 @@ mod tests {
                 output_dir: output.to_path_buf(),
                 artefacts: crate::review::ArtefactMode::default(),
                 rules: Some(blocking_rules()),
-                default_disposition: crate::rules::Disposition::Blocking,
                 baseline_path: None,
                 include: vec!["**".into()],
                 exclude: crate::review::default_excludes(),
@@ -3628,7 +3622,7 @@ mod tests {
     fn blocking_gate() -> crate::model::Gate {
         crate::model::Gate {
             rule_id: Some("er-r01".into()),
-            disposition: crate::rules::Disposition::Blocking,
+            damage: Some("silent_failure".into()),
         }
     }
 
@@ -3701,17 +3695,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_run_naming_a_blocking_rule_keeps_the_finding_blocking() {
+    async fn one_run_naming_a_rule_with_a_damage_category_makes_the_finding_block() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
-        // R2 advisory: a run that names it alone could open the gate.
+        // R2 without a category: a finding only R2 claims is left to the
+        // damage pass, which this run does not use.
         let fixture = std::fs::read_to_string(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/rules/error-handling.yaml"),
         )
         .unwrap();
         let (head, tail) = fixture.split_once("- id: R2").unwrap();
-        let tail = tail.replacen("default: blocking", "default: advisory", 1);
+        let tail = tail.replacen("    damage: silent_failure\n", "", 1);
         let rules_path = output.path().join("rules.yaml");
         std::fs::write(&rules_path, format!("{head}- id: R2{tail}")).unwrap();
         let rules =
@@ -3747,26 +3742,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_rules_the_default_disposition_decides_the_gate() {
+    async fn without_rules_and_without_damage_nothing_blocks() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         let finding = payload(17, 19, "commit failure is swallowed");
-        for (default, blocks) in [
-            (crate::rules::Disposition::Blocking, true),
-            (crate::rules::Disposition::Advisory, false),
-        ] {
-            let provider = ScriptedProvider::new(vec![finding.clone(), finding.clone()], vec![]);
-            let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
-            options.review.rules = None;
-            options.review.default_disposition = default;
-            let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
-            assert_eq!(outcome.report.findings.len(), 1);
-            let finding = &outcome.report.findings[0];
-            // The blocking default leaves the gate unset, as before the switch.
-            assert_eq!(finding.gate.is_none(), blocks, "{default:?}");
-            assert_eq!(outcome.report.blocks(false), blocks, "{default:?}");
-            assert_eq!(outcome.run.blocking, blocks, "{default:?}");
-        }
+        let provider = ScriptedProvider::new(vec![finding.clone(), finding.clone()], vec![]);
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        options.review.rules = None;
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.report.findings.len(), 1);
+        assert!(outcome.report.findings[0].gate.is_none());
+        assert!(!outcome.report.blocks(false));
+        assert!(!outcome.run.blocking);
     }
 
     #[test]
@@ -3861,7 +3848,7 @@ mod tests {
         // an error.
         let markdown = std::fs::read_to_string(output.path().join("review.md")).unwrap();
         assert!(markdown.contains("did not reach the run quorum"));
-        assert!(markdown.contains("advisory, not blocking"));
+        assert!(markdown.contains("no quorum · **not blocking**"));
         let sarif: Value = serde_json::from_str(
             &std::fs::read_to_string(output.path().join("results.sarif")).unwrap(),
         )

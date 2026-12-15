@@ -6,10 +6,9 @@ applies_to:
 rules:
 - id: swallowed-failure
   statement: A failed operation must not be swallowed or reported as success.
-  default: blocking
+  damage: silent_failure
 - id: partial-write
   statement: A file that holds state must be replaced atomically, never truncated in place.
-  default: blocking
+  damage: data_loss
 - id: silent-default
   statement: An unreadable or invalid input must not silently turn into a default value.
-  default: advisory

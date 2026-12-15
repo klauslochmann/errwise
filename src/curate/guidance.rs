@@ -7,8 +7,8 @@
 //!
 //! - the final call is told every entry, so it does not propose again what the
 //!   user dropped, under any id, and does not ask what is settled;
-//! - an entry about a rule id with a fixed effect (`drop`, `blocking`,
-//!   `advisory`) is applied to a proposal with that id, as a session decision
+//! - an entry about a rule id with a fixed effect (`drop`, `keep_damage`,
+//!   `no_damage`) is applied to a proposal with that id, as a session decision
 //!   is; a decision in the current session comes later and so wins;
 //! - a question the guidance already answers, or a single-report rule it
 //!   already decided, is not asked again.
@@ -170,8 +170,8 @@ impl Guidance {
             };
             let effect = match entry.effect {
                 Effect::Drop => " (dropped)",
-                Effect::Blocking => " (blocking)",
-                Effect::Advisory => " (advisory)",
+                Effect::KeepDamage => " (keeps its damage category)",
+                Effect::NoDamage => " (no damage category)",
                 Effect::Accept | Effect::Revise => "",
             };
             out.push_str(&format!(
@@ -195,7 +195,6 @@ pub fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Disposition;
 
     fn decision(rule: Option<&str>, question: &str, answer: &str, effect: Effect) -> Decision {
         Decision {
@@ -211,7 +210,8 @@ mod tests {
         ProposedRule {
             id: id.into(),
             statement: format!("Rule {id}."),
-            default: Disposition::Blocking,
+            damage: Some("data_loss".into()),
+            legacy_default: None,
             gym_labels: vec![],
             observation_ids: vec!["f/1".into()],
             benign_twins: vec![],
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(Guidance::load(&path).unwrap(), Guidance::default());
         let mut guidance = Guidance::default();
         guidance.add(
-            &[decision(Some("r1"), "q?", "a", Effect::Advisory)],
+            &[decision(Some("r1"), "q?", "a", Effect::NoDamage)],
             &[],
             "2026-12-11",
         );

@@ -13,7 +13,13 @@ not one:
 - configuration, a feature flag, or a compile-time condition disables the path,
 - the language or framework makes the failure impossible: a `defer`/RAII
   cleanup, a checked exception that cannot be ignored, a middleware that
-  catches and reports, an `?` that propagates.
+  catches and reports, an `?` that propagates,
+- the behaviour is intended and documented: the project's manual, man page or
+  documentation, or a comment at the site, says that it happens — an existing
+  file is overwritten, a counter wraps or resets, an operation continues on a
+  best-effort basis after a warning. Quote the line that says so. A comment
+  that only describes what the code does, without saying it is meant to, does
+  not count.
 
 Read the surrounding code and the callers before you decide. A finding is not
 refuted by opinion, by style, by the existence of tests, or by saying the first

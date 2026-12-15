@@ -243,7 +243,6 @@ impl KernelOptions {
             phase: PromptPhase::Exploration,
             artefacts: ArtefactMode::Diagnosis,
             rules: None,
-            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             baseline_aware: false,
         }
@@ -269,10 +268,6 @@ pub struct ReviewOptions {
     /// The rule file this run applies, when the caller gave one. `None` means
     /// the run reviews with the built-in prompt alone.
     pub rules: Option<crate::rules::LoadedRules>,
-    /// What a finding gets when no rule decides it: no rule file, no rule
-    /// named, an unknown rule, a file outside `applies_to`, or a rule that
-    /// names no disposition. `Blocking` unless the caller asked otherwise.
-    pub default_disposition: crate::rules::Disposition,
     pub baseline_path: Option<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -295,8 +290,8 @@ pub struct ReviewOptions {
     /// `--verify-with-tests`: a model writes and runs a test per finding.
     /// Off unless the command line asked for it.
     pub verify: VerifyOptions,
-    /// `--damage-category`: classify the damage each believed finding does.
-    /// Off unless the command line asked for it; recorded, never gating.
+    /// The damage pass: classify the damage each believed finding does. On for
+    /// every review; its category decides whether a finding blocks.
     pub damage: DamageOptions,
     /// How a repo-wide run forms its units. `off` keeps the single turn over
     /// every file; `pack` splits by budget; `plan` lets a model group first.
@@ -343,7 +338,7 @@ pub struct RunReport {
     /// The test-writing pass of `--verify-with-tests`, when it ran.
     #[serde(default, skip_serializing_if = "VerificationSummary::is_off")]
     pub verification: VerificationSummary,
-    /// The damage classification of `--damage-category`, when it ran.
+    /// The damage classification, when it ran.
     #[serde(default, skip_serializing_if = "DamageSummary::is_off")]
     pub damage: DamageSummary,
     /// Every model call of the run summed: planner, review, counter-check,
@@ -423,11 +418,6 @@ pub struct RunEnvironment {
     /// to point at the rules that were in force, and at which version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<RulesRecord>,
-    /// What a finding no rule decides gets: `blocking` unless the run asked
-    /// for `--default-disposition advisory`. Left out when blocking, so a
-    /// record of an older run reads as what it was.
-    #[serde(default, skip_serializing_if = "is_blocking")]
-    pub default_disposition: crate::rules::Disposition,
     pub schema_sha256: String,
     /// Endpoint the run actually talked to, whether it was overridden by an
     /// environment variable, and the *names* of the extra headers that were
@@ -452,8 +442,8 @@ pub struct PromptExtensionRecord {
 /// The rule file a run applied, as recorded in `run.json`.
 ///
 /// A build failure has to point at the rules that were in force. The count of
-/// rules that can block is part of it: with blocking the default, every rule
-/// with a `blocking` disposition is one a finding can gate on.
+/// rules that name a damage category is part of it: their findings block
+/// whatever the damage pass says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RulesRecord {
     pub path: String,
@@ -461,10 +451,6 @@ pub struct RulesRecord {
     pub version: u32,
     pub rules: usize,
     pub blocking: usize,
-}
-
-fn is_blocking(disposition: &crate::rules::Disposition) -> bool {
-    *disposition == crate::rules::Disposition::Blocking
 }
 
 fn default_scope_name() -> String {
@@ -1019,7 +1005,7 @@ impl<'a> Reviewer<'a> {
         }
     }
 
-    /// Use a different model for `--damage-category` than for the review.
+    /// Use a different model for the damage pass than for the review.
     pub fn with_damage_provider(mut self, provider: &'a dyn ReviewProvider) -> Self {
         self.damage_provider = Some(provider);
         self
@@ -1829,15 +1815,12 @@ impl<'a> Reviewer<'a> {
         }
 
         let mut report = ScoredReport::unscored(&raw.findings);
-        // A run that applies rules gates by them: every finding gets the gate
-        // decision here, where both the rules and the source are in reach.
+        // A run that applies rules routes every finding here, where both the
+        // rules and the source are in reach: a rule that names a damage
+        // category makes its findings block.
         if let Some(rules) = &options.rules {
             for finding in &mut report.findings {
                 finding.gate = Some(rules.gate_for(finding.rule_id.as_deref(), &finding.path));
-            }
-        } else {
-            for finding in &mut report.findings {
-                finding.gate = crate::model::Gate::without_rules(options.default_disposition);
             }
         }
         let reviewed_files = selected.len();
@@ -1886,7 +1869,6 @@ impl<'a> Reviewer<'a> {
             workspace.root(),
             &readable_paths,
             &revision,
-            options.baseline_aware,
             self.damage_provider.unwrap_or(self.provider),
             &options.output_dir,
         )
@@ -1985,7 +1967,6 @@ impl<'a> Reviewer<'a> {
                 rules: rules.file.rules.len(),
                 blocking: rules.blocking_rules(),
             }),
-            default_disposition: options.default_disposition,
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),
@@ -2662,14 +2643,17 @@ fn write_run_report(
     std::fs::write(
         dir.join("review.md"),
         crate::report::with_usage(
-            crate::report::render_markdown(report, baseline_diff),
+            crate::report::render_markdown(report, baseline_diff, options.baseline_aware),
             &run.usage_total,
         ),
     )?;
     if options.artefacts.writes_sarif() {
         write_json(
             &dir.join("results.sarif"),
-            &crate::report::sarif_with_usage(crate::report::render_sarif(report), &run.usage_total),
+            &crate::report::sarif_with_usage(
+                crate::report::render_sarif(report, options.baseline_aware),
+                &run.usage_total,
+            ),
         )?;
     }
     write_json(&dir.join("run.json"), run)?;
@@ -2733,7 +2717,7 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
             object.insert("refutation_reason".into(), json!(refutation.reason));
         }
     }
-    // Likewise the damage fields: only when `--damage-category` classified it.
+    // Likewise the damage fields: only when the damage pass classified it.
     if let Some(damage) = &finding.damage {
         if let Some(object) = record.as_object_mut() {
             object.insert("damage_category".into(), json!(damage.category));
@@ -2811,7 +2795,7 @@ mod tests {
         .unwrap();
         let mut report = ScoredReport::unscored(&input.findings);
 
-        // Without `--damage-category` the record stays as it was.
+        // Without a damage category the record stays as it was.
         let plain = finding_record(&report.findings[0], json!({}));
         assert!(plain.get("damage_category").is_none());
 
@@ -2866,7 +2850,6 @@ mod tests {
             output_dir: output.to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
-            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),
@@ -3589,7 +3572,6 @@ mod tests {
             output_dir: output.path().to_path_buf(),
             artefacts: ArtefactMode::default(),
             rules: None,
-            default_disposition: crate::rules::Disposition::Blocking,
             baseline_path: None,
             include: vec!["**".into()],
             exclude: default_excludes(),

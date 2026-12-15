@@ -40,6 +40,17 @@ not. If the path is reached only through a programmer error, a broken internal
 invariant, an absurd configuration value or a state the code cannot reach,
 answer none.
 
+The trigger must be reachable at this very point, not only listed in a manual.
+A call that fails only on invalid arguments (EFAULT, EINVAL for an argument the
+code fixes), or a call that the same code just made successfully with the same
+arguments, is not a trigger: reading the system clock, for example, does not
+fail in normal use. Name the errno and say why this call can return it here.
+
+Data is only lost or corrupted if somebody needs it afterwards. A cache, a lock
+record, a time stamp, a temporary file or any other state the program recreates
+on demand is not data: losing or resetting it costs a recomputation, a retry or
+a new password prompt, and that is none.
+
 How to work:
 
 1. Read the reported lines, then follow the failure to where it ends: the

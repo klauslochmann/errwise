@@ -17,7 +17,7 @@
       "required": [
         "id",
         "statement",
-        "default",
+        "damage",
         "gym_labels",
         "idiom_hints",
         "observation_ids",
@@ -26,9 +26,9 @@
       "properties": {
         "id": { "type": "string", "description": "Stable id of the rule. Keep the id of a rule you are only revising." },
         "statement": { "type": "string", "description": "The rule as prose, in the terms of the code." },
-        "default": { "type": "string", "enum": ["blocking", "advisory"], "description": "blocking only if this project would not ship the defect." },
+        "damage": { "type": ["string", "null"], "description": "The damage every instance of the rule does in normal use, when this project would not ship it: its findings then block. One of data_corruption, data_loss, crash, hang, silent_failure, or an id from the current rule file's damage_categories. null to let each finding be judged by its own damage." },
         "gym_labels": { "type": "array", "items": { "type": "string" }, "description": "The old taxonomy labels this rule corresponds to, for measurement." },
-        "idiom_hints": { "type": "array", "items": { "type": "string" }, "description": "Literal strings that occur in the source, not patterns. Required for a blocking rule." },
+        "idiom_hints": { "type": "array", "items": { "type": "string" }, "description": "Literal strings that occur in the source, not patterns. Required for a rule with a damage category." },
         "observation_ids": { "type": "array", "items": { "type": "string" }, "description": "The keys of the observations this rule was learned from. At least one." },
         "benign_twins": { "type": "array", "items": { "$ref": "#/definitions/twin" } }
       }

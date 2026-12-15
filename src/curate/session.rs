@@ -5,8 +5,9 @@
 //! the open questions. The user answers in the file (`answer: b`, or a sentence
 //! of their own) and runs `errwise curate --resume <session>`:
 //!
-//! - an answer that picks an option with a fixed effect (`accept`, `blocking`,
-//!   `advisory`, `drop`) is applied by the harness, with no model call;
+//! - an answer that picks an option with a fixed effect (`accept`,
+//!   `keep_damage`, `no_damage`, `drop`) is applied by the harness, with no
+//!   model call;
 //! - an answer in the user's own words, or an option whose effect is `revise`,
 //!   reruns the final curation call with every decision in its prompt. The
 //!   batch calls before it are cached, so only that call is paid again.
@@ -26,7 +27,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{standing_reports, ApplyOptions, ObservationRef, ProposedRule, Unmentioned};
-use crate::rules::Disposition;
 
 pub const KIND: &str = "errwise-curation-session";
 pub const VERSION: u32 = 1;
@@ -41,7 +41,8 @@ settle a point — whether a pattern is intended, whether this project would shi
 far a rule reaches, or which of two conflicting observations is right — ask in `questions` \
 instead of guessing. Ask at most 8, only what matters for the rules, each about one submitted \
 rule (`rule_id`) or about none, with two to four options. Give every option the effect it has on \
-the rule: `accept` keeps it as submitted, `blocking` or `advisory` sets its disposition, `drop` \
+the rule: `accept` keeps it as submitted, `keep_damage` keeps its damage category so its findings \
+block, `no_damage` removes the category so each finding is judged by its own damage, `drop` \
 removes it, `revise` has it rewritten with the answer. A question about no single rule can only \
 be acted on by rewriting, so its options are `accept` (leave the rules as they are) or `revise`. \
 Never ask what the decisions of the user already settle.\n";
@@ -55,8 +56,14 @@ Questions: nobody answers questions in this run. Submit `questions` as an empty 
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     Accept,
-    Blocking,
-    Advisory,
+    /// Keep the rule's damage category, even on a single report: its findings
+    /// block. `blocking` in sessions written before errwise 0.9.
+    #[serde(alias = "blocking")]
+    KeepDamage,
+    /// Remove the rule's damage category: each finding is judged by its own
+    /// damage. `advisory` in sessions written before errwise 0.9.
+    #[serde(alias = "advisory")]
+    NoDamage,
     Drop,
     Revise,
 }
@@ -230,9 +237,9 @@ impl Session {
 
 /// Apply the decisions with a fixed effect to the proposals.
 ///
-/// A dropped rule is removed, and retired if the rule file had it; a rule the
-/// user made blocking stays blocking even on a single report. Decisions are
-/// applied in order, so a later answer about the same rule wins.
+/// A dropped rule is removed, and retired if the rule file had it; a rule whose
+/// damage category the user kept keeps it even on a single report. Only the
+/// last answer about a rule counts.
 pub fn apply_decisions(
     mut proposals: Vec<ProposedRule>,
     decisions: &[Decision],
@@ -242,29 +249,24 @@ pub fn apply_decisions(
         unmentioned,
         ..ApplyOptions::default()
     };
+    let mut last: BTreeMap<&str, Effect> = BTreeMap::new();
     for decision in decisions {
-        let Some(rule_id) = &decision.rule_id else {
-            continue;
-        };
-        match decision.effect {
+        if let Some(rule_id) = &decision.rule_id {
+            last.insert(rule_id.as_str(), decision.effect);
+        }
+    }
+    for (rule_id, effect) in last {
+        match effect {
             Effect::Drop => {
-                proposals.retain(|rule| &rule.id != rule_id);
-                options.confirmed_blocking.remove(rule_id);
-                options.retire.insert(rule_id.clone());
+                proposals.retain(|rule| rule.id != rule_id);
+                options.retire.insert(rule_id.to_string());
             }
-            Effect::Blocking | Effect::Advisory => {
-                let blocking = decision.effect == Effect::Blocking;
-                if let Some(rule) = proposals.iter_mut().find(|rule| &rule.id == rule_id) {
-                    rule.default = if blocking {
-                        Disposition::Blocking
-                    } else {
-                        Disposition::Advisory
-                    };
-                }
-                if blocking {
-                    options.confirmed_blocking.insert(rule_id.clone());
-                } else {
-                    options.confirmed_blocking.remove(rule_id);
+            Effect::KeepDamage => {
+                options.confirmed_blocking.insert(rule_id.to_string());
+            }
+            Effect::NoDamage => {
+                if let Some(rule) = proposals.iter_mut().find(|rule| rule.id == rule_id) {
+                    rule.damage = None;
                 }
             }
             Effect::Accept | Effect::Revise => {}
@@ -415,23 +417,31 @@ pub fn questions_for(
                  one-off bug?",
                 rule.id
             ),
-            options: vec![
-                QuestionOption {
-                    key: "a".into(),
-                    label: "a practice, keep it as an advisory rule".into(),
-                    effect: Effect::Advisory,
-                },
-                QuestionOption {
-                    key: "b".into(),
-                    label: "a practice this project would not ship against: blocking".into(),
-                    effect: Effect::Blocking,
-                },
-                QuestionOption {
-                    key: "c".into(),
-                    label: "a one-off bug, drop the rule".into(),
-                    effect: Effect::Drop,
-                },
-            ],
+            options: {
+                let mut options = vec![(
+                    "a practice; judge each finding by its own damage".to_string(),
+                    Effect::NoDamage,
+                )];
+                if let Some(category) = &rule.damage {
+                    options.push((
+                        format!(
+                            "a practice this project would not ship against: keep \
+                             `{category}`, so its findings block"
+                        ),
+                        Effect::KeepDamage,
+                    ));
+                }
+                options.push(("a one-off bug, drop the rule".to_string(), Effect::Drop));
+                options
+                    .into_iter()
+                    .zip(["a", "b", "c"])
+                    .map(|((label, effect), key)| QuestionOption {
+                        key: key.into(),
+                        label,
+                        effect,
+                    })
+                    .collect()
+            },
             answer: None,
         });
         number += 1;
@@ -443,11 +453,12 @@ pub fn questions_for(
 mod tests {
     use super::*;
 
-    fn rule(id: &str, keys: &[&str], default: Disposition) -> ProposedRule {
+    fn rule(id: &str, keys: &[&str], damage: Option<&str>) -> ProposedRule {
         ProposedRule {
             id: id.into(),
             statement: "A statement.".into(),
-            default,
+            damage: damage.map(str::to_string),
+            legacy_default: None,
             gym_labels: vec![],
             observation_ids: keys.iter().map(|key| key.to_string()).collect(),
             benign_twins: vec![],
@@ -489,8 +500,8 @@ mod tests {
     #[test]
     fn a_rule_on_a_single_report_gets_a_question_and_a_backed_one_does_not() {
         let proposals = vec![
-            rule("single", &["f/1"], Disposition::Blocking),
-            rule("backed", &["f/2", "f/3"], Disposition::Blocking),
+            rule("single", &["f/1"], Some("hang")),
+            rule("backed", &["f/2", "f/3"], Some("hang")),
         ];
         let (questions, warnings) = questions_for(
             vec![],
@@ -508,7 +519,7 @@ mod tests {
 
     #[test]
     fn malformed_model_questions_are_left_out_with_a_warning() {
-        let proposals = vec![rule("backed", &["f/1", "f/2"], Disposition::Blocking)];
+        let proposals = vec![rule("backed", &["f/1", "f/2"], Some("hang"))];
         let good = ProposedQuestion {
             rule_id: Some("backed".into()),
             kind: QuestionKind::Intent,
@@ -545,7 +556,7 @@ mod tests {
             options: vec![
                 option("yes", Effect::Accept),
                 option("no, drop the test rules", Effect::Drop),
-                option("only as advisory", Effect::Advisory),
+                option("only without a category", Effect::NoDamage),
             ],
         };
         let (questions, _) = questions_for(vec![question], &[], &BTreeMap::new(), &[], 1);
@@ -614,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn decisions_drop_and_set_disposition_and_the_last_one_wins() {
+    fn decisions_drop_and_set_the_damage_and_the_last_one_wins() {
         let decision = |rule: &str, effect: Effect| Decision {
             question_id: "q".into(),
             rule_id: Some(rule.into()),
@@ -623,24 +634,28 @@ mod tests {
             effect,
         };
         let proposals = vec![
-            rule("gone", &["f/1"], Disposition::Blocking),
-            rule("hard", &["f/2"], Disposition::Advisory),
-            rule("soft", &["f/3"], Disposition::Blocking),
+            rule("gone", &["f/1"], Some("hang")),
+            rule("hard", &["f/2"], Some("crash")),
+            rule("soft", &["f/3"], Some("hang")),
         ];
         let (proposals, options) = apply_decisions(
             proposals,
             &[
                 decision("gone", Effect::Drop),
-                decision("hard", Effect::Advisory),
-                decision("hard", Effect::Blocking),
-                decision("soft", Effect::Advisory),
+                decision("hard", Effect::NoDamage),
+                decision("hard", Effect::KeepDamage),
+                decision("soft", Effect::NoDamage),
             ],
             Unmentioned::Keep,
         );
         let ids: Vec<&str> = proposals.iter().map(|rule| rule.id.as_str()).collect();
         assert_eq!(ids, vec!["hard", "soft"]);
-        assert_eq!(proposals[0].default, Disposition::Blocking);
-        assert_eq!(proposals[1].default, Disposition::Advisory);
+        // Only the last answer counts: `hard` keeps its category…
+        assert_eq!(proposals[0].damage.as_deref(), Some("crash"));
+        assert!(options.confirmed_blocking.contains("hard"));
+        // …and `soft` loses its own.
+        assert_eq!(proposals[1].damage, None);
+        assert!(!options.confirmed_blocking.contains("soft"));
         assert!(options.confirmed_blocking.contains("hard"));
         assert!(options.retire.contains("gone"));
         assert_eq!(options.unmentioned, Unmentioned::Keep);

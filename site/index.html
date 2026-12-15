@@ -114,8 +114,9 @@
         </div>
         <div class="card">
           <h3>The consequence is written down</h3>
-          <p>The model names the rule a finding belongs to; your rule file says whether that rule blocks
-            or is advisory. No severity score, no confidence threshold.</p>
+          <p>A finding blocks when it does real damage in normal use — data loss, data corruption, a
+            crash, a hang or a silent failure — with the trigger and the consequence named. Your rule
+            file can name that damage up front. No severity score, no confidence threshold.</p>
         </div>
         <div class="card">
           <h3>A finding has to survive</h3>
@@ -165,13 +166,14 @@ the original file content is already destroyed and the file is left truncated.
         <div class="card">
           <h3>2 · Try to refute it</h3>
           <p>A second pass reads the callers, the configuration and the surrounding code and returns
-            refuted, stands or unsure. Only <em>stands</em> keeps the block.</p>
+            refuted, stands or unsure. <em>Refuted</em> makes it a likely false positive, <em>unsure</em>
+            keeps it from blocking.</p>
         </div>
         <div class="card">
-          <h3>3 · Classify the damage <span class="pill">optional</span></h3>
+          <h3>3 · Classify the damage</h3>
           <p>A separate call names what the defect does in normal use: data loss, data corruption, hang,
             crash, silent failure, or none, with the trigger and the consequence. It needs a realistic
-            trigger and is recorded, not gating.</p>
+            trigger, and it decides whether the finding blocks.</p>
         </div>
         <div class="card">
           <h3>4 · Reproduce it with a test <span class="pill">optional</span></h3>
@@ -180,8 +182,8 @@ the original file content is already destroyed and the file is left truncated.
             container.</p>
         </div>
       </div>
-      <p class="caption">At the end your rule file decides whether a surviving finding blocks the build
-        or is only advisory.</p>
+      <p class="caption">At the end a surviving finding blocks the build when its rule or the damage
+        pass names real damage. A rule can only raise a finding to blocking, never lower one.</p>
     </div>
   </section>
 
@@ -203,8 +205,9 @@ the original file content is already destroyed and the file is left truncated.
         <tr><td>That every cited file, line and quote exists</td><td>code</td></tr>
         <tr><td>Whether enough runs agree</td><td>code</td></tr>
         <tr><td>Whether a finding is refuted, stands or is unsure</td><td>the model, after reading code</td></tr>
-        <tr><td>Whether the finding's rule blocks or is advisory</td><td>your rule file</td></tr>
-        <tr><td>What a finding no rule decides gets (<code>--default-disposition</code>)</td><td>you: <code>blocking</code> or <code>advisory</code></td></tr>
+        <tr><td>What damage a finding does in normal use</td><td>the model, after reading code</td></tr>
+        <tr><td>Whether a rule names its damage up front</td><td>your rule file</td></tr>
+        <tr><td>Whether a finding blocks, from all of the above</td><td>code</td></tr>
         <tr><td>The exit code</td><td>code</td></tr>
       </table>
     </div>
@@ -226,7 +229,7 @@ errwise review repo --repo . --include 'docs/demo/payments/**' \
   --provider openrouter --model deepseek/deepseek-v4.1-flash</code></pre>
 
       <h3>In GitHub Actions</h3>
-      <pre><code>- uses: klauslochmann/errwise@v0.8.0
+      <pre><code>- uses: klauslochmann/errwise@v0.9.0
   with:
     mode: diff
     provider: openrouter

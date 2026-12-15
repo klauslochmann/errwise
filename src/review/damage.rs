@@ -1,15 +1,15 @@
 //! Damage classification: what harm a finding does in normal use.
 //!
-//! `--damage-category` asks one bounded agentic call per finding which of a few
+//! Every review asks one bounded agentic call per finding which of a few
 //! fixed kinds of harm the defect does: `data_loss`, `data_corruption`,
 //! `hang`, `crash`, `silent_failure` — or `none`, or `unsure`. The call names
 //! the trigger and the consequence it rests on, so a category is a claim about
 //! the code that a reader (or a test) can check, not a severity score.
 //!
-//! The pass only records. The category is written to the findings, the
-//! reports and `run.json`; it does not change the gate. It runs after the
-//! counter-check, on the findings the counter-check did not refute, and the
-//! findings that would block go first when `--damage-max` cuts the list.
+//! The category decides the gate: a finding that is still a candidate to block
+//! blocks when its category names real damage (or its rule names one). The pass
+//! runs after the counter-check, on every finding the counter-check did not
+//! refute, and leaves none unclassified.
 //!
 //! A call that produced no category at all (transport, budget, an answer that
 //! fails the schema) is recorded as `error`, the run's status is `partial`
@@ -26,12 +26,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::refute::LiveLog;
-use crate::model::{Damage, Evidence, ScoredFinding, ScoredReport};
+use crate::model::{is_damaging, Damage, Evidence, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, DAMAGE_SCHEMA, DAMAGE_SYSTEM_PROMPT};
-use crate::validate::damage_schema_errors;
+use crate::rules::DamageCategory;
+use crate::validate::schema_violations;
 
-/// Findings classified per run unless the caller asks for a different count.
-pub const DEFAULT_DAMAGE_MAX: usize = 50;
 /// Rounds one classification may spend before it gives up. A runaway guard,
 /// not a cost control, like the counter-check's.
 pub const DEFAULT_DAMAGE_STEPS: usize = 100;
@@ -40,22 +39,84 @@ pub const DEFAULT_DAMAGE_PARALLEL: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct DamageOptions {
+    /// On for every review; off only for runs that do not gate, such as an
+    /// exploration.
     pub enabled: bool,
-    pub max: usize,
     pub steps: usize,
     pub parallel: usize,
     pub cache_path: Option<PathBuf>,
+    /// The rule file's own damage categories, offered before the built-in
+    /// ones. Empty without a rule file.
+    pub categories: Vec<DamageCategory>,
 }
 
 impl Default for DamageOptions {
     fn default() -> Self {
         Self {
             enabled: false,
-            max: DEFAULT_DAMAGE_MAX,
             steps: DEFAULT_DAMAGE_STEPS,
             parallel: DEFAULT_DAMAGE_PARALLEL,
             cache_path: None,
+            categories: Vec::new(),
         }
+    }
+}
+
+/// The prompt and the schema one damage pass sends: the built-in ones, plus
+/// the rule file's own categories when it has any. Their digests key the
+/// cache, so a changed category list never reuses an old answer.
+struct Contract {
+    prompt: String,
+    schema: String,
+}
+
+impl Contract {
+    fn new(categories: &[DamageCategory]) -> Result<Self> {
+        if categories.is_empty() {
+            return Ok(Self {
+                prompt: DAMAGE_SYSTEM_PROMPT.to_string(),
+                schema: DAMAGE_SCHEMA.to_string(),
+            });
+        }
+        let mut prompt = DAMAGE_SYSTEM_PROMPT.trim_end().to_string();
+        prompt.push_str(
+            "\n\nThis project adds its own damage categories. They are damage like the \
+             built-in ones, and they come first: when one of them fits, take it before any \
+             built-in category, and among them the first that fits in this order.\n\n",
+        );
+        for category in categories {
+            prompt.push_str(&format!(
+                "- {}: {}\n",
+                category.id,
+                category.description.trim()
+            ));
+        }
+        let mut schema: Value =
+            serde_json::from_str(DAMAGE_SCHEMA).context("parse the damage schema")?;
+        let field = &mut schema["properties"]["category"];
+        let builtin: Vec<Value> = field["enum"].as_array().cloned().unwrap_or_default();
+        let mut values: Vec<Value> = categories
+            .iter()
+            .map(|category| Value::String(category.id.clone()))
+            .collect();
+        values.extend(builtin);
+        field["enum"] = Value::Array(values);
+        let mut description = field["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        for category in categories {
+            description.push_str(&format!(
+                "; {} = {}",
+                category.id,
+                category.description.trim()
+            ));
+        }
+        field["description"] = Value::String(description);
+        Ok(Self {
+            prompt,
+            schema: serde_json::to_string_pretty(&schema)?,
+        })
     }
 }
 
@@ -71,7 +132,8 @@ pub struct DamageSummary {
     pub errors: usize,
     pub cache_hits: usize,
     pub calls: usize,
-    /// Findings `--damage-max` left unclassified.
+    /// Findings left unclassified. Always 0 since errwise 0.9; kept so older
+    /// `run.json` files still parse.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped: usize,
     pub usage: Vec<Value>,
@@ -97,7 +159,7 @@ impl DamageSummary {
     }
 
     /// True when the pass did not run; the summary is then left out of
-    /// `run.json`, so a run without `--damage-category` is unchanged.
+    /// `run.json`.
     pub fn is_off(&self) -> bool {
         self.mode == "off"
     }
@@ -132,7 +194,6 @@ pub async fn classify_findings(
     repo_root: &Path,
     files: &[String],
     revision: &str,
-    baseline_aware: bool,
     provider: &dyn ReviewProvider,
     output: &Path,
 ) -> Result<DamageSummary> {
@@ -141,28 +202,19 @@ pub async fn classify_findings(
         return Ok(DamageSummary::off(&model));
     }
 
-    let prompt_sha = crate::hash::sha256_hex(DAMAGE_SYSTEM_PROMPT.as_bytes());
-    let schema_sha = crate::hash::sha256_hex(DAMAGE_SCHEMA.as_bytes());
+    let contract = Contract::new(&options.categories)?;
+    let contract = &contract;
+    let prompt_sha = crate::hash::sha256_hex(contract.prompt.as_bytes());
+    let schema_sha = crate::hash::sha256_hex(contract.schema.as_bytes());
 
-    // The findings that would block go first, so `--damage-max` leaves the
-    // ones that matter least unclassified.
-    let (mut candidates, rest): (Vec<usize>, Vec<usize>) = report
+    let candidates: Vec<usize> = report
         .findings
         .iter()
         .enumerate()
         .filter(|(_, finding)| is_candidate(finding))
         .map(|(index, _)| index)
-        .partition(|index| report.findings[*index].blocks(baseline_aware));
-    candidates.extend(rest);
-    let skipped = candidates.len().saturating_sub(options.max);
-    candidates.truncate(options.max);
-    candidates.sort_unstable();
-    if skipped > 0 {
-        eprintln!(
-            "errwise: warning: --damage-max {} left {skipped} finding(s) without a damage category",
-            options.max
-        );
-    }
+        .collect();
+    let skipped = 0;
 
     let cache_path = options
         .cache_path
@@ -233,7 +285,15 @@ pub async fn classify_findings(
                 let outcome = match &item.cached {
                     Some(hit) => hit.clone(),
                     None => {
-                        classify_one(&item.finding, repo_root, provider, files, options.steps).await
+                        classify_one(
+                            &item.finding,
+                            contract,
+                            repo_root,
+                            provider,
+                            files,
+                            options.steps,
+                        )
+                        .await
                     }
                 };
                 (slot, outcome, candidate_started.elapsed().as_millis())
@@ -360,6 +420,7 @@ impl DamageOutcome {
 /// tools and `submit_damage`.
 async fn classify_one(
     finding: &ScoredFinding,
+    damage: &Contract,
     repo_root: &Path,
     provider: &dyn ReviewProvider,
     files: &[String],
@@ -375,30 +436,43 @@ async fn classify_one(
             )
         }
     };
+    let parameters = match crate::providers::schema_parameters(&damage.schema) {
+        Ok(parameters) => parameters,
+        Err(error) => {
+            return DamageOutcome::failure(
+                format!("damage schema is unavailable: {error:#}"),
+                0,
+                Vec::new(),
+            )
+        }
+    };
     let spec = json!({
         "type": "function",
         "function": {
             "name": contract.tool_name,
             "description": contract.description,
-            "parameters": contract.parameters,
+            "parameters": parameters,
         }
     });
     let submit: super::agent::Submit = {
         let tool_name = contract.tool_name;
-        Arc::new(move |arguments: &Value| match parse_damage(arguments) {
-            Ok(_) => Ok(
-                "accepted: the category is recorded. Reply with one short line and stop."
-                    .to_string(),
-            ),
-            Err(message) => Err(format!(
-                "rejected: {message}. Fix it and call {tool_name} again."
-            )),
-        })
+        let schema = damage.schema.clone();
+        Arc::new(
+            move |arguments: &Value| match parse_damage(&schema, arguments) {
+                Ok(_) => Ok(
+                    "accepted: the category is recorded. Reply with one short line and stop."
+                        .to_string(),
+                ),
+                Err(message) => Err(format!(
+                    "rejected: {message}. Fix it and call {tool_name} again."
+                )),
+            },
+        )
     };
 
     let turn = match super::agent::run_turn(super::agent::TurnRequest {
         provider,
-        system_prompt: contract.system_prompt,
+        system_prompt: &damage.prompt,
         user_prompt: &damage_prompt(finding),
         root: Some(repo_root),
         files: Some(files),
@@ -424,7 +498,7 @@ async fn classify_one(
         .and_then(|usage| usage["calls"].as_u64())
         .unwrap_or(0) as usize;
     match turn.accepted {
-        Some(arguments) => match parse_damage(&arguments) {
+        Some(arguments) => match parse_damage(&damage.schema, &arguments) {
             Ok(answer) => DamageOutcome {
                 answer,
                 calls,
@@ -445,8 +519,8 @@ async fn classify_one(
 
 /// Read a submitted category. `Err` means the answer is malformed and the
 /// model gets another round. The quotes are not held to the source.
-fn parse_damage(arguments: &Value) -> std::result::Result<DamageAnswer, String> {
-    let errors = damage_schema_errors(arguments)
+fn parse_damage(schema: &str, arguments: &Value) -> std::result::Result<DamageAnswer, String> {
+    let errors = schema_violations(schema, arguments)
         .map_err(|error| format!("damage schema is unavailable: {error:#}"))?;
     if !errors.is_empty() {
         return Err(format!(
@@ -456,7 +530,7 @@ fn parse_damage(arguments: &Value) -> std::result::Result<DamageAnswer, String> 
     }
     let answer: DamageAnswer = serde_json::from_value(arguments.clone())
         .map_err(|error| format!("answer is malformed: {error}"))?;
-    if Damage::DAMAGING.contains(&answer.category.as_str())
+    if is_damaging(&answer.category)
         && (answer.trigger.trim().is_empty() || answer.consequence.trim().is_empty())
     {
         return Err(format!(
@@ -569,14 +643,14 @@ mod tests {
 
     #[test]
     fn a_valid_answer_is_read() {
-        let parsed = parse_damage(&answer("data_loss")).unwrap();
+        let parsed = parse_damage(DAMAGE_SCHEMA, &answer("data_loss")).unwrap();
         assert_eq!(parsed.category, "data_loss");
         assert_eq!(parsed.evidence.len(), 1);
     }
 
     #[test]
     fn an_unknown_category_is_rejected() {
-        let error = parse_damage(&answer("severe")).unwrap_err();
+        let error = parse_damage(DAMAGE_SCHEMA, &answer("severe")).unwrap_err();
         assert!(error.contains("schema"), "{error}");
     }
 
@@ -584,19 +658,19 @@ mod tests {
     fn a_damaging_category_needs_a_trigger() {
         let mut value = answer("hang");
         value["trigger"] = json!("  ");
-        let error = parse_damage(&value).unwrap_err();
+        let error = parse_damage(DAMAGE_SCHEMA, &value).unwrap_err();
         assert!(error.contains("trigger"), "{error}");
         // `none` may leave it empty: there is no trigger to name.
         let mut value = answer("none");
         value["trigger"] = json!("");
-        assert!(parse_damage(&value).is_ok());
+        assert!(parse_damage(DAMAGE_SCHEMA, &value).is_ok());
     }
 
     #[test]
     fn a_missing_field_is_rejected() {
         let mut value = answer("crash");
         value.as_object_mut().unwrap().remove("consequence");
-        assert!(parse_damage(&value).is_err());
+        assert!(parse_damage(DAMAGE_SCHEMA, &value).is_err());
     }
 
     fn report() -> ScoredReport {
@@ -654,7 +728,6 @@ mod tests {
             repo().path(),
             &["payment.py".to_string()],
             "rev",
-            false,
             &provider,
             output.path(),
         )
@@ -690,7 +763,6 @@ mod tests {
             repo.path(),
             &files,
             "rev",
-            false,
             &provider,
             output.path(),
         )
@@ -703,7 +775,7 @@ mod tests {
         assert_eq!(damage.category, "silent_failure");
         assert_eq!(damage.trigger, "fsync returns EIO");
         assert!(report.findings[1].damage.is_none());
-        // Recorded, never gating: the decision is the one the finding had.
+        // The category decides the gate: `silent_failure` makes it block.
         assert!(report.findings[0].blocks(false));
 
         let mut again = self::report();
@@ -713,7 +785,6 @@ mod tests {
             repo.path(),
             &files,
             "rev",
-            false,
             &MockProvider::new(Vec::new()),
             output.path(),
         )
@@ -748,7 +819,6 @@ mod tests {
             repo().path(),
             &["payment.py".to_string()],
             "rev",
-            false,
             &provider,
             output.path(),
         )
@@ -759,6 +829,76 @@ mod tests {
         assert_eq!(
             report.findings[0].damage.as_ref().unwrap().category,
             "error"
+        );
+    }
+
+    fn project_categories() -> Vec<DamageCategory> {
+        vec![DamageCategory {
+            id: "privilege_escalation".into(),
+            description: "a user gains rights the policy does not grant".into(),
+        }]
+    }
+
+    #[test]
+    fn without_project_categories_the_contract_is_the_built_in_one() {
+        let contract = Contract::new(&[]).unwrap();
+        assert_eq!(contract.prompt, DAMAGE_SYSTEM_PROMPT);
+        assert_eq!(contract.schema, DAMAGE_SCHEMA);
+    }
+
+    #[test]
+    fn a_project_category_is_offered_first_and_accepted() {
+        let contract = Contract::new(&project_categories()).unwrap();
+        assert!(contract
+            .prompt
+            .contains("- privilege_escalation: a user gains rights the policy does not grant"));
+        assert!(contract.prompt.contains("they come first"));
+        let schema: Value = serde_json::from_str(&contract.schema).unwrap();
+        let values = schema["properties"]["category"]["enum"].as_array().unwrap();
+        assert_eq!(values[0], "privilege_escalation");
+        assert!(values.contains(&json!("data_loss")));
+        assert!(parse_damage(&contract.schema, &answer("privilege_escalation")).is_ok());
+        // The built-in schema does not know it.
+        assert!(parse_damage(DAMAGE_SCHEMA, &answer("privilege_escalation")).is_err());
+        // Like a built-in damaging category, it needs a trigger.
+        let mut value = answer("privilege_escalation");
+        value["trigger"] = json!("");
+        assert!(parse_damage(&contract.schema, &value).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_finding_classified_in_a_project_category_blocks() {
+        let provider = MockProvider::new(vec![
+            Ok(read_round()),
+            Ok(completion("submit_damage", answer("privilege_escalation"))),
+        ]);
+        let mut report = report();
+        let output = tempfile::tempdir().unwrap();
+        let options = DamageOptions {
+            enabled: true,
+            parallel: 1,
+            categories: project_categories(),
+            ..DamageOptions::default()
+        };
+        let summary = classify_findings(
+            &mut report,
+            &options,
+            repo().path(),
+            &["payment.py".to_string()],
+            "rev",
+            &provider,
+            output.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.categories.get("privilege_escalation"), Some(&1));
+        assert!(report.findings[0].blocks(false));
+        // The category list is part of the prompt digest, so a cache written
+        // without it is not reused.
+        let damage = report.findings[0].damage.as_ref().unwrap();
+        assert_ne!(
+            damage.prompt_sha256,
+            crate::hash::sha256_hex(DAMAGE_SYSTEM_PROMPT.as_bytes())
         );
     }
 }

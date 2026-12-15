@@ -1,9 +1,15 @@
 use std::fmt::Write;
 
 use crate::baseline::{baseline_summary, BaselineDiff};
-use crate::model::{Category, ScoredFinding, ScoredReport};
+use crate::model::{Category, Damage, ScoredFinding, ScoredReport};
 
-pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
+/// `baseline_aware` is the run's: with it, a finding the baseline already knows
+/// is non-blocking here as it is in the exit code.
+pub fn render_markdown(
+    report: &ScoredReport,
+    baseline: Option<&BaselineDiff>,
+    baseline_aware: bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "## Errwise error-handling and reliability review");
     let _ = writeln!(out);
@@ -11,7 +17,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         report
             .findings
             .iter()
-            .filter(|finding| finding.category(false) == category)
+            .filter(|finding| finding.category(baseline_aware) == category)
             .count()
     };
     let _ = writeln!(
@@ -22,6 +28,10 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         count(Category::NonBlocking),
         count(Category::LikelyFalsePositive),
     );
+    if let Some(line) = damage_line(report) {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{line}");
+    }
     if let Some(baseline) = baseline {
         let summary = baseline_summary(baseline);
         let parts: Vec<String> = summary
@@ -50,8 +60,8 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let _ = writeln!(out, "No error-handling or reliability findings.");
         return out;
     }
-    // A rule decides what blocks, and the counter-check decides what is
-    // probably not a defect at all. A reader sees the findings that gate first,
+    // Damage decides what blocks, and the counter-check and the tests decide
+    // what is probably not a defect at all. A reader sees the findings that gate first,
     // then the ones that do not, and last the ones the run itself doubts.
     for (heading, category) in [
         ("### Blocking", Category::Blocking),
@@ -61,7 +71,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         let group: Vec<&ScoredFinding> = report
             .findings
             .iter()
-            .filter(|finding| finding.category(false) == category)
+            .filter(|finding| finding.category(baseline_aware) == category)
             .collect();
         if group.is_empty() {
             continue;
@@ -87,27 +97,21 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
             let _ = writeln!(out);
             let _ = writeln!(out, "{}", finding.message);
             let _ = writeln!(out);
-            match &finding.gate {
-                Some(gate) => {
-                    let _ = writeln!(
-                        out,
-                        "- Rule: `{}` · {}{}",
-                        gate.rule_id.as_deref().unwrap_or("none"),
-                        if gate.blocks() {
-                            "blocking"
-                        } else {
-                            "advisory, not blocking"
-                        },
-                        if finding.rule_id.is_none() {
-                            " · the finding named no rule"
-                        } else {
-                            ""
-                        }
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "- No rule file: this finding blocks by default.");
-                }
+            if let Some(gate) = &finding.gate {
+                let _ = writeln!(
+                    out,
+                    "- Rule: `{}` · {}{}",
+                    gate.rule_id.as_deref().unwrap_or("none"),
+                    match &gate.damage {
+                        Some(category) => format!("damage `{category}`, blocks"),
+                        None => "no damage category".to_string(),
+                    },
+                    if finding.rule_id.is_none() {
+                        " · the finding named no rule"
+                    } else {
+                        ""
+                    }
+                );
             }
             if let Some(agreement) = &finding.agreement {
                 let _ = writeln!(
@@ -122,7 +126,7 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
                         " · no quorum"
                     },
                     if agreement.advisory {
-                        " · **advisory, not blocking**"
+                        " · **not blocking**"
                     } else {
                         ""
                     }
@@ -207,4 +211,137 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         }
     }
     out
+}
+
+/// One line counting the damage categories, in the order of precedence the
+/// classification uses: a rule file's own first, then the built-in damaging
+/// ones, then `none`, `unsure` and
+/// `error`, then the findings left unclassified (refuted, or from a report
+/// written before every review classified). `None` when no finding was
+/// classified.
+fn damage_line(report: &ScoredReport) -> Option<String> {
+    if report
+        .findings
+        .iter()
+        .all(|finding| finding.damage.is_none())
+    {
+        return None;
+    }
+    let count = |category: &str| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding
+                    .damage
+                    .as_ref()
+                    .is_some_and(|damage| damage.category == category)
+            })
+            .count()
+    };
+    // A rule file's own categories come first, as the damage pass ranks
+    // them, in the order the findings name them.
+    let builtin: Vec<&str> = Damage::DAMAGING
+        .iter()
+        .chain(&Damage::HARMLESS)
+        .copied()
+        .collect();
+    let mut order: Vec<&str> = Vec::new();
+    for finding in &report.findings {
+        if let Some(damage) = &finding.damage {
+            let category = damage.category.as_str();
+            if !builtin.contains(&category) && !order.contains(&category) {
+                order.push(category);
+            }
+        }
+    }
+    order.extend(builtin);
+    let mut parts: Vec<String> = order
+        .into_iter()
+        .map(|category| (category, count(category)))
+        .filter(|(_, n)| *n > 0)
+        .map(|(category, n)| format!("{n} {category}"))
+        .collect();
+    let unclassified = report
+        .findings
+        .iter()
+        .filter(|finding| finding.damage.is_none())
+        .count();
+    if unclassified > 0 {
+        parts.push(format!("{unclassified} not classified"));
+    }
+    Some(format!("Damage: {}", parts.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReviewInput;
+
+    fn report(categories: &[Option<&str>]) -> ScoredReport {
+        let findings: Vec<serde_json::Value> = (0..categories.len())
+            .map(|i| {
+                serde_json::json!({
+                    "path": "payment.py", "line_start": i + 1, "line_end": i + 1,
+                    "evidence": [{"path": "payment.py", "line": i + 1, "quote": "pass"}],
+                    "message": format!("finding {i}"), "suggestion": null, "confidence": 0.9
+                })
+            })
+            .collect();
+        let input: ReviewInput =
+            serde_json::from_value(serde_json::json!({ "findings": findings })).unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        for (finding, category) in report.findings.iter_mut().zip(categories) {
+            finding.damage = category.map(|category| Damage {
+                category: category.into(),
+                trigger: "disk full".into(),
+                consequence: "the payment is lost".into(),
+                reason: "r".into(),
+                evidence: Vec::new(),
+                model: "m".into(),
+                prompt_sha256: String::new(),
+                schema_sha256: String::new(),
+                usage: None,
+            });
+        }
+        report
+    }
+
+    #[test]
+    fn the_summary_counts_the_damage_categories_in_order_of_precedence() {
+        let report = report(&[
+            Some("none"),
+            Some("crash"),
+            Some("data_loss"),
+            Some("crash"),
+            Some("unsure"),
+            None,
+        ]);
+        let markdown = render_markdown(&report, None, false);
+        let summary: Vec<&str> = markdown.lines().take(6).collect();
+        assert!(
+            summary.contains(&"Damage: 1 data_loss, 2 crash, 1 none, 1 unsure, 1 not classified"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- Damage: `data_loss` — the payment is lost (trigger: disk full)")
+        );
+    }
+
+    #[test]
+    fn a_project_category_is_counted_first_and_blocks() {
+        let report = report(&[Some("crash"), Some("privilege_escalation"), Some("none")]);
+        assert!(report.findings[1].blocks(false));
+        let markdown = render_markdown(&report, None, false);
+        assert!(
+            markdown.contains("Damage: 1 privilege_escalation, 1 crash, 1 none"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn a_run_without_damage_classification_has_no_damage_line() {
+        let markdown = render_markdown(&report(&[None, None]), None, false);
+        assert!(!markdown.contains("Damage:"), "{markdown}");
+    }
 }

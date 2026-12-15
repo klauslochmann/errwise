@@ -1,5 +1,11 @@
 # Working modes: exploration, review, curation
 
+Status (errwise 0.9): a rule no longer carries a disposition. `default: blocking|advisory` and
+`--default-disposition` are gone; a rule may name a damage category (`damage: data_loss`, …), and a
+finding blocks when its rule or the damage pass names real damage. Where this document speaks of
+blocking and advisory rules, read it as history; the current gate is in
+[documentation.md](../documentation.md#the-gate).
+
 Status: the policy layer and the submission's `facts` block are **gone** (removed from the
 submission, the prompts, the gate and the reports). The submission is the rule id, the location, the
 evidence, the message and a suggestion; the rule file is the only thing that can block. Priorities,

@@ -83,14 +83,13 @@ Key flags and defaults:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--rules` | none | the project rule file. Without it, **every finding blocks** under the default disposition (see [The gate](#the-gate)) |
-| `--default-disposition` | `blocking` | `blocking` or `advisory`: what a finding gets when no rule decides it (see [The gate](#the-gate)); also `ERRWISE_DEFAULT_DISPOSITION` |
+| `--rules` | none | the project rule file. A rule that names a damage category makes its findings block (see [The gate](#the-gate)) |
 | `--scope` | `error-handling` | `error-handling` (EH01–EH12), `reliability` (RE13–RE16) or `all` |
 | `--include` / `--exclude` | `**` / built-in list | globs; repeatable; the glob matches whole paths |
 | `--runs` | `3` | independent reviews merged by the union; `1` is the cheap single pass |
 | `--dedup` | `llm` | `llm`, `exact` or `off` |
 | `--refute` | `all` | `all`, `blocking` or `off` |
-| `--damage-category` | off | classify the damage of every finding the counter-check did not refute (see [Damage category](#damage-category)) |
+| `--damage-model` | review model | model for the damage classification every review runs (see [Damage category](#damage-category)) |
 | `--units` | `plan` | `plan`, `pack` or `off` — how a repo run is split |
 | `--unit-bytes` / `--unit-files` | `65536` / `0` (no cap) | unit size bounds |
 | `--unit-parallel` / `--refute-parallel` | `5` / `5` | concurrency |
@@ -167,7 +166,8 @@ questions:
 ```
 
 `errwise curate --resume <session>` applies the answers. An option with a fixed effect (`accept`,
-`blocking`, `advisory`, `drop`) is applied without a model call. An answer in your own words, or an
+`keep_damage`, `no_damage`, `drop`) is applied without a model call. `keep_damage` keeps the rule's
+damage category even on a single report, `no_damage` removes it. An answer in your own words, or an
 option whose effect is `revise`, reruns the final call with every decision in its prompt; the batch
 calls are cached, so only that call is paid again. A rewrite can change the rules a great deal, and
 questions still open before it are replaced by the new round's. Once no question is open, the
@@ -177,7 +177,7 @@ started. `--no-questions` asks nothing and writes the candidate in one go, for r
 **Dialogue.** In a terminal (`--dialog auto`, the default, when stdin and stdout are one), the open
 questions are asked one at a time instead of only being written to the file: first those whose
 options all have a fixed effect, then those that may rewrite the rules; within each, the rules with
-the most reports first. Each question shows its rule, disposition and evidence; `m` lists every
+the most reports first. Each question shows its rule, its damage category and evidence; `m` lists every
 report the rule cites with its note, `s` skips, `q` quits, and any text that is not a key is an
 answer in your own words. Every answer is saved to the session file at once. After the last
 question the answers are applied as `--resume` applies them, and a rewrite that asks new questions
@@ -190,7 +190,7 @@ code. Every curation reads it, whatever its scope:
 
 - the final call is told every entry, so a rule the user dropped does not come back under another
   id or wording, and a settled point is not asked again;
-- an entry with a fixed effect (`drop`, `blocking`, `advisory`) on a rule id is applied to a proposal
+- an entry with a fixed effect (`drop`, `keep_damage`, `no_damage`) on a rule id is applied to a proposal
   with that id, before the current session's decisions, which win;
 - a question the guidance answers, or a single-report rule it decided, is not asked again.
 
@@ -285,10 +285,13 @@ kind: errwise-rules
 version: 1
 scope: error-handling
 applies_to: ["**/*.rs"]
+damage_categories:             # optional: the project's own, on top of the built-in ones
+  - id: privilege_escalation
+    description: a user gains rights the policy does not grant them
 rules:
   - id: EH-PARTIAL-WRITE
     statement: A file must not be truncated in place; a failed write must leave the original content intact.
-    default: blocking            # blocking | advisory
+    damage: data_loss            # optional: a built-in category or one of damage_categories
     gym_labels: [EH08]           # measurement and reporting only; never read by the gate
     evidence:
       - repo: example
@@ -303,8 +306,20 @@ rules:
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
 match the run, `applies_to` non-empty with valid globs, at least one rule, ids unique, statements
-non-empty. Unknown
+non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
+description, and `damage`, where given, one of the five built-in categories or of the file's own. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
+
+A rule says nothing about "blocking" or "advisory". `damage` is optional: a rule that names one makes
+every finding of the rule block, whatever the damage pass says; a rule without it leaves each finding
+to the damage pass. The `default: blocking|advisory` field of errwise 0.8 and earlier is refused with
+a message that says what to write instead.
+
+`damage_categories` adds the project's own kinds of damage to the five built-in ones — a
+`privilege_escalation`, a `security_bypass`, whatever this project will not ship. They are damage
+like the built-in ones: the damage pass offers them with their description, ranks them before the
+built-in ones in the order the file lists them, and a finding classified as one blocks. A rule may
+name them under `damage:`.
 
 The rules are appended to the review prompt as text; the model applies them as prose — they are
 judgements about code, not patterns. The file is the contract and the memory both: curation maintains
@@ -312,50 +327,35 @@ it, review applies it.
 
 ## The gate
 
-Blocking is the default — unless the run asks for the other mode. `--default-disposition` (action
-input `default-disposition`) sets what a finding gets when no rule decides it:
-
-- **`blocking`** (the default): every finding blocks unless a rule downgrades it. A rule marked
-  `advisory` is the only way to open the gate.
-- **`advisory`**: findings are reported and do not block unless a rule upgrades them. A rule marked
-  `blocking` is the only way to close the gate. Use it to introduce errwise on a code base without
-  failing builds on everything at once, and to promote rules to `blocking` one at a time.
-
-The default disposition applies, in either mode:
-
-- A finding takes the disposition of the rule it names. A rule without its own `default:` takes the
-  run's default disposition; a rule with one keeps it in either mode.
-- A finding that names **no** rule, or a rule id the file does not contain, takes the default
-  disposition — no rule decided it.
-- A finding in a file outside the rule file's `applies_to` takes the default disposition: the rules do
-  not govern it.
-- A run given **no rule file at all** gives every finding the default disposition, and says so on
-  stderr: under `blocking` every finding blocks, under `advisory` none does.
-
-`run.json` records `default_disposition` when it is `advisory`; a record without it was a blocking run.
-
-The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
-the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. The rule's
-authored disposition is the decision; which rule a finding belongs to is still the model's call.
-
-That call is the one place a model can open the gate: naming an advisory rule for a defect that
-belongs to a blocking one. A multi-run review guards it: a merged finding is advisory only when every
-run that reported it named an advisory rule. One run that names a blocking rule — or, under the
-blocking default, an unknown one or none — keeps it blocking, and the gate records the blocking rule. With `--runs 1` there is nothing to
-compare, and the run's own choice stands; keep advisory rules narrow, or use several runs, where that
-matters.
-
 Every finding falls into one of **three categories**, and `review.md`, the SARIF and the exit code all
-read the same one:
+read the same one. They are decided in this order; the first that applies wins:
 
-- **likely false positive** — the counter-check refuted it, or a `--verify-with-tests` test drove the
-  reported path and passed (`not_reproduced`). `review.md` groups it last; SARIF raises
-  it as a `note`.
-- **non-blocking** — reported, not worth a gate: the counter-check could not settle it (`unsure`), or
-  a rule marked it `advisory`. SARIF raises it as a `warning`.
+1. A `--verify-with-tests` test drove the reported path and passed (`not_reproduced`) →
+   **likely false positive**.
+2. The counter-check refuted it (`refuted`) → **likely false positive**.
+3. The counter-check could not settle it (`unsure`), the baseline already knows it (with
+   `--baseline-aware`), or it missed the run quorum → **non-blocking**.
+4. The rule it names has a damage category (`damage:` in the rule file) → **blocking**.
+5. The damage pass found real damage — `data_corruption`, `data_loss`, `crash`, `hang`,
+   `silent_failure`, or one of the rule file's own `damage_categories` → **blocking**.
+6. Otherwise (`none`, `unsure`) → **non-blocking**.
+
+So a finding blocks when it is still believed and does real damage in normal use — by its rule's
+word, or by the damage pass's. A rule can only **raise** a finding to blocking; no rule can lower
+one the damage pass found damaging. A run without a rule file is decided by the damage pass alone.
+
+- **likely false positive** — `review.md` groups it last; SARIF raises it as a `note`.
+- **non-blocking** — reported, not worth a gate. SARIF raises it as a `warning`.
 - **blocking** — it stops the gate. SARIF raises it as an `error`, and the exit code is `1`.
 
 `run.json` counts the three under `categories`.
+
+The model never emits severity, priority, risk or facts, and its confidence is not a gate. It returns
+the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. Which rule a
+finding belongs to is the model's call; a finding that names no rule, a rule id the file does not
+contain, or sits in a file outside the rule file's `applies_to`, is decided by the damage pass alone.
+A multi-run review takes the rule from every run that reported the finding: one run naming a rule with
+a damage category is enough to make it block.
 
 ## Agreement and the quorum
 
@@ -368,10 +368,10 @@ A multi-run review merges the runs. A finding blocks only for a strict majority 
 | --- | --- | --- | --- | --- | --- |
 | must report to block | 1 | 2 | 2 | 3 | 3 |
 
-A finding that would block by its rule but misses the quorum is still reported, keeps its rule, and is
-marked as a hint: `review.md` prints `advisory, not blocking`, `findings.jsonl` carries
+A finding that misses the quorum is still reported, keeps its rule and its damage category, and is
+marked as a hint: `review.md` prints `no quorum · not blocking`, `findings.jsonl` carries
 `advisory: true`, SARIF raises it as a `warning`, and it never changes the exit code. With `--runs 1`
-there is no quorum, and a finding blocks on its rule alone. `--dedup off` disables the gate (there is
+there is no quorum. `--dedup off` disables the gate (there is
 no union to confirm against), and `run.json` says so.
 
 A failed run carries no findings and is not in the denominator, so a failure lowers the bar; `run.json`
@@ -387,7 +387,8 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
 - It runs on the **union, once**, after the agreement gate, so a finding without a quorum is not a
   candidate under `--refute blocking`.
 - It runs on **every finding** by default (`--refute all`); `--refute blocking` checks only the ones
-  that would gate, `--refute off` skips it.
+  that could still gate — it runs before the damage pass, so it skips only the findings the baseline
+  or the quorum already excludes — and `--refute off` skips it.
 - It can only ever **remove** a block. A `refuted` finding becomes a likely false positive; an
   `unsure` finding is reported and does not gate. A counter-check that ends without a validated
   verdict (a provider error, no submission, a rejected answer) is a technical failure, not a
@@ -398,9 +399,10 @@ verdict is not held to the quotes it offers. Verdicts: `refuted`, `stands`, `uns
 Flags: `--refute-model` (a cheaper model for the check), `--refute-max` (default 50), `--refute-steps`
 (default 100 rounds per check; a runaway guard, not a cost control), `--refute-parallel` (default 5).
 
-`--refute-max` spends its checks on the findings that would block first: a check only ever removes a
-block, so one spent on a non-blocking finding cannot change the exit code. A finding past the cap keeps
-its decision without a check, so one that would block, blocks; stderr warns, and `run.json` counts
+`--refute-max` spends its checks on the findings that could block first, and among them the ones
+their rule already makes blocking: a check only ever removes a block, so one spent on a finding that
+cannot block cannot change the exit code. A finding past the cap keeps its decision without a check,
+so one that does damage, blocks; stderr warns, and `run.json` counts
 them under `refutation.skipped`.
 
 Verdicts are cached in `refute-cache.jsonl`, keyed on the finding, the source revision, the prompt,
@@ -409,9 +411,11 @@ append-only progress log, flushed line by line. `run.json` carries a `refutation
 
 ## Damage category
 
-`--damage-category` asks one bounded call per finding what harm the defect does in normal use, and
-records the answer as `damage` on the finding. It runs after the counter-check, on the findings it
-did not refute. The categories are fixed:
+Every review asks one bounded call per finding what harm the defect does in normal use, and records
+the answer as `damage` on the finding. It runs after the counter-check, on every finding it did not
+refute, and the category decides whether the finding blocks (see [The gate](#the-gate)). The
+built-in categories are fixed; a rule file can add its own (see [The rule file](#the-rule-file)),
+which the damage pass offers first:
 
 | Category | Meaning |
 | --- | --- |
@@ -427,18 +431,20 @@ A category other than `none` needs a trigger in normal use — a failure the pla
 ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
 is not. Each answer names the trigger and the consequence in one sentence each.
 
-The category is **recorded, not gating**: it appears in `findings.json`, `findings.jsonl`
-(`damage_category`, `damage_trigger`, `damage_consequence`, `damage_reason`, next to the agreement
-fields of a multi-run review), `review.md`, the SARIF properties and `run.json` (`damage`, with a
-count per category), and it does not change the exit code.
-A call that ends without a category is recorded as `error`, the run is `partial`, and it exits `2`.
+The category appears in `findings.json`, `findings.jsonl` (`damage_category`, `damage_trigger`,
+`damage_consequence`, `damage_reason`, next to the agreement fields of a multi-run review),
+`review.md` (with a count per category at the top), the SARIF properties and `run.json` (`damage`,
+with a count per category). A call that ends without a category is recorded as `error`: the finding
+does not block for it, the run is `partial`, and it exits `2`.
 
-Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-max` (default 50; the findings that
-would block go first), `--damage-steps` (default 100), `--damage-parallel` (default 5),
-`--damage-cache` (default `<output>/damage-cache.jsonl`).
+Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-steps` (default 100),
+`--damage-parallel` (default 5), `--damage-cache` (default `<output>/damage-cache.jsonl`). Every
+finding the counter-check did not refute is classified; there is no cap. `--damage-category` is no
+longer needed and does nothing.
 
-`errwise damage --findings <findings.json> --repo <path>` classifies the findings of an existing
-review without running it again, and writes `findings.json`, `damage.json` and the call log
+`errwise damage --findings <findings.json> --repo <path> [--rules <file>]` classifies the findings
+of an existing review without running it again — with the rule file's own categories when `--rules`
+is given — and writes `findings.json`, `damage.json` and the call log
 `damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
 flags.
 
@@ -662,12 +668,11 @@ another price. Without either, the line says `cost unknown`: Errwise keeps no pr
 
 `action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
 code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
-`rules`, `default-disposition`, `damage-category`, `damage-model`, `refute`, `refute-model`,
-`baseline`, `baseline-aware`, `include`, `exclude`, `errwise-version` and a few size limits; see
-[`action.yml`](../action.yml). Without `rules`, a run cannot be told to soften anything, so every
-finding blocks — pass a rule file, or set `default-disposition: advisory`. `default-disposition` and
-`damage-category` need errwise v0.8.0 or newer. SARIF upload to code scanning needs
-`security-events: write`.
+`rules`, `damage-model`, `refute`, `refute-model`, `baseline`, `baseline-aware`, `include`,
+`exclude`, `errwise-version` and a few size limits; see [`action.yml`](../action.yml). A finding
+blocks when it does real damage (see [The gate](#the-gate)). `default-disposition` was removed in
+v0.9.0 and fails the step when set; `damage-category` is no longer needed. SARIF upload to code
+scanning needs `security-events: write`.
 
 A copy-paste example that reviews a pull request and gates on the exit code is in
 [`examples/errwise-review.yml`](examples/errwise-review.yml).

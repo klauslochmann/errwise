@@ -5,7 +5,7 @@ applies_to: ["**/*.py"]
 rules:
   - id: R1
     statement: An error must not be swallowed; a failing path must be visible.
-    default: blocking
+    damage: silent_failure
   - id: R2
     statement: A failing path must not silently substitute a default.
-    default: blocking
+    damage: silent_failure
