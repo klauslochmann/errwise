@@ -442,7 +442,8 @@ is not. Each answer names the trigger and the consequence in one sentence each.
 
 The category is **recorded, not gating** unless the run adds `--damage-gate`: it appears in
 `findings.json`, `findings.jsonl` (`damage_category`, `damage_trigger`, `damage_consequence`,
-`damage_reason`, next to the agreement fields of a multi-run review), `review.md`, the SARIF
+`damage_reason`, next to the agreement fields of a multi-run review), `review.md` (a count per
+category at the top, and the category, consequence and trigger under each finding), the SARIF
 properties and `run.json` (`damage`, with a count per category), and on its own it does not change
 the exit code.
 A call that ends without a category is recorded as `error`, the run is `partial`, and it exits `2`.

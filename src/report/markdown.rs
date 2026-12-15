@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::baseline::{baseline_summary, BaselineDiff};
-use crate::model::{Category, ScoredFinding, ScoredReport};
+use crate::model::{Category, Damage, ScoredFinding, ScoredReport};
 
 pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -> String {
     let mut out = String::new();
@@ -22,6 +22,10 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         count(Category::NonBlocking),
         count(Category::LikelyFalsePositive),
     );
+    if let Some(line) = damage_line(report) {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{line}");
+    }
     if let Some(baseline) = baseline {
         let summary = baseline_summary(baseline);
         let parts: Vec<String> = summary
@@ -207,4 +211,109 @@ pub fn render_markdown(report: &ScoredReport, baseline: Option<&BaselineDiff>) -
         }
     }
     out
+}
+
+/// One line counting the damage categories, in the order of precedence the
+/// classification uses: the damaging ones first, then `none`, `unsure` and
+/// `error`, then the findings left unclassified (refuted, or past
+/// `--damage-max`). `None` when no finding was classified, so a run without
+/// `--damage-category` reads as before.
+fn damage_line(report: &ScoredReport) -> Option<String> {
+    if report
+        .findings
+        .iter()
+        .all(|finding| finding.damage.is_none())
+    {
+        return None;
+    }
+    let count = |category: &str| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding
+                    .damage
+                    .as_ref()
+                    .is_some_and(|damage| damage.category == category)
+            })
+            .count()
+    };
+    let mut parts: Vec<String> = Damage::DAMAGING
+        .iter()
+        .chain(&["none", "unsure", "error"])
+        .map(|category| (category, count(category)))
+        .filter(|(_, n)| *n > 0)
+        .map(|(category, n)| format!("{n} {category}"))
+        .collect();
+    let unclassified = report
+        .findings
+        .iter()
+        .filter(|finding| finding.damage.is_none())
+        .count();
+    if unclassified > 0 {
+        parts.push(format!("{unclassified} not classified"));
+    }
+    Some(format!("Damage: {}", parts.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReviewInput;
+
+    fn report(categories: &[Option<&str>]) -> ScoredReport {
+        let findings: Vec<serde_json::Value> = (0..categories.len())
+            .map(|i| {
+                serde_json::json!({
+                    "path": "payment.py", "line_start": i + 1, "line_end": i + 1,
+                    "evidence": [{"path": "payment.py", "line": i + 1, "quote": "pass"}],
+                    "message": format!("finding {i}"), "suggestion": null, "confidence": 0.9
+                })
+            })
+            .collect();
+        let input: ReviewInput =
+            serde_json::from_value(serde_json::json!({ "findings": findings })).unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        for (finding, category) in report.findings.iter_mut().zip(categories) {
+            finding.damage = category.map(|category| Damage {
+                category: category.into(),
+                trigger: "disk full".into(),
+                consequence: "the payment is lost".into(),
+                reason: "r".into(),
+                evidence: Vec::new(),
+                model: "m".into(),
+                prompt_sha256: String::new(),
+                schema_sha256: String::new(),
+                usage: None,
+            });
+        }
+        report
+    }
+
+    #[test]
+    fn the_summary_counts_the_damage_categories_in_order_of_precedence() {
+        let report = report(&[
+            Some("none"),
+            Some("crash"),
+            Some("data_loss"),
+            Some("crash"),
+            Some("unsure"),
+            None,
+        ]);
+        let markdown = render_markdown(&report, None);
+        let summary: Vec<&str> = markdown.lines().take(6).collect();
+        assert!(
+            summary.contains(&"Damage: 1 data_loss, 2 crash, 1 none, 1 unsure, 1 not classified"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- Damage: `data_loss` — the payment is lost (trigger: disk full)")
+        );
+    }
+
+    #[test]
+    fn a_run_without_damage_classification_has_no_damage_line() {
+        let markdown = render_markdown(&report(&[None, None]), None);
+        assert!(!markdown.contains("Damage:"), "{markdown}");
+    }
 }
