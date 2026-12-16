@@ -308,9 +308,10 @@ errwise reviewed its own `src/` (28 files, about 20,800 lines) with the same mod
 
 - **42 real, 4 debatable, 5 false positives.** Again the refutation pass rejected exactly the false
   positives and no real finding.
-- **9 real findings of medium severity or higher**, among them `ERRWISE_INSECURE_TLS=yes` turning
-  certificate checks off while `run.json` said they were on, and a read gate that opened before the
-  read succeeded. 34 findings are reproduced by failing tests, and all real findings are fixed.
+- **13 findings would block under today's gate**, by a damage pass run afterwards ($0.11), among them
+  a read gate that opened before the read succeeded. The pass missed the worst one:
+  `ERRWISE_INSECURE_TLS=yes` turning certificate checks off while `run.json` said they were on. 34
+  findings are reproduced by failing tests, and all real findings are fixed.
 - 28 minutes and $8.37. Recall was not measured.
 
 The full report is [docs/case-study-errwise.md](docs/case-study-errwise.md).
