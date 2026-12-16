@@ -15,6 +15,19 @@
   `run.json` a count per trigger class and `held_by_trigger`. Findings classified by an older
   version have no class and block as before.
 - In `curate`, damage that did not block for its trigger counts as no damage.
+- With several runs, the gate takes the rule most runs named for a merged finding, not any rule one
+  run named: a run that filed the same lines under another rule — maybe for another defect there —
+  no longer decides the gate of a finding it did not describe. The merged finding's message,
+  suggestion and evidence come only from runs that named its rule, or none.
+- `review.md` shows the trigger on its own line, `- Trigger: <class> — <trigger>`, below the damage.
+  The damage summary names the categories that did not block for their trigger class.
+
+### Fixed
+
+- Findings the deduplication kept apart on the same lines shared their run counts and rule claims,
+  so one could block for the other's rule with the other's agreement.
+- `review.md` marks a finding whose rule names damage while the damage pass finds none, and counts
+  them in the damage summary.
 
 ### Added
 

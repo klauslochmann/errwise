@@ -484,6 +484,18 @@ impl ScoredFinding {
             || self.damage.as_ref().is_some_and(Damage::blocks)
     }
 
+    /// Whether the finding's rule names damage while the damage pass, reading
+    /// the finding itself, found none. The finding still blocks — a rule
+    /// only raises — but the two disagree, which usually means the finding
+    /// was filed under a rule it is not an instance of.
+    pub fn rule_disputed(&self) -> bool {
+        self.gate.as_ref().is_some_and(Gate::blocks)
+            && self
+                .damage
+                .as_ref()
+                .is_some_and(|damage| damage.category == "none")
+    }
+
     /// Whether this single finding blocks: it is still a candidate
     /// ([`Self::may_block`]) and its rule or the damage pass names real damage.
     pub fn blocks(&self, baseline_aware: bool) -> bool {

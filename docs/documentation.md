@@ -393,8 +393,17 @@ The model never emits severity, priority, risk or facts, and its confidence is n
 the rule id it thinks the finding belongs to, a location, verbatim evidence and a message. Which rule a
 finding belongs to is the model's call; a finding that names no rule, a rule id the file does not
 contain, or sits in a file outside the rule file's `applies_to`, is decided by the damage pass alone.
-A multi-run review takes the rule from every run that reported the finding: one run naming a rule with
-a damage category is enough to make it block.
+A multi-run review takes the rule most of the runs named for the merged finding; a run that named no
+rule does not vote. The finding's message, suggestion and evidence come only from runs that named
+that rule (or none), so the message, the rule and the gate always describe the same report: a run
+that filed the same lines under another rule may have seen another defect there, and its rule does
+not decide this finding. Two findings the deduplication kept apart on the same lines keep their own
+run counts.
+
+When a rule names a damage category but the damage pass, reading the finding itself, finds `none`,
+the finding still blocks (a rule only raises), and `review.md` says that the two disagree, next to
+the finding and in the damage summary. It usually means the finding was filed under a rule it is not
+an instance of.
 
 ## Agreement and the quorum
 
@@ -505,7 +514,8 @@ finding without damage, so it cannot support a rule's damage category.
 The category appears in `findings.json` (with `trigger_class` and `trigger_blocks`), `findings.jsonl`
 (`damage_category`, `damage_trigger`, `damage_trigger_class`, `damage_trigger_blocks`,
 `damage_consequence`, `damage_reason`, next to the agreement fields of a multi-run review),
-`review.md` (with a count per category at the top), the SARIF properties and `run.json` (`damage`,
+`review.md` (the damage and the trigger with its class on their own lines, and a count per category
+at the top), the SARIF properties and `run.json` (`damage`,
 with a count per category and per trigger class, and `held_by_trigger`). A call that ends without a category is recorded as `error`: the finding
 does not block for it, the run is `partial`, and it exits `2`.
 

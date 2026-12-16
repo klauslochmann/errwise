@@ -419,7 +419,7 @@ impl<'a> MultiReviewer<'a> {
 
         let profile = options.review.scope.unwrap_or_default().profile();
         let runs_total = outcomes.len();
-        let (union_input, dedup_report, run_runs, agreement_runs, rule_claims) = build_union(
+        let (union_input, dedup_report, run_runs, agreement_runs) = build_union(
             self.dedup_provider,
             self.provider,
             options,
@@ -467,18 +467,13 @@ impl<'a> MultiReviewer<'a> {
             .into_iter()
             .filter(|path| include.is_match(path) && !exclude.is_match(path))
             .collect();
-        // The rules route the union from the rule every run named for the
-        // finding. A rule can only raise, so one run naming a rule with a
-        // damage category is enough to make it block.
+        // The rules route the union by the rule of the merged finding: the
+        // one most of its runs named, and the one its message was written
+        // under. A run that filed the same lines under another rule does not
+        // decide the gate of a finding it did not describe.
         if let Some(rules) = &options.review.rules {
             for finding in &mut report.findings {
-                let claims: Vec<Option<&str>> = match rule_claims.get(&finding.fingerprint) {
-                    Some(claims) if !claims.is_empty() => {
-                        claims.iter().map(Option::as_deref).collect()
-                    }
-                    _ => vec![finding.rule_id.as_deref()],
-                };
-                finding.gate = Some(rules.gate_for_claims(&claims, &finding.path));
+                finding.gate = Some(rules.gate_for(finding.rule_id.as_deref(), &finding.path));
             }
         }
         if gate_enabled {
@@ -702,7 +697,6 @@ pub(crate) async fn build_union(
     DedupReport,
     BTreeMap<String, BTreeSet<usize>>,
     BTreeMap<String, BTreeSet<usize>>,
-    BTreeMap<String, Vec<Option<String>>>,
 )> {
     let mut entries: Vec<UnionEntry> = Vec::new();
     for (offset, outcome) in outcomes.iter().enumerate() {
@@ -746,7 +740,6 @@ pub(crate) async fn build_union(
     } else {
         agreement_runs(&entries, &clusters, &agreement_clusters)
     };
-    let claims = merged_claims(&entries, &clusters);
     let mut merged = merge_clusters(&entries, &clusters);
     merged.sort_by(|a, b| {
         (&a.path, a.line_start, a.line_end, a.pattern_id).cmp(&(
@@ -767,7 +760,6 @@ pub(crate) async fn build_union(
         report,
         runs_seen,
         agreement_seen,
-        claims,
     ))
 }
 
@@ -1169,18 +1161,44 @@ fn merge_group(entries: &[UnionEntry], members: &[usize]) -> Finding {
         .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
         .map(|(pattern, _)| *pattern);
 
-    let representative = &entries[ordered[0]].finding;
+    let rule_id = merge_rule_id(&ordered, entries, &entries[ordered[0]].finding);
+    // The text of the merged finding comes only from members that named its
+    // rule, or none: the message, the evidence and the rule that gates must
+    // describe the same report. A member that filed the site under another
+    // rule may have seen another defect on the same lines.
+    let agreeing: Vec<usize> = ordered
+        .iter()
+        .copied()
+        .filter(|index| {
+            let claimed = entries[*index].finding.rule_id.as_deref();
+            claimed.is_none() || claimed == rule_id.as_deref()
+        })
+        .collect();
+    let speaking = if agreeing.is_empty() {
+        ordered.clone()
+    } else {
+        agreeing
+    };
+    // The first member that named the rule speaks for the finding; without a
+    // rule, the first member.
+    let representative = speaking
+        .iter()
+        .map(|index| &entries[*index].finding)
+        .find(|finding| finding.rule_id.is_some() && finding.rule_id == rule_id)
+        .unwrap_or(&entries[speaking[0]].finding);
     Finding {
         pattern_id,
-        rule_id: merge_rule_id(&ordered, entries, representative),
+        rule_id,
         path: representative.path.clone(),
         line_start,
         line_end,
-        evidence: merge_evidence(&ordered, entries),
+        evidence: merge_evidence(&speaking, entries),
         message: representative.message.clone(),
-        suggestion: ordered
-            .iter()
-            .find_map(|index| entries[*index].finding.suggestion.clone()),
+        suggestion: representative.suggestion.clone().or_else(|| {
+            speaking
+                .iter()
+                .find_map(|index| entries[*index].finding.suggestion.clone())
+        }),
         confidence: ordered
             .iter()
             .map(|index| entries[*index].finding.confidence)
@@ -1227,37 +1245,31 @@ fn merge_evidence(ordered: &[usize], entries: &[UnionEntry]) -> Vec<Evidence> {
     evidence
 }
 
-/// The rule each run's finding named, for every merged finding, keyed by the
-/// merged fingerprint. The gate reads all of them, not only the plurality the
-/// merged finding carries: one run that names a blocking rule keeps it blocking.
-fn merged_claims(
-    entries: &[UnionEntry],
-    clusters: &[Option<usize>],
-) -> BTreeMap<String, Vec<Option<String>>> {
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (index, cluster) in clusters.iter().enumerate() {
-        groups
-            .entry(cluster.unwrap_or(index))
-            .or_default()
-            .push(index);
-    }
-    let mut result: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
-    for members in groups.values() {
-        let merged = if members.len() == 1 {
-            entries[members[0]].finding.clone()
-        } else {
-            merge_group(entries, members)
-        };
-        result.entry(merged.fingerprint()).or_default().extend(
-            members
-                .iter()
-                .map(|index| entries[*index].finding.rule_id.clone()),
-        );
-    }
-    result
+/// The key the run sets of a merged finding are stored under: its lines, its
+/// rule and its message. Two findings the dedup kept apart can sit on the same
+/// lines; keyed by the lines alone they would share their runs and count each
+/// other's runs as agreement.
+pub(crate) fn union_key(fingerprint: &str, rule_id: Option<&str>, message: &str) -> String {
+    format!("{fingerprint}\u{0}{}\u{0}{message}", rule_id.unwrap_or(""))
 }
 
-/// Runs that reported each merged finding, keyed by the merged fingerprint.
+fn merged_key(finding: &Finding) -> String {
+    union_key(
+        &finding.fingerprint(),
+        finding.rule_id.as_deref(),
+        &finding.message,
+    )
+}
+
+fn scored_key(finding: &ScoredFinding) -> String {
+    union_key(
+        &finding.fingerprint,
+        finding.rule_id.as_deref(),
+        &finding.message,
+    )
+}
+
+/// Runs that reported each merged finding, keyed by [`union_key`].
 ///
 /// Keyed by the merged anchor, not by the cluster root: the union findings are
 /// sorted before they are written, so a positional lookup would only line up by
@@ -1285,9 +1297,9 @@ fn merged_runs(
             merge_group(entries, members)
         };
         // Two identical findings from different runs can land in different
-        // clusters when dedup is off. They share a fingerprint, so the run sets
-        // are unioned rather than overwritten.
-        result.entry(merged.fingerprint()).or_default().extend(runs);
+        // clusters when dedup is off. They share the key, so the run sets are
+        // unioned rather than overwritten.
+        result.entry(merged_key(&merged)).or_default().extend(runs);
     }
     result
 }
@@ -1327,13 +1339,14 @@ fn agreement_runs(
         // member names the same agreement root.
         let root = agreement_clusters[members[0]].unwrap_or(members[0]);
         let runs = by_agreement.get(&root).cloned().unwrap_or_default();
-        result.entry(merged.fingerprint()).or_default().extend(runs);
+        result.entry(merged_key(&merged)).or_default().extend(runs);
     }
     result
 }
 
 /// Attach the run-agreement record to every scored finding. The union findings
-/// and the scored findings share the fingerprint, so the lookup is exact.
+/// and the scored findings share lines, rule and message, so the lookup is
+/// exact.
 fn annotate_agreement(
     report: &mut ScoredReport,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
@@ -1342,7 +1355,7 @@ fn annotate_agreement(
 ) {
     let required = runs_total / 2 + 1;
     for finding in &mut report.findings {
-        let seen = runs_seen.get(&finding.fingerprint).map_or(0, BTreeSet::len);
+        let seen = runs_seen.get(&scored_key(finding)).map_or(0, BTreeSet::len);
         let quorum = seen * 2 > runs_total;
         // A finding the baseline already excludes cannot block; the baseline,
         // not the quorum, is why it is reported without blocking, so it is not
@@ -1629,7 +1642,7 @@ fn write_union_artifacts(
             // called `unsure` without merging them.
             "runs_seen": agreement
                 .map(|a| a.runs_seen)
-                .or_else(|| runs_seen.get(&finding.fingerprint).map(BTreeSet::len))
+                .or_else(|| runs_seen.get(&scored_key(finding)).map(BTreeSet::len))
                 .unwrap_or(0),
             "runs_total": agreement
                 .map(|a| a.runs_total)
@@ -3637,7 +3650,7 @@ mod tests {
         assert!(report.blocks(false));
 
         // 2 of 4 is not a majority: the finding is a hint, not a block.
-        let fingerprint = report.findings[0].fingerprint.clone();
+        let fingerprint = scored_key(&report.findings[0]);
         let runs = BTreeMap::from([(fingerprint.clone(), BTreeSet::from([1, 2]))]);
         annotate_agreement(&mut report, &runs, 4, false);
         let agreement = report.findings[0].agreement.unwrap();
@@ -3667,7 +3680,7 @@ mod tests {
         let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
         let mut report = ScoredReport::unscored(&input.findings);
         report.findings[0].gate = Some(blocking_gate());
-        let fingerprint = report.findings[0].fingerprint.clone();
+        let fingerprint = scored_key(&report.findings[0]);
         report.findings[0].baseline_status = BaselineStatus::Known;
         // 2 of 4: no quorum, but the baseline already excludes the finding, so
         // the baseline, not the quorum, is why it does not block. It must not
@@ -3680,22 +3693,51 @@ mod tests {
         assert!(!report.blocks(true));
     }
 
+    /// A merged finding speaks with the members that named its rule: the
+    /// message, the suggestion and the evidence of a member that filed the
+    /// same lines under another rule are left out.
     #[test]
-    fn merged_claims_keep_the_rule_of_every_run() {
-        let mut a = finding(PatternId::EH02, 17, 19, "a");
-        a.rule_id = Some("R1".into());
-        let mut b = finding(PatternId::EH02, 17, 19, "b");
-        b.rule_id = Some("R2".into());
-        let entries = vec![entry(a, 1), entry(b, 2)];
-        let claims = merged_claims(&entries, &[None, Some(0)]);
-        assert_eq!(claims.len(), 1);
-        let mut named: Vec<Option<String>> = claims.into_values().next().unwrap();
-        named.sort();
-        assert_eq!(named, vec![Some("R1".into()), Some("R2".into())]);
+    fn a_merged_finding_takes_its_text_from_the_members_of_its_rule() {
+        let mut other = finding(PatternId::EH02, 17, 19, "the payload is logged");
+        other.rule_id = Some("R1".into());
+        other.suggestion = Some("redact the payload".into());
+        other.evidence[0].quote = "log(payload)".into();
+        let mut first = finding(PatternId::EH02, 17, 19, "logged as a warning");
+        first.rule_id = Some("R2".into());
+        let mut second = finding(PatternId::EH02, 17, 19, "warning, not error");
+        second.rule_id = Some("R2".into());
+        let entries = vec![entry(other, 1), entry(first, 2), entry(second, 3)];
+        let merged = merge_group(&entries, &[0, 1, 2]);
+        assert_eq!(merged.rule_id.as_deref(), Some("R2"));
+        assert_eq!(merged.message, "logged as a warning");
+        assert_ne!(merged.suggestion.as_deref(), Some("redact the payload"));
+        assert!(merged
+            .evidence
+            .iter()
+            .all(|evidence| evidence.quote != "log(payload)"));
+    }
+
+    /// Two findings on the same lines that the dedup kept apart do not count
+    /// each other's runs as agreement.
+    #[test]
+    fn findings_kept_apart_on_the_same_lines_keep_their_own_runs() {
+        let mut leak = finding(PatternId::EH02, 17, 19, "the payload is logged");
+        leak.rule_id = Some("R1".into());
+        let mut label = finding(PatternId::EH02, 17, 19, "logged as a warning");
+        label.rule_id = Some("R2".into());
+        let entries = vec![
+            entry(leak.clone(), 1),
+            entry(label.clone(), 2),
+            entry(label.clone(), 3),
+        ];
+        let runs = merged_runs(&entries, &[None, None, Some(1)]);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[&merged_key(&leak)], BTreeSet::from([1]));
+        assert_eq!(runs[&merged_key(&label)], BTreeSet::from([2, 3]));
     }
 
     #[tokio::test]
-    async fn one_run_naming_a_rule_with_a_damage_category_makes_the_finding_block() {
+    async fn the_rule_most_runs_named_decides_the_gate() {
         let repo = test_repo();
         let output = tempfile::tempdir().unwrap();
         // R2 without a category: a finding only R2 claims is left to the
@@ -3716,27 +3758,28 @@ mod tests {
         let blocking = payload(17, 19, "commit failure is swallowed");
         let mut advisory = blocking.clone();
         advisory["findings"][0]["rule_id"] = json!("R2");
-        let run = |both_advisory: bool| {
-            ScriptedProvider::new(
-                vec![
-                    advisory.clone(),
-                    if both_advisory {
-                        advisory.clone()
-                    } else {
-                        blocking.clone()
-                    },
-                ],
-                vec![],
-            )
-        };
-        for (both_advisory, blocks) in [(false, true), (true, false)] {
-            let provider = run(both_advisory);
-            let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Exact);
+        // One run of three naming the rule with a category no longer decides
+        // a finding the other two filed under another rule; two of three do.
+        for (runs, blocks) in [
+            (
+                vec![advisory.clone(), advisory.clone(), blocking.clone()],
+                false,
+            ),
+            (
+                vec![blocking.clone(), advisory.clone(), blocking.clone()],
+                true,
+            ),
+        ] {
+            let provider = ScriptedProvider::new(runs, vec![]);
+            let mut options = multi_options(repo.path(), output.path(), 3, DedupMode::Exact);
             options.review.rules = Some(rules.clone());
             let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
             assert_eq!(outcome.report.findings.len(), 1);
-            let gate = outcome.report.findings[0].gate.as_ref().unwrap();
-            assert_eq!(gate.blocks(), blocks, "both advisory: {both_advisory}");
+            let finding = &outcome.report.findings[0];
+            let gate = finding.gate.as_ref().unwrap();
+            assert_eq!(gate.blocks(), blocks);
+            // The gate's rule is the one the finding shows.
+            assert_eq!(gate.rule_id, finding.rule_id);
             assert_eq!(outcome.run.blocking, blocks);
         }
     }
@@ -3761,8 +3804,7 @@ mod tests {
         let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
         let mut report = ScoredReport::unscored(&input.findings);
         assert!(report.findings[0].gate.is_none());
-        let fingerprint = report.findings[0].fingerprint.clone();
-        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1]))]);
+        let runs = BTreeMap::from([(scored_key(&report.findings[0]), BTreeSet::from([1]))]);
         annotate_agreement(&mut report, &runs, 3, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(!agreement.quorum);
