@@ -2769,6 +2769,10 @@ pub fn finding_record(finding: &crate::model::ScoredFinding, extra: Value) -> Va
         if let Some(object) = record.as_object_mut() {
             object.insert("damage_category".into(), json!(damage.category));
             object.insert("damage_trigger".into(), json!(damage.trigger));
+            if let Some(class) = &damage.trigger_class {
+                object.insert("damage_trigger_class".into(), json!(class));
+                object.insert("damage_trigger_blocks".into(), json!(damage.trigger_blocks));
+            }
             object.insert("damage_consequence".into(), json!(damage.consequence));
             object.insert("damage_reason".into(), json!(damage.reason));
         }
@@ -2849,6 +2853,8 @@ mod tests {
         report.findings[0].damage = Some(crate::model::Damage {
             category: "data_loss".into(),
             trigger: "disk full".into(),
+            trigger_class: Some("environment_fault".into()),
+            trigger_blocks: false,
             consequence: "truncated file".into(),
             reason: "the flush error is lost".into(),
             evidence: Vec::new(),
@@ -2860,6 +2866,8 @@ mod tests {
         let record = finding_record(&report.findings[0], json!({"agreement_quorum": true}));
         assert_eq!(record["damage_category"], "data_loss");
         assert_eq!(record["damage_trigger"], "disk full");
+        assert_eq!(record["damage_trigger_class"], "environment_fault");
+        assert_eq!(record["damage_trigger_blocks"], false);
         assert_eq!(record["damage_consequence"], "truncated file");
         assert_eq!(record["damage_reason"], "the flush error is lost");
         assert_eq!(record["agreement_quorum"], true);

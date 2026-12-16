@@ -296,6 +296,8 @@ damage_categories:             # optional: the project's own, on top of the buil
     description: a user gains rights the policy does not grant them
 damage_notes:                  # optional: what the damage pass should know about these files
   - A failed write to the audit log is reported by the caller in src/audit.rs.
+blocking_triggers:             # optional: trigger classes that block here besides normal_use
+  - environment_fault
 rules:
   - id: EH-PARTIAL-WRITE
     statement: A file must not be truncated in place; a failed write must leave the original content intact.
@@ -313,8 +315,9 @@ rules:
 ```
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
-match the run or be `any`, `applies_to` non-empty with valid globs, at least one rule, damage note or
-damage category, ids unique, statements and notes non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
+match the run or be `any`, `applies_to` non-empty with valid globs, at least one rule, damage note,
+damage category or blocking trigger, ids unique, `blocking_triggers` known trigger classes without
+repeats, statements and notes non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
 description, and `damage`, where given, one of the five built-in categories or of the file's own. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
 
@@ -335,6 +338,10 @@ a file matching `applies_to`, the damage pass gets the notes with the finding; i
 itself. A note never lowers a rule's `damage`: a rule can only raise, and a note only informs the
 pass. The notes are part of the damage cache key, so a changed note classifies again.
 
+`blocking_triggers` lets damage with other trigger classes than `normal_use` block in the files the
+rule file governs: `environment_fault` for storage, backup or logging code, where a full disk or an
+I/O error hits data somebody needs. See [Trigger class](#trigger-class).
+
 The rules are appended to the review prompt as text; the model applies them as prose — they are
 judgements about code, not patterns. The file is the contract and the memory both: curation maintains
 it, review applies it.
@@ -342,8 +349,8 @@ it, review applies it.
 ### Several rule files and the standard ones
 
 `--rules` repeats, and the files apply together: `--rules builtin:c --rules errwise-rules.yaml`.
-Each rule governs the files its own file's `applies_to` matches, each file's damage notes reach
-findings in its own files, and the damage categories of all files are offered in file order. A rule
+Each rule governs the files its own file's `applies_to` matches, each file's damage notes and
+blocking triggers reach findings in its own files, and the damage categories of all files are offered in file order. A rule
 id or a damage category may appear in only one file. `run.json` lists every file with its digest.
 
 errwise carries standard rule files for languages, named `builtin:<name>`:
@@ -368,8 +375,9 @@ read the same one. They are decided in this order; the first that applies wins:
    `--baseline-aware`), or it missed the run quorum → **non-blocking**.
 4. The rule it names has a damage category (`damage:` in the rule file) → **blocking**.
 5. The damage pass found real damage — `data_corruption`, `data_loss`, `crash`, `hang`,
-   `silent_failure`, or one of the rule file's own `damage_categories` → **blocking**.
-6. Otherwise (`none`, `unsure`) → **non-blocking**.
+   `silent_failure`, or one of the rule file's own `damage_categories` — with a trigger class that
+   may block for the file: `normal_use`, or one a rule file's `blocking_triggers` adds → **blocking**.
+6. Otherwise (`none`, `unsure`, or damage whose trigger class may not block) → **non-blocking**.
 
 So a finding blocks when it is still believed and does real damage in normal use — by its rule's
 word, or by the damage pass's. A rule can only **raise** a finding to blocking; no rule can lower
@@ -458,17 +466,47 @@ which the damage pass offers first:
 | `none` | none of these: the failure is reported, only context is missing, or only a side result suffers |
 | `unsure` | the code the call could read is not enough to decide |
 
-A category other than `none` needs a trigger in normal use — a failure the platform documents (EIO,
-ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
-is not. Each answer names the trigger and the consequence in one sentence each. A write to a peer
-that has closed loses nothing the peer still needs, and a log line or pid file lost to a full disk is
-a side result: both are `none`. Facts of one language or project belong in a rule file's
-`damage_notes`, such as the ones `builtin:c` carries.
+Each answer names the trigger and the consequence in one sentence each. A write to a peer that has
+closed loses nothing the peer still needs, and a log line or pid file lost to a full disk is a side
+result: both are `none`. Facts of one language or project belong in a rule file's `damage_notes`,
+such as the ones `builtin:c` carries.
 
-The category appears in `findings.json`, `findings.jsonl` (`damage_category`, `damage_trigger`,
+### Trigger class
+
+Every answer also classifies the trigger: what has to happen for the defect to fire. The class is
+mandatory, and it decides together with the category:
+
+| Trigger class | Meaning |
+| --- | --- |
+| `normal_use` | a valid input a user can give, the usual configuration, the usual behaviour of peers and services: a client that disconnects, one timeout, a malformed input file, a race under ordinary load. Rare inputs count |
+| `environment_fault` | the machine or the operating system fails: out of memory, a full disk, an I/O error, a descriptor or process limit |
+| `dependency_outage` | a service the code depends on is down, or overloaded beyond what its client retries |
+| `misconfiguration` | an operator sets an invalid or unusual value: a bad pattern in a setting, a missing environment variable |
+| `contrived` | only a programmer error, a broken invariant, a value the API never returns, or a call that cannot fail with these arguments |
+
+**Only `normal_use` blocks by default.** A damaging category with any other class is reported —
+`review.md` marks it `not blocking: trigger class` — and does not change the exit code. A project
+where another class is everyday adds it in a rule file, for the files the rule file governs:
+
+```yaml
+kind: errwise-rules
+version: 1
+scope: any
+applies_to: ["src/storage/**"]
+blocking_triggers: [environment_fault]   # a full disk or EIO here loses user data
+```
+
+Like everything else in a rule file, `blocking_triggers` can only widen the gate. The model's
+answer does not depend on it, so changing it needs no new model call: the cached classification is
+reused and only the decision changes. A rule that names a damage category still blocks whatever the
+trigger. In `errwise curate`, a finding whose damage did not block for its trigger counts as a
+finding without damage, so it cannot support a rule's damage category.
+
+The category appears in `findings.json` (with `trigger_class` and `trigger_blocks`), `findings.jsonl`
+(`damage_category`, `damage_trigger`, `damage_trigger_class`, `damage_trigger_blocks`,
 `damage_consequence`, `damage_reason`, next to the agreement fields of a multi-run review),
 `review.md` (with a count per category at the top), the SARIF properties and `run.json` (`damage`,
-with a count per category). A call that ends without a category is recorded as `error`: the finding
+with a count per category and per trigger class, and `held_by_trigger`). A call that ends without a category is recorded as `error`: the finding
 does not block for it, the run is `partial`, and it exits `2`.
 
 Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-steps` (default 100),

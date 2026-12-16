@@ -457,6 +457,7 @@ impl DamageArgs {
             cache_path: self.damage_cache.clone(),
             categories: Vec::new(),
             notes: Vec::new(),
+            blocking_triggers: Vec::new(),
         }
     }
 
@@ -647,6 +648,9 @@ fn print_findings(report: &errwise::model::ScoredReport) {
         }
         if let Some(damage) = &finding.damage {
             marker.push_str(&format!(" DAMAGE={}", damage.category));
+            if let Some(class) = &damage.trigger_class {
+                marker.push_str(&format!(" TRIGGER={class}"));
+            }
         }
         println!(
             "{}:{}-{} {}{} {}",
@@ -696,6 +700,18 @@ fn print_damage(summary: &errwise::review::DamageSummary) {
         },
         summary.calls
     );
+    if !summary.trigger_classes.is_empty() {
+        let classes: Vec<String> = summary
+            .trigger_classes
+            .iter()
+            .map(|(class, count)| format!("{count} {class}"))
+            .collect();
+        println!(
+            "errwise: damage triggers {}; {} damaging finding(s) not blocking for their trigger",
+            classes.join(", "),
+            summary.held_by_trigger
+        );
+    }
     if summary.skipped > 0 {
         println!(
             "errwise: damage skipped {} finding(s) past --damage-max",
@@ -1356,6 +1372,7 @@ async fn run(cli: Cli) -> Result<i32> {
             if let Some(rules) = &options.rules {
                 options.damage.categories = rules.damage_categories();
                 options.damage.notes = rules.damage_notes();
+                options.damage.blocking_triggers = rules.blocking_triggers();
             }
             let damage_provider = match &damage.damage_model {
                 Some(model) => Some(errwise::providers::make_provider(
@@ -1780,6 +1797,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 let rules = errwise::rules::LoadedRules::load_all(&args.rules, None)?;
                 options.categories = rules.damage_categories();
                 options.notes = rules.damage_notes();
+                options.blocking_triggers = rules.blocking_triggers();
             }
             let summary = errwise::review::damage::classify_findings(
                 &mut report,

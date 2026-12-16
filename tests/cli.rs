@@ -528,6 +528,7 @@ fn damage_body(category: &str) -> String {
         serde_json::json!({
             "category": category,
             "trigger": "the commit fails",
+            "trigger_class": "normal_use",
             "consequence": "the payment is lost",
             "reason": "the exception is swallowed",
             "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}]
@@ -4207,6 +4208,103 @@ fn a_project_damage_category_blocks() {
     let markdown = std::fs::read_to_string(out.join("review.md")).unwrap();
     assert!(
         markdown.contains("Damage: 1 privilege_escalation"),
+        "{markdown}"
+    );
+}
+
+/// Damage whose trigger is an environment fault does not block by default; a
+/// rule file that adds `environment_fault` for the file makes it block.
+#[test]
+fn an_environment_fault_blocks_only_where_a_rule_file_lets_it() {
+    let fault_body = || {
+        tool_call_round(
+            "submit_damage",
+            serde_json::json!({
+                "category": "data_loss",
+                "trigger": "the disk is full when the payment is written",
+                "trigger_class": "environment_fault",
+                "consequence": "the payment is lost",
+                "reason": "the write error is swallowed",
+            }),
+        )
+    };
+    let run = |rules: Option<&str>| {
+        let (url, _requests, handle) = mock_server(vec![
+            read_body(),
+            submission_body(),
+            read_body(),
+            fault_body(),
+        ]);
+        let repo = single_file_repo();
+        let output_dir = tempfile::tempdir().unwrap();
+        let out = output_dir.path().join("out");
+        let mut args: Vec<String> = [
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--refute",
+            "off",
+            "--runs",
+            "1",
+            "--output",
+            out.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        if let Some(text) = rules {
+            let path = output_dir.path().join("rules.yaml");
+            std::fs::write(&path, text).unwrap();
+            args.push("--rules".into());
+            args.push(path.to_str().unwrap().into());
+        }
+        let output = errwise()
+            .args(&args)
+            .env("ERRWISE_ENDPOINT_OPENAI", &url)
+            .env("OPENAI_API_KEY", "test-key")
+            .output()
+            .unwrap();
+        drop(handle);
+        let markdown = std::fs::read_to_string(out.join("review.md")).unwrap_or_default();
+        (output, markdown, output_dir)
+    };
+
+    let (output, markdown, _dir) = run(None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        markdown.contains("not blocking: trigger class"),
+        "{markdown}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 damaging finding(s) not blocking"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let (output, markdown, _dir) = run(Some(
+        "kind: errwise-rules\nversion: 1\nscope: any\napplies_to: [\"**/*.py\"]\n\
+         blocking_triggers: [environment_fault]\n",
+    ));
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !markdown.contains("not blocking: trigger class"),
         "{markdown}"
     );
 }

@@ -50,6 +50,12 @@ pub struct RuleFile {
     /// `applies_to`; it still decides itself. Notes never lower a rule's damage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damage_notes: Vec<String>,
+    /// Trigger classes that may block in the files this rule file governs, in
+    /// addition to [`Damage::DEFAULT_BLOCKING_TRIGGERS`]: `environment_fault`
+    /// for a backup tool, where a full disk is everyday. They can only widen
+    /// the gate, like every other part of a rule file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_triggers: Vec<String>,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -178,11 +184,27 @@ impl RuleFile {
         if self.rules.is_empty()
             && self.damage_notes.is_empty()
             && self.damage_categories.is_empty()
+            && self.blocking_triggers.is_empty()
         {
-            bail!("rule file has no rules, no damage notes and no damage categories");
+            bail!(
+                "rule file has no rules, no damage notes, no damage categories and no \
+                 blocking triggers"
+            );
         }
         if self.damage_notes.iter().any(|note| note.trim().is_empty()) {
             bail!("rule file has an empty damage note");
+        }
+        let mut triggers = BTreeSet::new();
+        for class in &self.blocking_triggers {
+            if !Damage::TRIGGER_CLASSES.contains(&class.as_str()) {
+                bail!(
+                    "blocking trigger `{class}` is not a trigger class; it must be one of {}",
+                    Damage::TRIGGER_CLASSES.join(", ")
+                );
+            }
+            if !triggers.insert(class.as_str()) {
+                bail!("duplicate blocking trigger `{class}`");
+            }
         }
         let mut categories = BTreeSet::new();
         for category in &self.damage_categories {
@@ -407,6 +429,18 @@ impl LoadedRules {
             .collect()
     }
 
+    /// The trigger classes each file adds, with the globs of that file.
+    pub fn blocking_triggers(&self) -> Vec<BlockingTriggers> {
+        self.sources
+            .iter()
+            .filter(|source| !source.file.blocking_triggers.is_empty())
+            .map(|source| BlockingTriggers {
+                applies_to: source.file.applies_to.clone(),
+                classes: source.file.blocking_triggers.clone(),
+            })
+            .collect()
+    }
+
     /// The rules as the prompt text the model applies.
     pub fn render(&self) -> String {
         let mut out = String::new();
@@ -554,6 +588,19 @@ impl LoadedRules {
         if notes > 0 {
             line.push_str(&format!(", {notes} damage note(s)"));
         }
+        let mut triggers: Vec<&str> = Vec::new();
+        for class in self
+            .sources
+            .iter()
+            .flat_map(|source| source.file.blocking_triggers.iter())
+        {
+            if !triggers.contains(&class.as_str()) {
+                triggers.push(class);
+            }
+        }
+        if !triggers.is_empty() {
+            line.push_str(&format!(", blocking triggers + {}", triggers.join(", ")));
+        }
         line
     }
 
@@ -576,6 +623,27 @@ impl DamageNotes {
         crate::review::build_globs(&self.applies_to)
             .map(|globs| globs.is_match(path))
             .unwrap_or(false)
+    }
+}
+
+/// The trigger classes one rule file lets block, and the files it governs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingTriggers {
+    pub applies_to: Vec<String>,
+    pub classes: Vec<String>,
+}
+
+impl BlockingTriggers {
+    /// Whether `class` may block for a finding in `path`: one of the default
+    /// classes, or one a rule file governing `path` adds.
+    pub fn allows(all: &[BlockingTriggers], class: &str, path: &str) -> bool {
+        Damage::DEFAULT_BLOCKING_TRIGGERS.contains(&class)
+            || all.iter().any(|triggers| {
+                triggers.classes.iter().any(|allowed| allowed == class)
+                    && crate::review::build_globs(&triggers.applies_to)
+                        .map(|globs| globs.is_match(path))
+                        .unwrap_or(false)
+            })
     }
 }
 
@@ -952,5 +1020,66 @@ damage_notes:
         let prompt = rules.apply_to(builtin.clone());
         assert_eq!(prompt.text, builtin.text);
         assert_eq!(prompt.id, builtin.id);
+    }
+
+    fn trigger_file(triggers: &str) -> String {
+        format!(
+            r#"
+kind: errwise-rules
+version: 1
+scope: any
+applies_to: ["src/store/**"]
+blocking_triggers: {triggers}
+"#
+        )
+    }
+
+    #[test]
+    fn a_file_with_only_blocking_triggers_is_valid() {
+        let file = load(&trigger_file("[environment_fault]")).unwrap();
+        assert_eq!(file.blocking_triggers, vec!["environment_fault"]);
+    }
+
+    #[test]
+    fn an_unknown_or_repeated_blocking_trigger_is_refused() {
+        let error = load(&trigger_file("[bad_luck]")).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a trigger class"),
+            "{error:#}"
+        );
+        let error = load(&trigger_file("[contrived, contrived]")).unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
+    }
+
+    #[test]
+    fn blocking_triggers_widen_only_the_files_they_govern() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.yaml");
+        std::fs::write(&path, trigger_file("[environment_fault]")).unwrap();
+        let rules = LoadedRules::load_all(&[path], Some(ReviewScope::Reliability)).unwrap();
+        let triggers = rules.blocking_triggers();
+        assert!(BlockingTriggers::allows(
+            &triggers,
+            "normal_use",
+            "src/cli.rs"
+        ));
+        assert!(BlockingTriggers::allows(
+            &triggers,
+            "environment_fault",
+            "src/store/db.rs"
+        ));
+        assert!(!BlockingTriggers::allows(
+            &triggers,
+            "environment_fault",
+            "src/cli.rs"
+        ));
+        assert!(!BlockingTriggers::allows(
+            &triggers,
+            "contrived",
+            "src/store/db.rs"
+        ));
+        assert!(rules
+            .summary()
+            .contains("blocking triggers + environment_fault"));
     }
 }

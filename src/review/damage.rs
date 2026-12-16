@@ -6,8 +6,15 @@
 //! the trigger and the consequence it rests on, so a category is a claim about
 //! the code that a reader (or a test) can check, not a severity score.
 //!
-//! The category decides the gate: a finding that is still a candidate to block
-//! blocks when its category names real damage (or its rule names one). The pass
+//! Every answer also classifies the trigger (`normal_use`, `environment_fault`,
+//! `dependency_outage`, `misconfiguration`, `contrived`). Whether that class may
+//! block is not the model's call: `normal_use` always may, and a rule file adds
+//! more for the files it governs (`blocking_triggers`). It is decided here,
+//! after the answer, so the cache never holds it.
+//!
+//! The category and the class decide the gate: a finding that is still a
+//! candidate to block blocks when its category names real damage with a
+//! trigger class that may block (or its rule names a category). The pass
 //! runs after the counter-check, on every finding the counter-check did not
 //! refute, and leaves none unclassified.
 //!
@@ -28,8 +35,7 @@ use serde_json::{json, Value};
 use super::refute::LiveLog;
 use crate::model::{is_damaging, Damage, Evidence, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, DAMAGE_SCHEMA, DAMAGE_SYSTEM_PROMPT};
-use crate::rules::DamageCategory;
-use crate::rules::DamageNotes;
+use crate::rules::{BlockingTriggers, DamageCategory, DamageNotes};
 use crate::validate::schema_violations;
 
 /// Rounds one classification may spend before it gives up. A runaway guard,
@@ -52,6 +58,9 @@ pub struct DamageOptions {
     /// The rule files' damage notes. A finding gets the notes of every file
     /// whose `applies_to` matches its path.
     pub notes: Vec<DamageNotes>,
+    /// The trigger classes the rule files let block in the files they
+    /// govern, beyond [`Damage::DEFAULT_BLOCKING_TRIGGERS`].
+    pub blocking_triggers: Vec<BlockingTriggers>,
 }
 
 impl Default for DamageOptions {
@@ -63,6 +72,7 @@ impl Default for DamageOptions {
             cache_path: None,
             categories: Vec::new(),
             notes: Vec::new(),
+            blocking_triggers: Vec::new(),
         }
     }
 }
@@ -133,6 +143,13 @@ pub struct DamageSummary {
     pub candidates: usize,
     /// How many findings got each category, `error` included.
     pub categories: BTreeMap<String, usize>,
+    /// How many findings got each trigger class.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_classes: BTreeMap<String, usize>,
+    /// Findings with a damaging category that do not block because their
+    /// trigger class may not block for their file.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held_by_trigger: usize,
     /// Calls that ended without a validated category.
     pub errors: usize,
     pub cache_hits: usize,
@@ -155,6 +172,8 @@ impl DamageSummary {
             model: model.into(),
             candidates: 0,
             categories: BTreeMap::new(),
+            trigger_classes: BTreeMap::new(),
+            held_by_trigger: 0,
             errors: 0,
             cache_hits: 0,
             calls: 0,
@@ -231,6 +250,8 @@ pub async fn classify_findings(
         model: model.clone(),
         candidates: candidates.len(),
         categories: BTreeMap::new(),
+        trigger_classes: BTreeMap::new(),
+        held_by_trigger: 0,
         errors: 0,
         cache_hits: 0,
         calls: 0,
@@ -344,9 +365,21 @@ pub async fn classify_findings(
         }
 
         let answer = &outcome.answer;
-        report.findings[item.index].damage = Some(Damage {
+        let trigger_class =
+            Some(answer.trigger_class.clone()).filter(|class| !class.trim().is_empty());
+        if let Some(class) = &trigger_class {
+            *summary.trigger_classes.entry(class.clone()).or_insert(0) += 1;
+        }
+        // The class is the model's; whether it may block is the rule files'
+        // and decided here, so a changed rule file never needs a new call.
+        let trigger_blocks = trigger_class.as_deref().is_none_or(|class| {
+            BlockingTriggers::allows(&options.blocking_triggers, class, &item.finding.path)
+        });
+        let damage = Damage {
             category: answer.category.clone(),
             trigger: answer.trigger.clone(),
+            trigger_class: trigger_class.clone(),
+            trigger_blocks,
             consequence: answer.consequence.clone(),
             reason: answer.reason.clone(),
             evidence: answer.evidence.clone(),
@@ -354,7 +387,11 @@ pub async fn classify_findings(
             prompt_sha256: prompt_sha.clone(),
             schema_sha256: schema_sha.clone(),
             usage: outcome.usage.last().cloned(),
-        });
+        };
+        if damage.held_by_trigger() {
+            summary.held_by_trigger += 1;
+        }
+        report.findings[item.index].damage = Some(damage);
 
         log.append(&json!({
             "record": "candidate",
@@ -365,6 +402,8 @@ pub async fn classify_findings(
             "line_end": item.finding.line_end,
             "category": answer.category,
             "trigger": answer.trigger,
+            "trigger_class": answer.trigger_class,
+            "trigger_blocks": trigger_blocks,
             "consequence": answer.consequence,
             "reason": answer.reason,
             "evidence": answer.evidence,
@@ -381,6 +420,8 @@ pub async fn classify_findings(
         "record": "summary",
         "candidates": summary.candidates,
         "categories": summary.categories,
+        "trigger_classes": summary.trigger_classes,
+        "held_by_trigger": summary.held_by_trigger,
         "errors": summary.errors,
         "cache_hits": summary.cache_hits,
         "calls": summary.calls,
@@ -394,6 +435,9 @@ pub async fn classify_findings(
 struct DamageAnswer {
     category: String,
     trigger: String,
+    /// Required by the schema; empty only in a failed call's answer.
+    #[serde(default)]
+    trigger_class: String,
     consequence: String,
     reason: String,
     #[serde(default)]
@@ -416,6 +460,7 @@ impl DamageOutcome {
             answer: DamageAnswer {
                 category: "error".into(),
                 trigger: String::new(),
+                trigger_class: String::new(),
                 consequence: String::new(),
                 reason,
                 evidence: Vec::new(),
@@ -578,7 +623,8 @@ fn damage_prompt(finding: &ScoredFinding, notes: &[String]) -> String {
     }
     prompt.push_str(
         "\nFollow the failure to where it ends before you decide: the caller, the exit status, \
-         the file on disk, the loop. Name the trigger and the consequence in one sentence each.\n",
+         the file on disk, the loop. Name the trigger and the consequence in one sentence each, \
+         and classify the trigger.\n",
     );
     if !notes.is_empty() {
         prompt.push_str(
@@ -666,6 +712,7 @@ mod tests {
         json!({
             "category": category,
             "trigger": "fsync returns EIO",
+            "trigger_class": "normal_use",
             "consequence": "the original file is truncated",
             "reason": "the result of fsync is ignored before the rename",
             "evidence": [{"path": "payment.py", "line": 19, "quote": "pass"}]
@@ -695,6 +742,91 @@ mod tests {
         let mut value = answer("none");
         value["trigger"] = json!("");
         assert!(parse_damage(DAMAGE_SCHEMA, &value).is_ok());
+    }
+
+    #[test]
+    fn the_trigger_class_is_mandatory_and_closed() {
+        let mut value = answer("crash");
+        value.as_object_mut().unwrap().remove("trigger_class");
+        let error = parse_damage(DAMAGE_SCHEMA, &value).unwrap_err();
+        assert!(error.contains("schema"), "{error}");
+        let mut value = answer("crash");
+        value["trigger_class"] = json!("bad_luck");
+        assert!(parse_damage(DAMAGE_SCHEMA, &value).is_err());
+        for class in Damage::TRIGGER_CLASSES {
+            let mut value = answer("crash");
+            value["trigger_class"] = json!(class);
+            assert_eq!(
+                parse_damage(DAMAGE_SCHEMA, &value).unwrap().trigger_class,
+                class
+            );
+        }
+    }
+
+    /// Damage set off by a full disk does not block by default. A rule file
+    /// that adds `environment_fault` for the finding's file makes it block,
+    /// without a new model call; one that adds it for other files does not.
+    #[tokio::test]
+    async fn the_trigger_class_decides_with_the_rule_files() {
+        let repo = repo();
+        let output = tempfile::tempdir().unwrap();
+        let files = ["payment.py".to_string()];
+        let mut fault = answer("data_loss");
+        fault["trigger_class"] = json!("environment_fault");
+        let triggers = |glob: &str| BlockingTriggers {
+            applies_to: vec![glob.to_string()],
+            classes: vec!["environment_fault".to_string()],
+        };
+        let run = |blocking_triggers: Vec<BlockingTriggers>, provider: MockProvider| {
+            let repo = repo.path().to_path_buf();
+            let output = output.path().to_path_buf();
+            let files = files.clone();
+            async move {
+                let options = DamageOptions {
+                    enabled: true,
+                    parallel: 1,
+                    blocking_triggers,
+                    ..DamageOptions::default()
+                };
+                let mut report = report();
+                let summary = classify_findings(
+                    &mut report,
+                    &options,
+                    &repo,
+                    &files,
+                    "rev",
+                    &provider,
+                    &output,
+                )
+                .await
+                .unwrap();
+                (summary, report)
+            }
+        };
+
+        let (summary, report) = run(
+            Vec::new(),
+            MockProvider::new(vec![
+                Ok(read_round()),
+                Ok(completion("submit_damage", fault.clone())),
+            ]),
+        )
+        .await;
+        let damage = report.findings[0].damage.as_ref().unwrap();
+        assert_eq!(damage.trigger_class.as_deref(), Some("environment_fault"));
+        assert!(!damage.trigger_blocks);
+        assert!(damage.held_by_trigger());
+        assert!(!report.findings[0].blocks(false));
+        assert_eq!(summary.held_by_trigger, 1);
+        assert_eq!(summary.trigger_classes.get("environment_fault"), Some(&1));
+
+        let (summary, report) = run(vec![triggers("**/*.py")], MockProvider::new(Vec::new())).await;
+        assert_eq!(summary.cache_hits, 1);
+        assert_eq!(summary.held_by_trigger, 0);
+        assert!(report.findings[0].blocks(false));
+
+        let (_, report) = run(vec![triggers("**/*.c")], MockProvider::new(Vec::new())).await;
+        assert!(!report.findings[0].blocks(false));
     }
 
     #[test]

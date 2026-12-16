@@ -662,13 +662,15 @@ pub fn refutation_contract() -> Result<ToolContract> {
     })
 }
 
-/// The contract of the damage pass: one damage category per finding.
+/// The contract of the damage pass: one damage category and one trigger
+/// class per finding.
 pub fn damage_contract() -> Result<ToolContract> {
     Ok(ToolContract {
         system_prompt: DAMAGE_SYSTEM_PROMPT,
         tool_name: DAMAGE_TOOL_NAME,
-        description: "Report the one damage category of the finding, with its trigger and \
-                      consequence. Never assign severity, priority or probability.",
+        description: "Report the one damage category of the finding, with its trigger, the \
+                      trigger's class and the consequence. Never assign severity, priority or \
+                      probability.",
         parameters: schema_parameters(DAMAGE_SCHEMA)?,
     })
 }
