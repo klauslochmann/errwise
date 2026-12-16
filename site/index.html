@@ -75,8 +75,8 @@
   <div class="wrap">
     <a class="brand" href="./">errwise</a>
     <nav>
-      <a class="hide-sm" href="#stages">Checks</a>
-      <a href="#how">How it works</a>
+      <a class="hide-sm" href="#detection">Detection</a>
+      <a href="#gating">Gating</a>
       <a class="hide-sm" href="#install">Install</a>
       <a href="https://github.com/klauslochmann/errwise/blob/master/docs/documentation.md">Docs</a>
       <a href="https://github.com/klauslochmann/errwise">GitHub</a>
@@ -123,11 +123,6 @@
           <p>By default it blocks only when a majority of runs reported it and a refutation pass, which
             reads the surrounding code, could not refute it.</p>
         </div>
-        <div class="card">
-          <h3>Citations are checked by code</h3>
-          <p>Every cited file, line and quote must exist in the source, and the model must have read the
-            file first. Invalid submissions never pass silently.</p>
-        </div>
       </div>
     </div>
   </section>
@@ -140,76 +135,102 @@
 EH-PARTIAL-WRITE · src/tools/edit.rs:29–32
 
 The edit is committed with std::fs::write, which opens the target with truncate
-semantics before writing the replacement. If the write fails partway through,
-the original file content is already destroyed and the file is left truncated.
+semantics before writing the replacement. If the write fails partway through (disk
+full, I/O error, the process is killed), the original file content is already
+destroyed and the file is left truncated or partially written.
 
-- Rule: EH-PARTIAL-WRITE · blocking
+- Rule: EH-PARTIAL-WRITE · damage data_loss, blocks
 - Agreement: 3/3 runs (required 2)
 - Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
+- Damage: data_loss — the original file is left truncated
+- Trigger: environment_fault — the disk fills up during the write
 - Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
 - Suggestion: write to a temporary file in the same directory and atomically
   rename it over the target</code></pre>
-      <p class="caption">Abridged from <code>review.md</code>. Results are also written as JSON and SARIF.</p>
+      <p class="caption">Abridged from <code>review.md</code>. All three runs reported it, the refutation
+        pass could not refute it, and it loses data. A full disk is an <code>environment_fault</code>, which
+        alone would not block; but the rule file names <code>data_loss</code> for this rule, so the run
+        exits <code>1</code>. Results are also written as JSON and SARIF.</p>
     </div>
   </section>
 
-  <section id="stages">
+  <section id="detection">
     <div class="wrap">
-      <h2>How a finding is checked</h2>
+      <h2>Reliably detecting findings</h2>
       <div class="grid">
         <div class="card">
-          <h3>1 · Find candidates</h3>
-          <p>Several independent runs review the same code. Code checks that every cited file, line and
-            quote exists. A finding needs a majority of the runs; one seen by a single run is a hint.</p>
+          <h3>Units</h3>
+          <p>A repository is split into units small enough to read in full: a model groups the files, a
+            packer cuts the groups to a size budget, and each unit is reviewed on its own.</p>
         </div>
         <div class="card">
-          <h3>2 · Try to refute it</h3>
+          <h3>Scanning with an agent</h3>
+          <p>The model reads the files and reports findings. Code checks that every cited file, line and
+            quote exists and that the model read the file first. Several independent runs review the same
+            code; a finding needs a majority of them, one seen by a single run is a hint.</p>
+        </div>
+        <div class="card">
+          <h3>Refutation</h3>
           <p>A second pass reads the callers, the configuration and the surrounding code and returns
             refuted, stands or unsure. <em>Refuted</em> makes it a likely false positive, <em>unsure</em>
-            keeps it from blocking.</p>
+            keeps it from blocking. It never adds a block.</p>
         </div>
         <div class="card">
-          <h3>3 · Classify the damage</h3>
-          <p>A separate call names what the defect does in normal use: data loss, data corruption, hang,
-            crash, silent failure, or none, with the trigger and the consequence. It needs a realistic
-            trigger, and it decides whether the finding blocks.</p>
-        </div>
-        <div class="card">
-          <h3>4 · Reproduce it with a test <span class="pill">optional</span></h3>
-          <p>A model writes a test and runs it; errwise runs it again. A passing test makes the finding a
-            likely false positive. This hands the model a shell (<code>--unsafe</code>), so run it in a
-            container.</p>
+          <h3>Test case creation <span class="pill">optional</span></h3>
+          <p>A model writes a test for the finding and runs it; errwise runs it again. A passing test makes
+            the finding a likely false positive, and reproducing tests can go into your own test suite. This
+            hands the model a shell (<code>--unsafe</code>), so run it in a container.</p>
         </div>
       </div>
-      <p class="caption">At the end a surviving finding blocks the build when its rule or the damage
-        pass names real damage. A rule can only raise a finding to blocking, never lower one.</p>
     </div>
   </section>
 
-  <section id="how">
+  <section id="gating">
     <div class="wrap">
-      <h2>How it works</h2>
+      <h2>Gating a pull request</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Damage</h3>
+          <p>A separate call names what the defect does: data loss, data corruption, hang, crash, silent
+            failure, or none, with the trigger and the consequence. Your rule file can add your own
+            categories.</p>
+        </div>
+        <div class="card">
+          <h3>Trigger</h3>
+          <p>It also classifies what sets the damage off: normal use, an environment fault, a dependency
+            outage, a misconfiguration, or a contrived case. Only normal use blocks by default; your rule
+            file can let other classes block in its files.</p>
+        </div>
+        <div class="card">
+          <h3>Rules</h3>
+          <p>A rule can name its damage up front; then every finding of the rule blocks. A rule can only
+            raise a finding to blocking, never lower one. Rules are drafted by <code>errwise curate</code>
+            and accepted by a human.</p>
+        </div>
+      </div>
+      <p>Code then decides, in this order:</p>
       <ol class="steps">
-        <li><strong>First review — what was seen?</strong> <code>errwise review</code> without rules
-          reviews the code and records every finding with its refutation verdict and its damage.</li>
-        <li><strong>Curate — what is worth a rule?</strong> <code>errwise curate</code> drafts a rule file
-          from the findings, asks you what the code does not settle, and a human accepts it.</li>
-        <li><strong>Review — what blocks the build?</strong> <code>errwise review</code> applies the
-          accepted rules in CI. Exit <code>0</code> no blocking finding, <code>1</code> at least one,
-          <code>2</code> a technical failure.</li>
+        <li>a test could not reproduce it, or the refutation pass refuted it → <strong>likely false positive</strong>;</li>
+        <li>the refutation pass was unsure, the baseline already knows it, or too few runs reported it → <strong>non-blocking</strong>;</li>
+        <li>its rule names a damage category, or the damage pass found real damage with a trigger that may block → <strong>blocking</strong>;</li>
+        <li>otherwise → <strong>non-blocking</strong>.</li>
       </ol>
-      <table>
-        <tr><th>Step</th><th>Decided by</th></tr>
-        <tr><td>Which sites are findings, and which rule each belongs to</td><td>the model</td></tr>
-        <tr><td>That every cited file, line and quote exists</td><td>code</td></tr>
-        <tr><td>Whether enough runs agree</td><td>code</td></tr>
-        <tr><td>Whether a finding is refuted, stands or is unsure</td><td>the model, after reading code</td></tr>
-        <tr><td>What damage a finding does in normal use</td><td>the model, after reading code</td></tr>
-        <tr><td>Whether a rule names its damage up front</td><td>your rule file</td></tr>
-        <tr><td>Whether a finding blocks, from all of the above</td><td>code</td></tr>
-        <tr><td>The exit code</td><td>code</td></tr>
-      </table>
+      <p class="caption">Exit <code>0</code> no blocking finding, <code>1</code> at least one, <code>2</code> a technical failure.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>What it does not promise</h2>
+      <div class="note">
+        errwise is an LLM reviewer with guard rails, not a static analyser. It is not deterministic: the
+        same code can produce different findings on different runs. It does not find everything, and its
+        precision is not measured for your code. Several runs, the refutation pass and a baseline reduce
+        this; they do not remove it.
+        <a href="https://github.com/klauslochmann/errwise#what-it-does-not-promise">Read the details</a>
+        before you make it a required check.
+      </div>
     </div>
   </section>
 
@@ -242,17 +263,18 @@ errwise review repo --repo . --include 'docs/demo/payments/**' \
     </div>
   </section>
 
-  <section>
+  <section id="quickstart">
     <div class="wrap">
-      <h2>What it does not promise</h2>
-      <div class="note">
-        errwise is an LLM reviewer with guard rails, not a static analyser. It is not deterministic: the
-        same code can produce different findings on different runs. It does not find everything, and its
-        precision is not measured for your code. Several runs, the refutation pass and a baseline reduce
-        this; they do not remove it.
-        <a href="https://github.com/klauslochmann/errwise#what-it-does-not-promise">Read the details</a>
-        before you make it a required check.
-      </div>
+      <h2>Quick start</h2>
+      <ol class="steps">
+        <li><strong>Review without rules.</strong> <code>errwise review repo</code> shows what errwise finds
+          on its own, each finding with its refutation verdict, damage and trigger.</li>
+        <li><strong>Curate.</strong> <code>errwise curate</code> drafts a rule file from the findings, checks
+          that every rule cites what it was learned from, and asks you what the code does not settle. You
+          read the candidate and accept it.</li>
+        <li><strong>Review with rules in CI.</strong> <code>errwise review --rules errwise-rules.yaml</code>,
+          or <code>errwise review diff</code> for only the changed lines of a pull request.</li>
+      </ol>
     </div>
   </section>
 
