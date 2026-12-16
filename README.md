@@ -59,75 +59,104 @@ All three runs reported it, the refutation pass read the surrounding code and co
 and it loses data. Its trigger, a full disk, is an `environment_fault`, which alone would not block;
 but the rule file names `data_loss` for `EH-PARTIAL-WRITE`, so the run exits `1`.
 
-## How a finding is checked
+## Reliably detecting findings
 
-Every finding goes through up to four stages before the gate decides:
+The code is reviewed in units small enough to read in full, several independent runs have to agree,
+a second pass tries to refute every finding, and on request a test reproduces it.
 
-1. **Find candidates.** Several independent runs review the same code (`--runs 3` by default). Code
-   checks that every cited file, line and quote exists in the source and that the model read the file
-   first. A finding blocks only if a majority of the runs reported it; one that a single run saw is
-   reported as a hint.
-2. **Try to refute it.** A second pass reads the callers, the configuration and the surrounding code
-   and returns `refuted`, `stands` or `unsure`. `refuted` makes it a likely false positive, `unsure`
-   keeps it from blocking.
-3. **Classify the damage.** A separate call names what the defect does in normal use: `data_loss`,
-   `data_corruption`, `hang`, `crash`, `silent_failure`, `none` or `unsure`, with the trigger and the
-   consequence in one sentence each, and classifies the trigger: `normal_use`, `environment_fault`
-   (a full disk, an I/O error), `dependency_outage`, `misconfiguration` or `contrived`. Damage
-   blocks only with a `normal_use` trigger, unless a rule file adds another class for its files.
-4. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
-   for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
-   makes the finding a likely false positive and removes its block; a reproduced defect never adds
-   one. The model gets a shell for this, so run it inside a container.
+### Units
 
-At the end the gate decides, in this order:
+A whole repository in one model turn loses recall: the context is compacted mid-run and the model
+re-reads files. A repository review is therefore split into **units**: by default a model groups the
+files (skipped when everything fits in one unit), a packer cuts the groups to a size budget, and a
+file too large for one unit is split at block boundaries. Each unit is reviewed on its own, up to five
+at a time (`--unit-parallel`), and the results are merged in plan order. A diff review is one turn.
+
+### Scanning with an agent
+
+The model reviews each unit as an agent: it reads the files, follows the code it needs and reports
+findings, each with the rule it belongs to. Code checks that every cited file, line and quote exists
+in the source and that the model read the file first.
+
+Several independent runs review the same code (`--runs 3` by default). A model call decides which
+findings from different runs are the same finding (`--dedup llm`, the default); code counts them. A
+finding can block only if a strict majority of the completed runs reported it; one that a single run
+saw is reported as a hint. With `--runs 1` there is no quorum.
+
+### Refutation
+
+A bounded agentic pass reads the callers, the configuration and the surrounding code and returns
+`refuted`, `stands` or `unsure`. Only `stands` keeps a finding eligible to block: `refuted` makes it a
+likely false positive, `unsure` makes it non-blocking. The pass never adds a block. Its verdict is the
+model's: the quotes it gives are recorded, not verified. A check that returns no verdict at all (a
+provider error, an exhausted budget) removes nothing: the finding keeps its block and the run exits
+`2`. By default (`--refute all`) up to 50 findings per review are checked, the ones that would block
+first; any beyond that keep their decision unchecked, and stderr says so.
+
+### Test case creation (opt-in, unsafe)
+
+`--verify-with-tests --unsafe` lets a model write a small test for every finding the refutation pass
+did not refute, run it, and report `reproduced`, `not_reproduced` or `inconclusive`. A test fails
+while the defect is present. Errwise runs the command once more and refuses a verdict whose exit
+status contradicts it. The tests stay in `<output>/verify/`. A finding whose test passed
+(`not_reproduced`) becomes a likely false positive; a reproduced defect never adds a block.
+
+`--integrate-tests --unsafe` adds each test to the project's own test suite instead, in a copy of the
+project, using its framework and runner. Errwise accepts the verdict only if the copy changed nothing
+but the test files, and writes the tests that reproduced their finding to `verify/tests.patch` for
+`git apply`. They fail until the defect is fixed, so they belong in the same change as the fix.
+
+**Both give the model a shell that runs as your user, with no isolation.** Run them only inside a
+throwaway container. [The documentation](docs/documentation.md#verification-with-tests) has a
+`docker run` example.
+
+## Gating a pull request
+
+A finding that survived detection blocks the build when it does real damage in normal use. Three
+things decide that: the damage, its trigger, and the project's rules.
+
+### Damage
+
+A separate model call reads the code and names what the defect does: `data_loss`,
+`data_corruption`, `hang`, `crash`, `silent_failure`, `none` or `unsure`, with the trigger and the
+consequence in one sentence each. A rule file can add the project's own categories
+(`damage_categories`, for example `privilege_escalation`); the damage pass offers them first, and
+they block like the built-in ones. `errwise damage` classifies an existing review again.
+
+### Trigger
+
+The same call classifies what sets the damage off: `normal_use`, `environment_fault` (a full disk, an
+I/O error), `dependency_outage`, `misconfiguration` or `contrived`. By default only `normal_use`
+blocks. A rule file can let other classes block in its files, for example
+`blocking_triggers: [environment_fault]` for storage code, where a full disk loses user data.
+`review.md` shows the damage and the trigger of every finding, and marks damage that does not block
+because of its trigger.
+
+### Rules
+
+A rule can name its damage up front with `damage: <category>`; then every finding of the rule blocks,
+whatever the damage pass says, as in the example above. A rule can only raise a finding to blocking,
+never lower one. A finding that names no rule, an unknown one, or sits outside the rule file's
+`applies_to` is decided by the damage pass alone, as is every finding of a run without a rule file.
+With several runs, the rule most runs named for the finding decides, and the finding's message comes
+from a run that named it. When a rule blocks a finding in which the damage pass sees no damage,
+`review.md` says so. Rule files come from [`errwise curate`](#curating-rules).
+
+### The decision
+
+Code applies these steps in order:
 
 1. a test could not reproduce it → **likely false positive**;
 2. the refutation pass refuted it → **likely false positive**;
 3. the refutation pass was unsure, the baseline already knows it (`--baseline-aware`), or too few
    runs reported it → **non-blocking**;
-4. the rule it names has a damage category → **blocking**;
-5. the damage pass found real damage with a trigger class that may block (`normal_use`, or one a
-   rule file adds) → **blocking**;
+4. its rule names a damage category → **blocking**;
+5. the damage pass found real damage with a trigger class that may block → **blocking**;
 6. otherwise → **non-blocking**.
 
-## What is checked, and by whom
-
-| Step | Decided by |
-| --- | --- |
-| Which sites are findings, and which rule each belongs to | the model |
-| That every cited file, line and quote exists in the source, and that the model read the file first | code |
-| Whether findings from different runs are the same finding (`--dedup llm`, the default) | the model |
-| Whether enough runs agree (strict majority of the completed runs) | code |
-| Whether a finding is refuted, stands or is unsure | the model, after it has read code |
-| Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
-| What damage the finding does, and what class of trigger sets it off | the model, after it has read code |
-| Which trigger classes may block besides `normal_use` | the rule file (`blocking_triggers`) |
-| Whether the finding's rule names a damage category up front | the rule file |
-| Whether the finding blocks, from all of the above | code |
-| The exit code | code |
-
-**Agreement.** With `--runs 3` (the default) a finding blocks only if at least two runs reported it.
-A finding one run saw is reported as a hint and does not block. With `--runs 1` there is no quorum.
-
-**Refutation.** A bounded agentic pass reads the caller, the configuration and the surrounding code
-and returns `refuted`, `stands` or `unsure`. Only `stands` keeps a block; `refuted` and `unsure`
-remove it. The pass never adds a block. Its verdict is the model's: the quotes it gives are recorded,
-not verified. A check that returns no verdict at all (a provider error, an exhausted budget) removes
-nothing: the finding keeps its block and the run exits `2`. By default (`--refute all`) up to 50 findings per review are checked, the ones that
-would block first; any beyond that keep their decision unchecked, and stderr says so.
-
-**Damage and rules.** A finding that is still believed blocks when it does real damage. The damage
-pass decides that for every finding; a rule can decide it up front with `damage: <category>`, and
-then every finding of the rule blocks, whatever the damage pass says. A rule can only raise a finding
-to blocking, never lower one. A finding that names no rule, an unknown one, or sits outside the rule
-file's `applies_to` is decided by the damage pass alone, as is every finding of a run without a rule
-file. With several runs, the rule most runs named for the finding decides, and the finding's message
-comes from a run that named it. A rule file can also
-add the project's own damage categories (`damage_categories`, for example `privilege_escalation`);
-the damage pass offers them first, and they block like the built-in ones. And it can let other
-trigger classes than `normal_use` block in its files (`blocking_triggers: [environment_fault]` for
-storage code, where a full disk loses user data).
+`review.md`, the SARIF file and the exit code use the same category: a likely false positive is
+listed last and is a `note` in SARIF, a non-blocking finding is a `warning`, and a blocking one is an
+`error` and makes the run exit `1`.
 
 ## What it does not promise
 
@@ -209,88 +238,42 @@ errwise-rules.yaml`. It tells the damage pass what C builds do — an `assert` i
 `NDEBUG`, a small `malloc` does not fail — so such findings do not block for a crash that cannot
 happen. `--rules` repeats; the files apply together.
 
-To revise an existing rule file later, pass it to `curate` with `--rules errwise-rules.yaml`: the candidate is
-written to `errwise-rules.next.yaml`, and `--write` replaces the rule file with it instead.
-`--from` takes several files and expands a quoted pattern, so many review rounds can be curated
-together: `--from '.errwise/runs/*/findings.json'`.
-
-In a terminal, `curate` asks its questions one at a time. Elsewhere it writes them to
-`errwise-rules.next.session.yaml`: answer them there and run `errwise curate --resume
-errwise-rules.next.session.yaml`. `--no-questions` asks nothing, for unattended runs. Your answers
-are kept in `errwise-guidance.yaml`, which later curations read; commit it with the rules.
-
 `errwise review diff --base origin/main` reviews only the changed lines. `--head` (default `HEAD`)
 must be the checked-out commit, and the reviewed files must have no uncommitted changes; otherwise
 the run stops with exit `2`.
 
 Exit codes: `0` no blocking finding, `1` at least one, `2` a technical failure (an error, a run that
 failed, a refutation that returned no verdict, or a damage classification that returned no category).
-A failed review is never reported as a clean pass. A run without `--rules` blocks on every finding
-that survives agreement and refutation and does real damage.
+A failed review is never reported as a clean pass.
 
-## How it works
+## Curating rules
 
-Two commands answer three different questions:
+`errwise curate` sends the findings to a model, which drafts a rule file. The same report from
+several review rounds counts once, with how often it recurred; material too large for one call is
+curated in parallel batches whose candidates one more call merges, with every call cached. `--from`
+takes several files and expands a quoted pattern: `--from '.errwise/runs/*/findings.json'`.
 
-1. **What was seen?** `errwise review` without `--rules` reviews the code and writes
-   `findings.json`: every finding with its refutation verdict and the damage it does.
-2. **What is worth a rule?** `errwise curate` sends the findings to a model, which drafts a rule
-   file. The same report from several review rounds counts once, with how often it recurred; material
-   too large for one call is curated in parallel batches whose candidates one more call merges, with
-   every call cached. Code then checks the draft: every rule cites the observations it was learned
-   from, ids are unique, statements are not empty, a rule whose cited observations were all refuted is
-   dropped, refuted observations are kept as `benign_twins` (code that looks like the defect but is
-   not), and a rule resting on a single report may not name a damage category. Where the code does not settle a point,
-   the model asks you, and errwise asks about every single-report rule: a practice, or a one-off bug?
-   Your answers become the project's guidance, so a dropped rule does not come back. A human reads
-   the candidate and accepts it.
-3. **What blocks the build?** `errwise review --rules` appends the rules to the prompt, runs the review, and
-   gates as described above.
+Code then checks the draft: every rule cites the observations it was learned from, ids are unique,
+statements are not empty, a rule whose cited observations were all refuted is dropped, refuted
+observations are kept as `benign_twins` (code that looks like the defect but is not), and a rule
+resting on a single report may not name a damage category.
 
-Every finding ends in one of three categories, and `review.md`, the SARIF file and the exit code use
-the same one:
+Where the code does not settle a point, the model asks you, and errwise asks about every
+single-report rule: a practice, or a one-off bug? In a terminal the questions come one at a time.
+Elsewhere they go to `errwise-rules.next.session.yaml`: answer them there and run `errwise curate
+--resume errwise-rules.next.session.yaml`. `--no-questions` asks nothing, for unattended runs. Your
+answers are kept in `errwise-guidance.yaml`, which later curations read, so a dropped rule does not
+come back; commit it with the rules.
 
-- **likely false positive**: the refutation pass refuted it, or a test from `--verify-with-tests`
-  ran the reported path and passed. Listed last in `review.md`, a `note` in
-  SARIF.
-- **non-blocking**: reported, but it does not stop the build: it missed the run quorum, the
-  refutation was `unsure`, with `--baseline-aware` the baseline already knows it, or neither its
-  rule nor the damage pass names real damage. A `warning` in SARIF.
-- **blocking**: it stops the build. An `error` in SARIF, and the exit code is `1`.
-
-### Units
-
-A whole repository in one model turn loses recall: the context is compacted mid-run and the model
-re-reads files. A repository review is therefore split into **units**: by default a model groups the
-files (skipped when everything fits in one unit), a packer cuts the groups to a size budget, and a
-file too large for one unit is split at block boundaries. Each unit is reviewed on its own, up to five
-at a time (`--unit-parallel`), and the results are merged in plan order. A diff review is one turn.
-
-### Tests for findings (opt-in, unsafe)
-
-`errwise review … --verify-with-tests --unsafe` lets a model write a small test for every finding
-the refutation pass did not refute, run it, and report `reproduced`, `not_reproduced` or
-`inconclusive`. A test fails while the defect is present. Errwise runs the command once more and
-refuses a verdict whose exit status contradicts it. The tests stay in `<output>/verify/`, and the
-verdict appears in `review.md`, `findings.json` and SARIF. A finding whose test passed
-(`not_reproduced`) is downgraded to a likely false positive and no longer blocks; the other verdicts
-leave the finding as it was.
-
-`--integrate-tests --unsafe` goes one step further. The model adds each test to the project's own
-test suite, in a copy of the project, using its framework and runner. Errwise accepts the verdict
-only if the copy changed nothing but the test files, and writes the tests that reproduced their
-finding to `verify/tests.patch` for `git apply`. These tests fail until the defect is fixed, so they
-belong in the same change as the fix.
-
-**Both give the model a shell that runs as your user, with no isolation.** Run them only inside a
-throwaway container. [The documentation](docs/documentation.md#verification-with-tests) has a
-`docker run` example.
+To revise an existing rule file, pass it with `--rules errwise-rules.yaml`: the candidate is written
+to `errwise-rules.next.yaml`, and `--write` replaces the rule file with it instead. A human reads the
+candidate and accepts it.
 
 ## Status
 
 Built: `curate` with batched curation, questions, a terminal dialogue and project
 guidance, `review` with the damage gate, the run quorum, the refutation pass and baselines, the
-damage classification (on every review, and `errwise damage` for an existing review), reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
+damage classification, reproduction by tests (`--verify-with-tests`, `--integrate-tests`),
 token and cost totals, SARIF output, the GitHub Action and the gym.
 
 Not built: any measured threshold a rule must meet before it may block. The gym measures, it does
