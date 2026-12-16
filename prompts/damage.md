@@ -43,16 +43,17 @@ occur:
   usual behaviour of peers and services: a client that disconnects, a single
   timeout, a malformed or empty input file, a race under ordinary load. Rare is
   fine: an input few users give is still normal use.
-- environment_fault: the machine or the operating system fails: out of memory,
-  a full disk, an I/O error, a file-descriptor or process limit.
+- environment_fault: the machine or the operating system fails: a full disk, an
+  I/O error, a file-descriptor or process limit, or memory running out for an
+  allocation whose size the input sets.
 - dependency_outage: a service the code depends on is down, or overloaded beyond
   what its client retries: an unreachable database, throttling that outlasts
   the SDK's own retries.
 - misconfiguration: an operator sets an invalid or unusual value: a bad pattern
   in a setting, a missing environment variable, a wrong path.
 - contrived: only a programmer error, a broken internal invariant, a value the
-  API never returns, or a call that cannot fail with these arguments sets it
-  off.
+  API never returns, a call that cannot fail with these arguments, or a failed
+  allocation of a fixed or small size sets it off.
 
 When more than one class fits — a defect that a user input and a full disk can
 both set off — take the first in this order. Classify the trigger the damage

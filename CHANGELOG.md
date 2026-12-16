@@ -10,6 +10,10 @@
   damage set off by a full disk, an I/O error, an outage beyond the client's retries, an invalid
   setting or a contrived path is reported as non-blocking (`review.md`: `not blocking: trigger
   class`). A rule that names a damage category still blocks whatever the trigger.
+- A failed allocation of a fixed or small size is a `contrived` trigger, not an
+  `environment_fault`: memory running out is an environment fault only for an allocation whose
+  size the input sets. A project that lets `environment_fault` block for a full disk no longer
+  blocks every unchecked `malloc` with it. `builtin:c` says the same in its allocation note.
 - `findings.json` carries `trigger_class` and `trigger_blocks` on `damage`; `findings.jsonl`
   `damage_trigger_class` and `damage_trigger_blocks`; SARIF `triggerClass` and `triggerBlocks`;
   `run.json` a count per trigger class and `held_by_trigger`. Findings classified by an older
