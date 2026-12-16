@@ -48,8 +48,8 @@ formats the error and the user is left with a corrupted file.
 - Agreement: 3/3 runs (required 2)
 - Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
-- Damage: data_loss — the original file is left truncated (trigger: the disk
-  fills up during the write; class environment_fault)
+- Damage: data_loss — the original file is left truncated
+- Trigger: environment_fault — the disk fills up during the write
 - Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
 - Suggestion: write the new content to a temporary file in the same directory and
   atomically rename it over the target, so a failed write leaves the original intact
@@ -122,7 +122,8 @@ pass decides that for every finding; a rule can decide it up front with `damage:
 then every finding of the rule blocks, whatever the damage pass says. A rule can only raise a finding
 to blocking, never lower one. A finding that names no rule, an unknown one, or sits outside the rule
 file's `applies_to` is decided by the damage pass alone, as is every finding of a run without a rule
-file. With several runs, one run naming a rule with a damage category is enough. A rule file can also
+file. With several runs, the rule most runs named for the finding decides, and the finding's message
+comes from a run that named it. A rule file can also
 add the project's own damage categories (`damage_categories`, for example `privilege_escalation`);
 the damage pass offers them first, and they block like the built-in ones. And it can let other
 trigger classes than `normal_use` block in its files (`blocking_triggers: [environment_fault]` for

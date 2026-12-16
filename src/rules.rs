@@ -549,29 +549,6 @@ impl LoadedRules {
         }
     }
 
-    /// The rule side of the gate for a finding several runs reported, from the
-    /// rule each of them named.
-    ///
-    /// A rule can only raise, so one run naming a rule with a damage category
-    /// is enough: a disagreement never lowers the gate. Otherwise the first
-    /// routed rule is kept for the report.
-    pub fn gate_for_claims(&self, claims: &[Option<&str>], path: &str) -> Gate {
-        let gates: Vec<Gate> = claims
-            .iter()
-            .map(|claim| self.gate_for(*claim, path))
-            .collect();
-        if let Some(blocking) = gates.iter().find(|gate| gate.blocks()) {
-            return blocking.clone();
-        }
-        if let Some(routed) = gates.iter().find(|gate| gate.rule_id.is_some()) {
-            return routed.clone();
-        }
-        Gate {
-            rule_id: None,
-            damage: None,
-        }
-    }
-
     /// One line for the run log: how many rules, how many name a damage
     /// category, and how many damage notes the files carry.
     pub fn summary(&self) -> String {
@@ -854,19 +831,6 @@ rules:
             assert!(gate.rule_id.is_none(), "{claim:?} {path}");
             assert!(!gate.blocks(), "{claim:?} {path}");
         }
-    }
-
-    #[test]
-    fn one_run_naming_a_rule_with_a_category_is_enough() {
-        let rules = loaded();
-        let path = "src/lib.rs";
-        let mixed = rules.gate_for_claims(&[Some("R2"), Some("R1"), None], path);
-        assert!(mixed.blocks());
-        assert_eq!(mixed.rule_id.as_deref(), Some("R1"));
-        let open = rules.gate_for_claims(&[None, Some("R2")], path);
-        assert!(!open.blocks());
-        assert_eq!(open.rule_id.as_deref(), Some("R2"));
-        assert!(!rules.gate_for_claims(&[], path).blocks());
     }
 
     #[test]

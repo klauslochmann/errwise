@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::baseline::{baseline_summary, BaselineDiff};
@@ -156,23 +157,33 @@ pub fn render_markdown(
                 if damage.category == "error" {
                     let _ = writeln!(out, "- Damage: `error` — {}", damage.reason);
                 } else {
-                    let class = damage
-                        .trigger_class
-                        .as_ref()
-                        .map(|class| format!("; class `{class}`"))
-                        .unwrap_or_default();
                     // Only where the trigger is what keeps the finding from
                     // blocking: a rule's category blocks whatever the trigger.
                     let held = if damage.held_by_trigger() && !finding.damaging() {
                         " · **not blocking: trigger class**"
+                    } else if finding.rule_disputed() {
+                        " · **the rule names damage, the damage pass finds none: check that \
+                         the finding belongs to the rule**"
                     } else {
                         ""
                     };
                     let _ = writeln!(
                         out,
-                        "- Damage: `{}` — {} (trigger: {}{class}){held}",
-                        damage.category, damage.consequence, damage.trigger
+                        "- Damage: `{}` — {}{held}",
+                        damage.category, damage.consequence
                     );
+                    // The trigger on its own line: what has to happen for the
+                    // defect to fire, and its class, which decides with the
+                    // category whether the finding blocks.
+                    match &damage.trigger_class {
+                        Some(class) => {
+                            let _ = writeln!(out, "- Trigger: `{class}` — {}", damage.trigger);
+                        }
+                        None if !damage.trigger.trim().is_empty() => {
+                            let _ = writeln!(out, "- Trigger: {}", damage.trigger);
+                        }
+                        None => {}
+                    }
                 }
             }
             if let Some(verification) = &finding.verification {
@@ -282,19 +293,38 @@ fn damage_line(report: &ScoredReport) -> Option<String> {
     if unclassified > 0 {
         parts.push(format!("{unclassified} not classified"));
     }
-    let held = report
-        .findings
-        .iter()
-        .filter(|finding| {
-            finding.damage.as_ref().is_some_and(Damage::held_by_trigger) && !finding.damaging()
-        })
-        .count();
-    if held > 0 {
-        parts.push(format!(
-            "{held} of them not blocking for their trigger class"
+    // Which categories did not block only for their trigger class, by name:
+    // a bare count after the list reads as if it qualified the last entry.
+    let mut held: BTreeMap<&str, usize> = BTreeMap::new();
+    for finding in &report.findings {
+        if let Some(damage) = &finding.damage {
+            if damage.held_by_trigger() && !finding.damaging() {
+                *held.entry(damage.category.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut line = format!("Damage: {}", parts.join(", "));
+    if !held.is_empty() {
+        let held: Vec<String> = held
+            .iter()
+            .map(|(category, n)| format!("{n} {category}"))
+            .collect();
+        line.push_str(&format!(
+            "; not blocking for their trigger class: {}",
+            held.join(", ")
         ));
     }
-    Some(format!("Damage: {}", parts.join(", ")))
+    let disputed = report
+        .findings
+        .iter()
+        .filter(|finding| finding.rule_disputed())
+        .count();
+    if disputed > 0 {
+        line.push_str(&format!(
+            "; {disputed} blocking by rule although the damage pass finds no damage"
+        ));
+    }
+    Some(line)
 }
 
 #[cfg(test)]
@@ -350,7 +380,63 @@ mod tests {
             "{markdown}"
         );
         assert!(
-            markdown.contains("- Damage: `data_loss` — the payment is lost (trigger: disk full)")
+            markdown.contains("- Damage: `data_loss` — the payment is lost\n- Trigger: disk full")
+        );
+    }
+
+    /// The trigger has its own line with its class; the summary names the
+    /// categories held back by their trigger class.
+    #[test]
+    fn the_trigger_and_its_class_have_their_own_line() {
+        let mut report = report(&[Some("crash"), Some("crash"), Some("none")]);
+        for (finding, class) in report
+            .findings
+            .iter_mut()
+            .zip(["normal_use", "environment_fault"])
+        {
+            let damage = finding.damage.as_mut().unwrap();
+            damage.trigger_class = Some(class.into());
+            damage.trigger_blocks = class == "normal_use";
+        }
+        let markdown = render_markdown(&report, None, false);
+        assert!(
+            markdown.contains("- Trigger: `normal_use` — disk full"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- Trigger: `environment_fault` — disk full"),
+            "{markdown}"
+        );
+        assert!(
+            markdown
+                .contains("Damage: 2 crash, 1 none; not blocking for their trigger class: 1 crash"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("**not blocking: trigger class**"),
+            "{markdown}"
+        );
+    }
+
+    /// A rule that names damage on a finding the damage pass finds harmless
+    /// still blocks, and the report says that the two disagree.
+    #[test]
+    fn a_rule_the_damage_pass_contradicts_is_flagged() {
+        let mut report = report(&[Some("none")]);
+        report.findings[0].gate = Some(crate::model::Gate {
+            rule_id: Some("R1".into()),
+            damage: Some("privilege_escalation".into()),
+        });
+        assert!(report.findings[0].blocks(false));
+        assert!(report.findings[0].rule_disputed());
+        let markdown = render_markdown(&report, None, false);
+        assert!(
+            markdown.contains("check that the finding belongs to the rule"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("1 blocking by rule although the damage pass finds no damage"),
+            "{markdown}"
         );
     }
 
