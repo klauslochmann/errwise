@@ -184,10 +184,15 @@ fn observations_from(path: &Path, label: &str) -> Result<Vec<ObservationRef>> {
                     .refutation
                     .as_ref()
                     .map(|refutation| refutation.verdict.clone()),
-                damage: finding
-                    .damage
-                    .as_ref()
-                    .map(|damage| damage.category.clone()),
+                // Damage whose trigger class may not block is not damage
+                // in normal use, so it cannot support a rule's category.
+                damage: finding.damage.as_ref().map(|damage| {
+                    if damage.held_by_trigger() {
+                        "none".to_string()
+                    } else {
+                        damage.category.clone()
+                    }
+                }),
                 merged: Vec::new(),
             })
             .collect());
@@ -920,6 +925,7 @@ impl Curation {
                 applies_to: existing.applies_to.clone(),
                 damage_categories: existing.damage_categories.clone(),
                 damage_notes: existing.damage_notes.clone(),
+                blocking_triggers: existing.blocking_triggers.clone(),
                 rules,
             },
             report,
@@ -981,6 +987,7 @@ pub fn load_or_start(path: Option<&Path>, scope: crate::ReviewScope) -> Result<R
             applies_to: vec!["**".into()],
             damage_categories: Vec::new(),
             damage_notes: Vec::new(),
+            blocking_triggers: Vec::new(),
             rules: Vec::new(),
         });
     };
@@ -1015,6 +1022,7 @@ mod tests {
             applies_to: vec!["**/*.rs".into()],
             damage_categories: vec![],
             damage_notes: vec![],
+            blocking_triggers: vec![],
             rules: vec![Rule {
                 id: "old-rule".into(),
                 statement: "An old rule.".into(),
@@ -1592,6 +1600,18 @@ mod tests {
         assert_eq!(observation.refutation.as_deref(), Some("refuted"));
         assert_eq!(observation.damage.as_deref(), Some("silent_failure"));
         assert!(observation.refuted());
+    }
+
+    /// Damage that did not block for its trigger class is no damage to a
+    /// rule: the observation says `none`.
+    #[test]
+    fn damage_held_by_its_trigger_is_no_damage_to_curate() {
+        let mut body = findings_body();
+        body["findings"][0]["damage"]["trigger_class"] = serde_json::json!("environment_fault");
+        body["findings"][0]["damage"]["trigger_blocks"] = serde_json::json!(false);
+        let (_dir, path) = material_file("findings.json", body);
+        let material = load_material(&[path], 64_000).unwrap();
+        assert_eq!(material.observations[0].damage.as_deref(), Some("none"));
     }
 
     #[test]

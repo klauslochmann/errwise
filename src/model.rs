@@ -182,6 +182,17 @@ pub struct Damage {
     /// `none`, `unsure`, or `error` when the pass produced no category at all.
     pub category: String,
     pub trigger: String,
+    /// What has to happen for the defect to fire: one of
+    /// [`Damage::TRIGGER_CLASSES`]. `None` in a classification written before
+    /// errwise 0.10, which had no trigger classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_class: Option<String>,
+    /// Whether the trigger class may block for this finding's file: the
+    /// default [`Damage::DEFAULT_BLOCKING_TRIGGERS`], plus what the rule files
+    /// governing the file add. A damaging category with a trigger that may
+    /// not block does not block. True in a classification without a class.
+    #[serde(default = "yes")]
+    pub trigger_blocks: bool,
     pub consequence: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +219,19 @@ impl Damage {
     /// not decide, or the call failed.
     pub const HARMLESS: [&'static str; 3] = ["none", "unsure", "error"];
 
+    /// What has to happen for a defect to fire, as the damage pass classifies
+    /// it, in the order the prompt ranks them: the most ordinary first.
+    pub const TRIGGER_CLASSES: [&'static str; 5] = [
+        "normal_use",
+        "environment_fault",
+        "dependency_outage",
+        "misconfiguration",
+        "contrived",
+    ];
+
+    /// The trigger classes that may block without a rule file adding more.
+    pub const DEFAULT_BLOCKING_TRIGGERS: [&'static str; 1] = ["normal_use"];
+
     /// Whether the category names real damage: a built-in one of
     /// [`Self::DAMAGING`], or one a rule file added. The damage pass only
     /// accepts a category its schema offers, so anything not harmless is
@@ -215,6 +239,21 @@ impl Damage {
     pub fn damaging(&self) -> bool {
         is_damaging(&self.category)
     }
+
+    /// Whether this classification makes the finding block: a damaging
+    /// category with a trigger class that may block for the finding's file.
+    pub fn blocks(&self) -> bool {
+        self.damaging() && self.trigger_blocks
+    }
+
+    /// Damage that does not block only because of its trigger class.
+    pub fn held_by_trigger(&self) -> bool {
+        self.damaging() && !self.trigger_blocks
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Whether a damage category names real damage. See [`Damage::damaging`].
@@ -437,10 +476,12 @@ impl ScoredFinding {
     }
 
     /// Whether the rule the finding names, or the damage pass, says the finding
-    /// does real damage. `none`, `unsure` and `error` are not damage.
+    /// does real damage. `none`, `unsure` and `error` are not damage, and
+    /// neither is damage whose trigger class may not block for this file. A
+    /// rule's category blocks whatever the trigger: the rule only raises.
     pub fn damaging(&self) -> bool {
         self.gate.as_ref().is_some_and(Gate::blocks)
-            || self.damage.as_ref().is_some_and(Damage::damaging)
+            || self.damage.as_ref().is_some_and(Damage::blocks)
     }
 
     /// Whether this single finding blocks: it is still a candidate
@@ -456,7 +497,8 @@ impl ScoredFinding {
     /// 3. the counter-check could not settle it, the baseline knows it
     ///    (`baseline_aware`), or too few runs agreed: non-blocking;
     /// 4. its rule names a damage category: blocking;
-    /// 5. the damage pass found real damage: blocking;
+    /// 5. the damage pass found real damage with a trigger class that may
+    ///    block for the file: blocking;
     /// 6. otherwise: non-blocking.
     ///
     /// Blocking is exactly [`Self::blocks`], so the report and the exit code
@@ -624,6 +666,8 @@ mod tests {
         Damage {
             category: category.into(),
             trigger: String::new(),
+            trigger_class: Some("normal_use".into()),
+            trigger_blocks: true,
             consequence: String::new(),
             reason: String::new(),
             evidence: Vec::new(),
@@ -677,6 +721,44 @@ mod tests {
             assert!(!scored.blocks(false), "{category}");
             assert_eq!(scored.category(false), Category::NonBlocking);
         }
+    }
+
+    /// Damaging categories block only with a trigger class that may block;
+    /// a rule's category blocks whatever the trigger.
+    #[test]
+    fn a_trigger_class_that_may_not_block_holds_the_damage_back() {
+        let mut scored = ScoredReport::unscored(&[finding()]).findings.remove(0);
+        let mut held = damage("crash");
+        held.trigger_class = Some("environment_fault".into());
+        held.trigger_blocks = false;
+        assert!(held.damaging());
+        assert!(held.held_by_trigger());
+        scored.damage = Some(held.clone());
+        assert!(!scored.blocks(false));
+        assert_eq!(scored.category(false), Category::NonBlocking);
+
+        let mut ruled = blocking_finding();
+        ruled.damage = Some(held);
+        assert!(ruled.blocks(false));
+
+        // `none` is not held by its trigger: there is no damage to hold.
+        let mut harmless = damage("none");
+        harmless.trigger_blocks = false;
+        assert!(!harmless.held_by_trigger());
+    }
+
+    /// A classification written before trigger classes still reads, and its
+    /// damage blocks as it did.
+    #[test]
+    fn an_old_classification_without_a_trigger_class_still_blocks() {
+        let old: Damage = serde_json::from_value(serde_json::json!({
+            "category": "data_loss", "trigger": "t", "consequence": "c", "reason": "r",
+            "model": "m", "prompt_sha256": "p", "schema_sha256": "s"
+        }))
+        .unwrap();
+        assert_eq!(old.trigger_class, None);
+        assert!(old.trigger_blocks);
+        assert!(old.blocks());
     }
 
     /// A rule only raises: its category blocks even when the damage pass says

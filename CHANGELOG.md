@@ -1,8 +1,26 @@
 # Changelog
 
-## 0.9.2 — unreleased
+## 0.10.0 — unreleased
+
+### Changed — the gate
+
+- The damage pass classifies the trigger of every finding as well: `normal_use`,
+  `environment_fault`, `dependency_outage`, `misconfiguration` or `contrived`. The class is a
+  mandatory field of the answer. **Only damage with a `normal_use` trigger blocks by default**:
+  damage set off by a full disk, an I/O error, an outage beyond the client's retries, an invalid
+  setting or a contrived path is reported as non-blocking (`review.md`: `not blocking: trigger
+  class`). A rule that names a damage category still blocks whatever the trigger.
+- `findings.json` carries `trigger_class` and `trigger_blocks` on `damage`; `findings.jsonl`
+  `damage_trigger_class` and `damage_trigger_blocks`; SARIF `triggerClass` and `triggerBlocks`;
+  `run.json` a count per trigger class and `held_by_trigger`. Findings classified by an older
+  version have no class and block as before.
+- In `curate`, damage that did not block for its trigger counts as no damage.
 
 ### Added
+
+- `blocking_triggers` in a rule file: trigger classes that may block in the files the rule file
+  governs, besides `normal_use` (for example `environment_fault` for storage code). Changing it
+  needs no new model call.
 
 - `--rules` repeats: several rule files apply together, each rule to the files its own file's
   `applies_to` matches. A rule id or a damage category may appear in only one file. `run.json` lists
@@ -12,13 +30,13 @@
 - Standard rule files errwise carries, named `builtin:<name>`. The first is `builtin:c` (damage notes
   for C: `assert` and NDEBUG, allocation failure, calls that do not fail, SIGPIPE). Its text is
   `rules/c.yaml`.
-- A rule file may say `scope: any`, and may carry only damage notes or damage categories, without
-  rules.
+- A rule file may say `scope: any`, and may carry only damage notes, damage categories or blocking
+  triggers, without rules.
 
 ### Changed
 
 - The damage prompt says that a write to a peer that has closed loses nothing, and that a log line
-  or pid file lost to a full disk, or a read error on the program's own configuration, is not damage.
+  or pid file lost to a full disk is not damage.
 
 ## 0.9.1 — 2026-12-15
 

@@ -49,15 +49,15 @@ formats the error and the user is left with a corrupted file.
 - Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
 - Damage: data_loss — the original file is left truncated (trigger: the disk
-  fills up during the write)
+  fills up during the write; class environment_fault)
 - Evidence: src/tools/edit.rs:29: `match std::fs::write(path, updated) {`
 - Suggestion: write the new content to a temporary file in the same directory and
   atomically rename it over the target, so a failed write leaves the original intact
 ```
 
 All three runs reported it, the refutation pass read the surrounding code and could not refute it,
-and it loses data — the damage pass says so, and the rule file names `data_loss` for
-`EH-PARTIAL-WRITE` — so the run exits `1`.
+and it loses data. Its trigger, a full disk, is an `environment_fault`, which alone would not block;
+but the rule file names `data_loss` for `EH-PARTIAL-WRITE`, so the run exits `1`.
 
 ## How a finding is checked
 
@@ -72,8 +72,9 @@ Every finding goes through up to four stages before the gate decides:
    keeps it from blocking.
 3. **Classify the damage.** A separate call names what the defect does in normal use: `data_loss`,
    `data_corruption`, `hang`, `crash`, `silent_failure`, `none` or `unsure`, with the trigger and the
-   consequence in one sentence each. A category other than `none` needs a realistic trigger, such as
-   a documented EIO or a user input. The category decides whether the finding blocks.
+   consequence in one sentence each, and classifies the trigger: `normal_use`, `environment_fault`
+   (a full disk, an I/O error), `dependency_outage`, `misconfiguration` or `contrived`. Damage
+   blocks only with a `normal_use` trigger, unless a rule file adds another class for its files.
 4. **Reproduce it with a test (optional).** With `--verify-with-tests --unsafe`, a model writes a test
    for the finding and runs it; errwise runs it again and checks the exit status. A test that passes
    makes the finding a likely false positive and removes its block; a reproduced defect never adds
@@ -86,7 +87,8 @@ At the end the gate decides, in this order:
 3. the refutation pass was unsure, the baseline already knows it (`--baseline-aware`), or too few
    runs reported it → **non-blocking**;
 4. the rule it names has a damage category → **blocking**;
-5. the damage pass found real damage → **blocking**;
+5. the damage pass found real damage with a trigger class that may block (`normal_use`, or one a
+   rule file adds) → **blocking**;
 6. otherwise → **non-blocking**.
 
 ## What is checked, and by whom
@@ -99,7 +101,8 @@ At the end the gate decides, in this order:
 | Whether enough runs agree (strict majority of the completed runs) | code |
 | Whether a finding is refuted, stands or is unsure | the model, after it has read code |
 | Whether a test reproduces the finding (opt-in, `--verify-with-tests --unsafe`); a test that passes makes it a likely false positive | the model writes and runs the test; code runs it again and checks the exit status |
-| What damage the finding does in normal use | the model, after it has read code |
+| What damage the finding does, and what class of trigger sets it off | the model, after it has read code |
+| Which trigger classes may block besides `normal_use` | the rule file (`blocking_triggers`) |
 | Whether the finding's rule names a damage category up front | the rule file |
 | Whether the finding blocks, from all of the above | code |
 | The exit code | code |
@@ -121,7 +124,9 @@ to blocking, never lower one. A finding that names no rule, an unknown one, or s
 file's `applies_to` is decided by the damage pass alone, as is every finding of a run without a rule
 file. With several runs, one run naming a rule with a damage category is enough. A rule file can also
 add the project's own damage categories (`damage_categories`, for example `privilege_escalation`);
-the damage pass offers them first, and they block like the built-in ones.
+the damage pass offers them first, and they block like the built-in ones. And it can let other
+trigger classes than `normal_use` block in its files (`blocking_triggers: [environment_fault]` for
+storage code, where a full disk loses user data).
 
 ## What it does not promise
 

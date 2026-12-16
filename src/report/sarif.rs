@@ -96,6 +96,8 @@ pub fn render_sarif(report: &ScoredReport, baseline_aware: bool) -> Value {
                     "damage": finding.damage.as_ref().map(|damage| json!({
                         "category": damage.category,
                         "trigger": damage.trigger,
+                        "triggerClass": damage.trigger_class,
+                        "triggerBlocks": damage.trigger_blocks,
                         "consequence": damage.consequence,
                         "reason": damage.reason,
                     })),

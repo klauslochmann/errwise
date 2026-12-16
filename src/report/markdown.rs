@@ -156,9 +156,21 @@ pub fn render_markdown(
                 if damage.category == "error" {
                     let _ = writeln!(out, "- Damage: `error` — {}", damage.reason);
                 } else {
+                    let class = damage
+                        .trigger_class
+                        .as_ref()
+                        .map(|class| format!("; class `{class}`"))
+                        .unwrap_or_default();
+                    // Only where the trigger is what keeps the finding from
+                    // blocking: a rule's category blocks whatever the trigger.
+                    let held = if damage.held_by_trigger() && !finding.damaging() {
+                        " · **not blocking: trigger class**"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         out,
-                        "- Damage: `{}` — {} (trigger: {})",
+                        "- Damage: `{}` — {} (trigger: {}{class}){held}",
                         damage.category, damage.consequence, damage.trigger
                     );
                 }
@@ -270,6 +282,18 @@ fn damage_line(report: &ScoredReport) -> Option<String> {
     if unclassified > 0 {
         parts.push(format!("{unclassified} not classified"));
     }
+    let held = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.damage.as_ref().is_some_and(Damage::held_by_trigger) && !finding.damaging()
+        })
+        .count();
+    if held > 0 {
+        parts.push(format!(
+            "{held} of them not blocking for their trigger class"
+        ));
+    }
     Some(format!("Damage: {}", parts.join(", ")))
 }
 
@@ -295,6 +319,8 @@ mod tests {
             finding.damage = category.map(|category| Damage {
                 category: category.into(),
                 trigger: "disk full".into(),
+                trigger_class: None,
+                trigger_blocks: true,
                 consequence: "the payment is lost".into(),
                 reason: "r".into(),
                 evidence: Vec::new(),
