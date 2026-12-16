@@ -198,7 +198,12 @@ errwise review repo --rules errwise-rules.yaml \
   --repo . --include 'src/**' --provider openrouter --model <model>
 ```
 
-To revise an existing rule file later, pass it with `--rules errwise-rules.yaml`: the candidate is
+For C code, add the standard rule file errwise carries: `--rules builtin:c --rules
+errwise-rules.yaml`. It tells the damage pass what C builds do — an `assert` is gone with
+`NDEBUG`, a small `malloc` does not fail — so such findings do not block for a crash that cannot
+happen. `--rules` repeats; the files apply together.
+
+To revise an existing rule file later, pass it to `curate` with `--rules errwise-rules.yaml`: the candidate is
 written to `errwise-rules.next.yaml`, and `--write` replaces the rule file with it instead.
 `--from` takes several files and expands a quoted pattern, so many review rounds can be curated
 together: `--from '.errwise/runs/*/findings.json'`.

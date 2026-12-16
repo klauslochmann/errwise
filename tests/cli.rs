@@ -4210,3 +4210,106 @@ fn a_project_damage_category_blocks() {
         "{markdown}"
     );
 }
+
+/// `--rules` repeats: a standard rule file and the project's own apply
+/// together, `run.json` names both, and each file's damage notes reach the
+/// damage pass for the files it governs only.
+#[test]
+fn a_standard_and_a_project_rule_file_apply_together() {
+    let (url, requests, _handle) = mock_server(
+        [read_body(), submission_body()]
+            .into_iter()
+            .chain(damage_bodies("silent_failure"))
+            .collect(),
+    );
+    let repo = single_file_repo();
+    let output_dir = tempfile::tempdir().unwrap();
+    let rules = output_dir.path().join("rules.yaml");
+    std::fs::write(
+        &rules,
+        "kind: errwise-rules\nversion: 1\nscope: error-handling\napplies_to: [\"**/*.py\"]\n\
+         damage_notes:\n  - PY-NOTE a bare except here only logs.\n\
+         rules:\n  - id: R1\n    statement: Do not swallow errors.\n",
+    )
+    .unwrap();
+    let out = output_dir.path().join("out");
+    let output = errwise()
+        .args([
+            "review",
+            "repo",
+            "--repo",
+            repo.path().to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+            "--include",
+            "payment.py",
+            "--rules",
+            "builtin:c",
+            "--rules",
+            rules.to_str().unwrap(),
+            "--refute",
+            "off",
+            "--runs",
+            "1",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .env("ERRWISE_ENDPOINT_OPENAI", &url)
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 rule(s), 0 with a damage category, 5 damage note(s)"),
+        "{stdout}"
+    );
+
+    let run: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    let files: Vec<&str> = run["rules"]["files"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rule files in run.json: {run}"))
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files.len(), 2, "{run}");
+    assert_eq!(files[0], "builtin:c");
+
+    let bodies: Vec<String> = requests.try_iter().collect();
+    let damage: Vec<&String> = bodies
+        .iter()
+        .filter(|body| body.contains("submit_damage"))
+        .collect();
+    assert!(!damage.is_empty(), "no damage request");
+    assert!(damage.iter().any(|body| body.contains("PY-NOTE")));
+    assert!(
+        damage.iter().all(|body| !body.contains("NDEBUG")),
+        "the C notes reached a Python finding"
+    );
+}
+
+#[test]
+fn a_standard_rule_file_is_not_curated() {
+    let output = errwise()
+        .args([
+            "curate",
+            "--rules",
+            "builtin:c",
+            "--from",
+            "findings.json",
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-5.1",
+        ])
+        .env("OPENAI_API_KEY", "test-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("standard rule file"), "{stderr}");
+}

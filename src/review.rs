@@ -446,11 +446,64 @@ pub struct PromptExtensionRecord {
 /// whatever the damage pass says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RulesRecord {
+    /// The rule file, or the files joined by `, ` when the run applied
+    /// several.
     pub path: String,
+    /// The file's digest; for several files, the digest of their digests in
+    /// order.
     pub sha256: String,
     pub version: u32,
     pub rules: usize,
     pub blocking: usize,
+    /// Every file, when the run applied more than one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RuleFileRecord>,
+}
+
+/// One of several rule files a run applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleFileRecord {
+    pub path: String,
+    pub sha256: String,
+    pub version: u32,
+    pub rules: usize,
+}
+
+impl RulesRecord {
+    pub fn of(rules: &crate::rules::LoadedRules) -> Self {
+        let files: Vec<RuleFileRecord> = rules
+            .sources
+            .iter()
+            .map(|source| RuleFileRecord {
+                path: source.path.display().to_string(),
+                sha256: source.sha256.clone(),
+                version: source.file.version,
+                rules: source.file.rules.len(),
+            })
+            .collect();
+        let sha256 = match files.as_slice() {
+            [single] => single.sha256.clone(),
+            _ => format!(
+                "sha256:{}",
+                sha256_hex(
+                    files
+                        .iter()
+                        .map(|file| file.sha256.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .as_bytes()
+                )
+            ),
+        };
+        Self {
+            path: rules.display(),
+            sha256,
+            version: files.first().map_or(0, |file| file.version),
+            rules: rules.rules().count(),
+            blocking: rules.blocking_rules(),
+            files: if files.len() > 1 { files } else { Vec::new() },
+        }
+    }
 }
 
 fn default_scope_name() -> String {
@@ -1960,13 +2013,7 @@ impl<'a> Reviewer<'a> {
                     path: path.display().to_string(),
                     sha256: prompt.extension_sha256.clone().unwrap_or_default(),
                 }),
-            rules: options.rules.as_ref().map(|rules| RulesRecord {
-                path: rules.path.display().to_string(),
-                sha256: rules.sha256.clone(),
-                version: rules.file.version,
-                rules: rules.file.rules.len(),
-                blocking: rules.blocking_rules(),
-            }),
+            rules: options.rules.as_ref().map(RulesRecord::of),
             provider_endpoint: None,
             started_at: rfc3339_utc(started_wall),
             finished_at: rfc3339_utc(std::time::SystemTime::now()),

@@ -919,6 +919,7 @@ impl Curation {
                 scope: existing.scope.clone(),
                 applies_to: existing.applies_to.clone(),
                 damage_categories: existing.damage_categories.clone(),
+                damage_notes: existing.damage_notes.clone(),
                 rules,
             },
             report,
@@ -979,6 +980,7 @@ pub fn load_or_start(path: Option<&Path>, scope: crate::ReviewScope) -> Result<R
             scope: scope.as_str().to_string(),
             applies_to: vec!["**".into()],
             damage_categories: Vec::new(),
+            damage_notes: Vec::new(),
             rules: Vec::new(),
         });
     };
@@ -1012,6 +1014,7 @@ mod tests {
             scope: "error-handling".into(),
             applies_to: vec!["**/*.rs".into()],
             damage_categories: vec![],
+            damage_notes: vec![],
             rules: vec![Rule {
                 id: "old-rule".into(),
                 statement: "An old rule.".into(),

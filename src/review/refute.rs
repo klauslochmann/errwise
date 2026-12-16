@@ -745,7 +745,7 @@ pub(crate) mod tests {
         calls: std::sync::Arc<Mutex<usize>>,
         /// Every conversation the loop sent, serialized, so a test can see
         /// what the tools returned to the model.
-        seen: std::sync::Arc<Mutex<Vec<String>>>,
+        pub(crate) seen: std::sync::Arc<Mutex<Vec<String>>>,
     }
 
     impl MockProvider {

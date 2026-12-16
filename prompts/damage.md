@@ -51,6 +51,16 @@ record, a time stamp, a temporary file or any other state the program recreates
 on demand is not data: losing or resetting it costs a recomputation, a retry or
 a new password prompt, and that is none.
 
+A write that fails because the peer closed the connection loses nothing: the
+reader is gone, and what was meant for it has nobody to receive it. That is
+none, unless the failure then harms someone else — other clients, data the
+program keeps, a loop that no longer ends.
+
+A full disk or an I/O error counts where it hits data somebody needs. A log
+line, a pid file or a diagnostic that is not written is a side result: none. A
+read error (EIO) on a local file the program only reads, such as its own
+configuration, is a hardware fault, not normal use.
+
 How to work:
 
 1. Read the reported lines, then follow the failure to where it ends: the

@@ -33,7 +33,7 @@ inputs:
     required: false
     default: error-handling
   rules:
-    description: Rule file this run applies; the project's own rules, written down once
+    description: Rule files this run applies, one per line, such as `builtin:c` and the project's own (several need errwise v0.9.2 or newer)
     required: false
     default: ""
   default-disposition:
@@ -217,7 +217,12 @@ runs:
         if [[ "$INPUT_MODE" == "diff" ]]; then
           args+=(--base "$INPUT_BASE" --head "$INPUT_HEAD")
         fi
-        [[ -z "$INPUT_RULES" ]] || args+=(--rules "$INPUT_RULES")
+        # One rule file per line; blank lines are skipped.
+        while IFS= read -r rule_file; do
+          rule_file="${rule_file#"${rule_file%%[![:space:]]*}"}"
+          rule_file="${rule_file%"${rule_file##*[![:space:]]}"}"
+          [[ -z "$rule_file" ]] || args+=(--rules "$rule_file")
+        done <<< "$INPUT_RULES"
         [[ -z "$INPUT_BASELINE" ]] || args+=(--baseline "$INPUT_BASELINE")
         [[ "$INPUT_BASELINE_AWARE" == "true" ]] && args+=(--baseline-aware)
         while IFS= read -r pattern; do
