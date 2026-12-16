@@ -43,8 +43,26 @@ pub struct RuleFile {
     /// them is damage, so a finding classified as one blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub damage_categories: Vec<DamageCategory>,
+    /// What the damage pass should know about code this file governs: facts of
+    /// the language, the build or the project that decide whether a failure
+    /// happens in normal use ("an `assert` is compiled out with `NDEBUG`").
+    /// The damage pass reads them for a finding in a file matching
+    /// `applies_to`; it still decides itself. Notes never lower a rule's damage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damage_notes: Vec<String>,
+    #[serde(default)]
     pub rules: Vec<Rule>,
 }
+
+/// `scope` of a rule file that holds for every review scope, like a
+/// language's standard rule file.
+pub const ANY_SCOPE: &str = "any";
+
+/// The standard rule files errwise carries, by name: `--rules builtin:<name>`.
+pub const BUILTIN: &[(&str, &str)] = &[("c", include_str!("../rules/c.yaml"))];
+
+/// The prefix that names a standard rule file instead of a path.
+pub const BUILTIN_PREFIX: &str = "builtin:";
 
 /// A damage category a rule file adds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,7 +165,7 @@ impl RuleFile {
         if self.version == 0 {
             bail!("rule file version must be at least 1");
         }
-        if self.scope != scope.as_str() {
+        if self.scope != scope.as_str() && self.scope != ANY_SCOPE {
             bail!(
                 "rule file scope is `{}`, but this run reviews `{}`",
                 self.scope,
@@ -157,8 +175,14 @@ impl RuleFile {
         if self.applies_to.is_empty() {
             bail!("rule file needs at least one `applies_to` glob");
         }
-        if self.rules.is_empty() {
-            bail!("rule file has no rules");
+        if self.rules.is_empty()
+            && self.damage_notes.is_empty()
+            && self.damage_categories.is_empty()
+        {
+            bail!("rule file has no rules, no damage notes and no damage categories");
+        }
+        if self.damage_notes.iter().any(|note| note.trim().is_empty()) {
+            bail!("rule file has an empty damage note");
         }
         let mut categories = BTreeSet::new();
         for category in &self.damage_categories {
@@ -226,21 +250,52 @@ impl RuleFile {
     }
 }
 
-/// A rule file as a run uses it: where it came from, its digest and its
+/// One rule file as a run uses it: where it came from, its digest and its
 /// content.
 #[derive(Debug, Clone)]
-pub struct LoadedRules {
+pub struct RuleSource {
+    /// The path, or `builtin:<name>` for a standard rule file.
     pub path: PathBuf,
     pub sha256: String,
     pub file: RuleFile,
 }
 
-impl LoadedRules {
-    pub fn load(path: &Path, scope: ReviewScope) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read rule file {}", path.display()))?;
+impl RuleSource {
+    /// Read a rule file, or a standard one named `builtin:<name>`, for a run
+    /// of `scope`; `None` takes the scope the file declares.
+    pub fn load(path: &Path, scope: Option<ReviewScope>) -> Result<Self> {
+        let name = path.to_string_lossy();
+        let text = match name.strip_prefix(BUILTIN_PREFIX) {
+            Some(builtin) => BUILTIN
+                .iter()
+                .find(|(id, _)| *id == builtin)
+                .map(|(_, text)| text.to_string())
+                .with_context(|| {
+                    format!(
+                        "no standard rule file `{name}`; errwise carries {}",
+                        BUILTIN
+                            .iter()
+                            .map(|(id, _)| format!("`{BUILTIN_PREFIX}{id}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?,
+            None => std::fs::read_to_string(path)
+                .with_context(|| format!("read rule file {}", path.display()))?,
+        };
         let file =
             RuleFile::from_yaml(&text).with_context(|| format!("rule file {}", path.display()))?;
+        let scope = match scope {
+            Some(scope) => scope,
+            None if file.scope == ANY_SCOPE => ReviewScope::default(),
+            None => serde_yaml::from_str(&file.scope).with_context(|| {
+                format!(
+                    "rule file {}: unknown scope `{}`",
+                    path.display(),
+                    file.scope
+                )
+            })?,
+        };
         file.validate(scope)
             .with_context(|| format!("rule file {}", path.display()))?;
         Ok(Self {
@@ -248,6 +303,108 @@ impl LoadedRules {
             sha256: format!("sha256:{}", crate::hash::sha256_hex(text.as_bytes())),
             file,
         })
+    }
+
+    /// Whether `path` is one of the files this rule file governs.
+    pub fn applies_to(&self, path: &str) -> bool {
+        // The globs compiled when the file was loaded, so they cannot fail here;
+        // if they somehow did, the file governs nothing and the damage pass
+        // alone decides, which is the safe side.
+        crate::review::build_globs(&self.file.applies_to)
+            .map(|globs| globs.is_match(path))
+            .unwrap_or(false)
+    }
+}
+
+/// The rule files a run applies, in the order `--rules` named them: a
+/// language's standard file and the project's own, for example.
+#[derive(Debug, Clone)]
+pub struct LoadedRules {
+    pub sources: Vec<RuleSource>,
+}
+
+impl LoadedRules {
+    /// One rule file.
+    pub fn load(path: &Path, scope: ReviewScope) -> Result<Self> {
+        Self::load_all(&[path.to_path_buf()], Some(scope))
+    }
+
+    /// Several rule files, applied together. A rule id or a damage category
+    /// may appear in only one of them: a finding names a rule by its id, and
+    /// two rules behind one id would make the gate depend on file order.
+    /// `scope` is the run's; `None`, as `errwise damage` has no run scope,
+    /// takes the scope each file declares.
+    pub fn load_all(paths: &[PathBuf], scope: Option<ReviewScope>) -> Result<Self> {
+        if paths.is_empty() {
+            bail!("no rule file given");
+        }
+        let mut sources: Vec<RuleSource> = Vec::new();
+        for path in paths {
+            if sources.iter().any(|source| source.path == *path) {
+                bail!("rule file {} is given twice", path.display());
+            }
+            sources.push(RuleSource::load(path, scope)?);
+        }
+        let mut ids: BTreeSet<&str> = BTreeSet::new();
+        let mut categories: BTreeSet<&str> = BTreeSet::new();
+        for source in &sources {
+            for rule in &source.file.rules {
+                if !ids.insert(rule.id.as_str()) {
+                    bail!(
+                        "rule `{}` is in more than one rule file; give it another id in {}",
+                        rule.id,
+                        source.path.display()
+                    );
+                }
+            }
+            for category in &source.file.damage_categories {
+                if !categories.insert(category.id.as_str()) {
+                    bail!(
+                        "damage category `{}` is in more than one rule file; give it another \
+                         id in {}",
+                        category.id,
+                        source.path.display()
+                    );
+                }
+            }
+        }
+        Ok(Self { sources })
+    }
+
+    /// The rule files' paths, for the run log.
+    pub fn display(&self) -> String {
+        self.sources
+            .iter()
+            .map(|source| source.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Every rule of every file, in file order.
+    pub fn rules(&self) -> impl Iterator<Item = &Rule> {
+        self.sources
+            .iter()
+            .flat_map(|source| source.file.rules.iter())
+    }
+
+    /// The damage categories every file adds, in file order.
+    pub fn damage_categories(&self) -> Vec<DamageCategory> {
+        self.sources
+            .iter()
+            .flat_map(|source| source.file.damage_categories.iter().cloned())
+            .collect()
+    }
+
+    /// The damage notes, with the globs of the file that carries them.
+    pub fn damage_notes(&self) -> Vec<DamageNotes> {
+        self.sources
+            .iter()
+            .filter(|source| !source.file.damage_notes.is_empty())
+            .map(|source| DamageNotes {
+                applies_to: source.file.applies_to.clone(),
+                notes: source.file.damage_notes.clone(),
+            })
+            .collect()
     }
 
     /// The rules as the prompt text the model applies.
@@ -264,33 +421,41 @@ impl LoadedRules {
             "\nGive every finding the `rule_id` of the rule it is an instance of, or none if no \
              rule fits.\n",
         );
-        out.push_str(&format!(
-            "\nThese rules govern files matching {}. In any other file a finding is judged by \
-             its damage alone, whatever rule it names.\n",
-            self.file
-                .applies_to
-                .iter()
-                .map(|glob| format!("`{glob}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-        for rule in &self.file.rules {
-            match &rule.damage {
-                Some(category) => out.push_str(&format!(
-                    "\n### {} (damage: {category})\n{}\n",
-                    rule.id,
-                    rule.statement.trim()
-                )),
-                None => out.push_str(&format!("\n### {}\n{}\n", rule.id, rule.statement.trim())),
+        for source in &self.sources {
+            if source.file.rules.is_empty() {
+                continue;
             }
-            if !rule.benign_twins.is_empty() {
-                out.push_str("\nKnown benign, report nothing here:\n");
-                for twin in &rule.benign_twins {
-                    let at = match &twin.lines {
-                        Some(lines) => format!("{}:{}", twin.path, lines),
-                        None => twin.path.clone(),
-                    };
-                    out.push_str(&format!("- `{at}` \u{2014} {}\n", twin.why.trim()));
+            out.push_str(&format!(
+                "\nThese rules govern files matching {}. In any other file a finding is judged \
+                 by its damage alone, whatever rule it names.\n",
+                source
+                    .file
+                    .applies_to
+                    .iter()
+                    .map(|glob| format!("`{glob}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+            for rule in &source.file.rules {
+                match &rule.damage {
+                    Some(category) => out.push_str(&format!(
+                        "\n### {} (damage: {category})\n{}\n",
+                        rule.id,
+                        rule.statement.trim()
+                    )),
+                    None => {
+                        out.push_str(&format!("\n### {}\n{}\n", rule.id, rule.statement.trim()))
+                    }
+                }
+                if !rule.benign_twins.is_empty() {
+                    out.push_str("\nKnown benign, report nothing here:\n");
+                    for twin in &rule.benign_twins {
+                        let at = match &twin.lines {
+                            Some(lines) => format!("{}:{}", twin.path, lines),
+                            None => twin.path.clone(),
+                        };
+                        out.push_str(&format!("- `{at}` \u{2014} {}\n", twin.why.trim()));
+                    }
                 }
             }
         }
@@ -299,45 +464,51 @@ impl LoadedRules {
 
     /// The prompt a run sends: the built-in text, the user's extension if any,
     /// then the rules. The order is the order of authority: the rules may add to
-    /// the built-in contract, never replace it.
+    /// the built-in contract, never replace it. Files without rules add
+    /// nothing to it.
     pub fn apply_to(&self, prompt: ReviewPrompt) -> ReviewPrompt {
+        if self.rules().next().is_none() {
+            return prompt;
+        }
         let mut prompt = prompt;
         prompt.text = format!("{}\n\n{}\n", prompt.text.trim_end(), self.render());
         prompt.id = format!("{}+rules", prompt.id);
         prompt
     }
 
-    /// The rule with this id, if the file has it.
-    pub fn rule(&self, id: &str) -> Option<&Rule> {
-        self.file.rules.iter().find(|rule| rule.id == id)
+    /// The rule with this id, and the file that carries it.
+    fn find(&self, id: &str) -> Option<(&RuleSource, &Rule)> {
+        self.sources.iter().find_map(|source| {
+            source
+                .file
+                .rules
+                .iter()
+                .find(|rule| rule.id == id)
+                .map(|rule| (source, rule))
+        })
     }
 
-    /// Whether `path` is one of the files this rule file governs.
-    pub fn applies_to(&self, path: &str) -> bool {
-        // The globs compiled when the file was loaded, so they cannot fail here;
-        // if they somehow did, the file governs nothing and every finding
-        // blocks, which is the safe side.
-        crate::review::build_globs(&self.file.applies_to)
-            .map(|globs| globs.is_match(path))
-            .unwrap_or(false)
+    /// The rule with this id, if a file has it.
+    pub fn rule(&self, id: &str) -> Option<&Rule> {
+        self.find(id).map(|(_, rule)| rule)
     }
 
     /// The rule side of the gate for one finding.
     ///
-    /// A finding that names no rule, names one the file does not contain, or
-    /// sits in a file outside `applies_to`, is not routed: it gets no rule and
-    /// no category, and the damage pass alone decides.
+    /// A finding that names no rule, names one no file contains, or sits in a
+    /// file outside the `applies_to` of the rule's file, is not routed: it gets
+    /// no rule and no category, and the damage pass alone decides.
     pub fn gate_for(&self, claimed: Option<&str>, path: &str) -> Gate {
         let unrouted = Gate {
             rule_id: None,
             damage: None,
         };
-        if !self.applies_to(path) {
-            return unrouted;
-        }
-        let Some(rule) = claimed.and_then(|id| self.rule(id)) else {
+        let Some((source, rule)) = claimed.and_then(|id| self.find(id)) else {
             return unrouted;
         };
+        if !source.applies_to(path) {
+            return unrouted;
+        }
         Gate {
             rule_id: Some(rule.id.clone()),
             damage: rule.damage.clone(),
@@ -367,19 +538,44 @@ impl LoadedRules {
         }
     }
 
-    /// One line for the run log: how many rules, and how many name a damage
-    /// category.
+    /// One line for the run log: how many rules, how many name a damage
+    /// category, and how many damage notes the files carry.
     pub fn summary(&self) -> String {
-        format!(
+        let notes: usize = self
+            .sources
+            .iter()
+            .map(|source| source.file.damage_notes.len())
+            .sum();
+        let mut line = format!(
             "{} rule(s), {} with a damage category",
-            self.file.rules.len(),
+            self.rules().count(),
             self.blocking_rules()
-        )
+        );
+        if notes > 0 {
+            line.push_str(&format!(", {notes} damage note(s)"));
+        }
+        line
     }
 
     /// How many rules name a damage category, so their findings block.
     pub fn blocking_rules(&self) -> usize {
-        self.file.rules.iter().filter(|rule| rule.blocks()).count()
+        self.rules().filter(|rule| rule.blocks()).count()
+    }
+}
+
+/// The damage notes of one rule file and the files they speak about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamageNotes {
+    pub applies_to: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl DamageNotes {
+    /// Whether these notes speak about `path`.
+    pub fn applies_to(&self, path: &str) -> bool {
+        crate::review::build_globs(&self.applies_to)
+            .map(|globs| globs.is_match(path))
+            .unwrap_or(false)
     }
 }
 
@@ -532,11 +728,17 @@ rules:
         assert!(RuleFile::from_yaml(&text).is_err());
     }
 
+    fn source(path: &str, text: &str) -> RuleSource {
+        RuleSource {
+            path: PathBuf::from(path),
+            sha256: "sha256:0".into(),
+            file: load(text).unwrap(),
+        }
+    }
+
     fn loaded() -> LoadedRules {
         LoadedRules {
-            path: PathBuf::from("rules/error-handling.yaml"),
-            sha256: "sha256:0".into(),
-            file: load(&file("error-handling")).unwrap(),
+            sources: vec![source("rules/error-handling.yaml", &file("error-handling"))],
         }
     }
 
@@ -602,7 +804,7 @@ rules:
     #[test]
     fn a_rule_without_a_category_is_written_back_without_one() {
         let rules = loaded();
-        let yaml = serde_yaml::to_string(&rules.file).unwrap();
+        let yaml = serde_yaml::to_string(&rules.sources[0].file).unwrap();
         assert!(!yaml.contains("default:"), "{yaml}");
         let reread = RuleFile::from_yaml(&yaml).unwrap();
         assert_eq!(reread.rules[1].damage, None);
@@ -625,5 +827,130 @@ rules:
         assert!(prompt.text.contains("## Project review rules"));
         assert!(prompt.text.contains("### R1 (damage: silent_failure)"));
         assert_eq!(prompt.id, "error-handling-v3+rules");
+    }
+
+    const NOTES_ONLY: &str = r#"
+kind: errwise-rules
+version: 1
+scope: any
+applies_to: ["**/*.c"]
+damage_notes:
+  - An assert is compiled out with NDEBUG.
+"#;
+
+    #[test]
+    fn the_standard_c_file_loads_for_every_scope() {
+        for scope in [
+            ReviewScope::ErrorHandling,
+            ReviewScope::Reliability,
+            ReviewScope::All,
+        ] {
+            let rules = LoadedRules::load(Path::new("builtin:c"), scope).unwrap();
+            assert_eq!(rules.display(), "builtin:c");
+            assert_eq!(rules.rules().count(), 0);
+            let notes = rules.damage_notes();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].notes.iter().any(|note| note.contains("NDEBUG")));
+            assert!(notes[0].applies_to("src/reqs.c"));
+            assert!(notes[0].applies_to("include/reqs.h"));
+            assert!(!notes[0].applies_to("src/main.rs"));
+        }
+    }
+
+    #[test]
+    fn an_unknown_standard_file_names_the_ones_there_are() {
+        let error =
+            LoadedRules::load(Path::new("builtin:cobol"), ReviewScope::ErrorHandling).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("`builtin:c`"), "{message}");
+    }
+
+    #[test]
+    fn a_file_with_only_damage_notes_is_valid_and_an_empty_one_is_not() {
+        assert!(load(NOTES_ONLY).is_ok());
+        let empty = NOTES_ONLY.replace(
+            "damage_notes:\n  - An assert is compiled out with NDEBUG.\n",
+            "",
+        );
+        let error = load(&empty).unwrap_err().to_string();
+        assert!(error.contains("no rules, no damage notes"), "{error}");
+        let blank = NOTES_ONLY.replace("An assert is compiled out with NDEBUG.", "\"\"");
+        assert!(load(&blank).is_err());
+    }
+
+    #[test]
+    fn a_file_for_one_scope_is_refused_by_another_and_any_is_not() {
+        let scoped = file("error-handling");
+        let parsed = RuleFile::from_yaml(&scoped).unwrap();
+        assert!(parsed.validate(ReviewScope::Reliability).is_err());
+        let any = RuleFile::from_yaml(NOTES_ONLY).unwrap();
+        assert!(any.validate(ReviewScope::Reliability).is_ok());
+    }
+
+    #[test]
+    fn several_files_apply_together_and_each_rule_keeps_its_own_globs() {
+        let python = file("error-handling")
+            .replace(r#"["**/*.rs"]"#, r#"["**/*.py"]"#)
+            .replace("R1", "P1")
+            .replace("R2", "P2");
+        let rules = LoadedRules {
+            sources: vec![
+                source("builtin:c", NOTES_ONLY),
+                source("rust.yaml", &file("error-handling")),
+                source("python.yaml", &python),
+            ],
+        };
+        assert_eq!(rules.rules().count(), 4);
+        assert_eq!(
+            rules.summary(),
+            "4 rule(s), 2 with a damage category, 1 damage note(s)"
+        );
+        assert!(rules.gate_for(Some("R1"), "src/lib.rs").blocks());
+        assert!(!rules.gate_for(Some("R1"), "app/main.py").blocks());
+        assert!(rules.gate_for(Some("P1"), "app/main.py").blocks());
+        assert!(!rules.gate_for(Some("P1"), "src/lib.rs").blocks());
+        let block = rules.render();
+        assert!(
+            block.contains("`**/*.rs`") && block.contains("`**/*.py`"),
+            "{block}"
+        );
+        assert!(
+            !block.contains("`**/*.c`"),
+            "a file without rules adds no section: {block}"
+        );
+    }
+
+    #[test]
+    fn a_rule_id_in_two_files_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.yaml");
+        let second = dir.path().join("b.yaml");
+        std::fs::write(&first, file("error-handling")).unwrap();
+        std::fs::write(&second, file("error-handling")).unwrap();
+        let error =
+            LoadedRules::load_all(&[first.clone(), second], Some(ReviewScope::ErrorHandling))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("`R1` is in more than one rule file"),
+            "{error}"
+        );
+        let error =
+            LoadedRules::load_all(&[first.clone(), first], Some(ReviewScope::ErrorHandling))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("given twice"), "{error}");
+    }
+
+    #[test]
+    fn a_rule_set_without_rules_leaves_the_review_prompt_alone() {
+        let rules = LoadedRules {
+            sources: vec![source("builtin:c", NOTES_ONLY)],
+        };
+        let profile = ReviewScope::ErrorHandling.profile();
+        let builtin = ReviewPrompt::builtin(profile);
+        let prompt = rules.apply_to(builtin.clone());
+        assert_eq!(prompt.text, builtin.text);
+        assert_eq!(prompt.id, builtin.id);
     }
 }

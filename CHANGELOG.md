@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.2 — unreleased
+
+### Added
+
+- `--rules` repeats: several rule files apply together, each rule to the files its own file's
+  `applies_to` matches. A rule id or a damage category may appear in only one file. `run.json` lists
+  every file under `rules.files`. The action's `rules` input takes one file per line.
+- `damage_notes` in a rule file: facts the damage pass gets with every finding in the files the rule
+  file governs. They inform the pass and never lower a rule's damage category.
+- Standard rule files errwise carries, named `builtin:<name>`. The first is `builtin:c` (damage notes
+  for C: `assert` and NDEBUG, allocation failure, calls that do not fail, SIGPIPE). Its text is
+  `rules/c.yaml`.
+- A rule file may say `scope: any`, and may carry only damage notes or damage categories, without
+  rules.
+
+### Changed
+
+- The damage prompt says that a write to a peer that has closed loses nothing, and that a log line
+  or pid file lost to a full disk, or a read error on the program's own configuration, is not damage.
+
 ## 0.9.1 — 2026-12-15
 
 ### Changed

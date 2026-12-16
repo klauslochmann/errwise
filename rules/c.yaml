@@ -1,0 +1,33 @@
+# errwise standard rule file for C. Use it with `--rules builtin:c`, alone or
+# before the project's own rule file:
+#
+#   errwise review repo --rules builtin:c --rules errwise-rules.yaml ...
+#
+# It carries no rules, only damage notes: facts about C and its usual builds
+# that decide whether a failure happens in normal use. The damage pass reads
+# them for findings in C files and still decides itself. The notes never lower
+# a rule's damage category.
+kind: errwise-rules
+version: 1
+scope: any
+applies_to: ["**/*.c", "**/*.h"]
+damage_notes:
+  - >-
+    An `assert` is compiled out when the build defines NDEBUG, as most release
+    builds do (look at configure.ac, CMakeLists.txt, meson.build or the
+    Makefile). A failing `assert` is a crash only in a build that keeps it:
+    name that build, or the damage is none.
+  - >-
+    A failing malloc, calloc, realloc or strdup is not normal use: with the
+    usual memory overcommit these do not fail for small sizes. An allocation
+    failure is reachable only when the input sets the size (a length read from
+    a file, the network or the user).
+  - >-
+    Some calls do not fail in normal use: clock_gettime with CLOCK_REALTIME or
+    CLOCK_MONOTONIC, getpid, close or fclose of a file opened only for reading.
+    An unchecked result of one of them is no damage.
+  - >-
+    A write to a socket or pipe whose peer has closed fails with EPIPE only
+    when SIGPIPE is ignored or blocked; otherwise the signal ends the process.
+    Look for signal(SIGPIPE, SIG_IGN) or sigaction before calling either one
+    harmless.

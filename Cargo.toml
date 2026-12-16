@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["code-review", "error-handling", "static-analysis", "sarif"]
 categories = ["development-tools", "command-line-utilities"]
 # What the crate needs to build and test; experiments, docs and CI stay in git.
-include = ["src/**", "prompts/**", "schemas/**", "tests/**", "README.md", "LICENSE"]
+include = ["src/**", "prompts/**", "schemas/**", "rules/**", "tests/**", "README.md", "LICENSE"]
 
 [dependencies]
 anyhow = "1"

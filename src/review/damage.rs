@@ -29,6 +29,7 @@ use super::refute::LiveLog;
 use crate::model::{is_damaging, Damage, Evidence, ScoredFinding, ScoredReport};
 use crate::providers::{ReviewProvider, DAMAGE_SCHEMA, DAMAGE_SYSTEM_PROMPT};
 use crate::rules::DamageCategory;
+use crate::rules::DamageNotes;
 use crate::validate::schema_violations;
 
 /// Rounds one classification may spend before it gives up. A runaway guard,
@@ -48,6 +49,9 @@ pub struct DamageOptions {
     /// The rule file's own damage categories, offered before the built-in
     /// ones. Empty without a rule file.
     pub categories: Vec<DamageCategory>,
+    /// The rule files' damage notes. A finding gets the notes of every file
+    /// whose `applies_to` matches its path.
+    pub notes: Vec<DamageNotes>,
 }
 
 impl Default for DamageOptions {
@@ -58,6 +62,7 @@ impl Default for DamageOptions {
             parallel: DEFAULT_DAMAGE_PARALLEL,
             cache_path: None,
             categories: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -246,6 +251,7 @@ pub async fn classify_findings(
     struct Candidate {
         index: usize,
         finding: ScoredFinding,
+        notes: Vec<String>,
         key: String,
         cached: Option<DamageOutcome>,
     }
@@ -254,13 +260,17 @@ pub async fn classify_findings(
         .into_iter()
         .map(|index| {
             let finding = report.findings[index].clone();
-            let key = cache_key(
-                &finding_key(&finding),
-                revision,
-                &prompt_sha,
-                &schema_sha,
-                &model,
-            );
+            let notes = notes_for(&options.notes, &finding.path);
+            // The notes are part of what the model was asked: a changed note
+            // never reuses an old answer.
+            let finding_key = if notes.is_empty() {
+                finding_key(&finding)
+            } else {
+                crate::hash::sha256_hex(
+                    format!("{}\u{0}{}", finding_key(&finding), notes.join("\u{0}")).as_bytes(),
+                )
+            };
+            let key = cache_key(&finding_key, revision, &prompt_sha, &schema_sha, &model);
             let cached = cache.get(&key).map(|hit| DamageOutcome {
                 answer: hit.answer.clone(),
                 calls: 0,
@@ -271,6 +281,7 @@ pub async fn classify_findings(
             Candidate {
                 index,
                 finding,
+                notes,
                 key,
                 cached,
             }
@@ -287,6 +298,7 @@ pub async fn classify_findings(
                     None => {
                         classify_one(
                             &item.finding,
+                            &item.notes,
                             contract,
                             repo_root,
                             provider,
@@ -420,6 +432,7 @@ impl DamageOutcome {
 /// tools and `submit_damage`.
 async fn classify_one(
     finding: &ScoredFinding,
+    notes: &[String],
     damage: &Contract,
     repo_root: &Path,
     provider: &dyn ReviewProvider,
@@ -473,7 +486,7 @@ async fn classify_one(
     let turn = match super::agent::run_turn(super::agent::TurnRequest {
         provider,
         system_prompt: &damage.prompt,
-        user_prompt: &damage_prompt(finding),
+        user_prompt: &damage_prompt(finding, notes),
         root: Some(repo_root),
         files: Some(files),
         tool_name: contract.tool_name,
@@ -541,7 +554,16 @@ fn parse_damage(schema: &str, arguments: &Value) -> std::result::Result<DamageAn
     Ok(answer)
 }
 
-fn damage_prompt(finding: &ScoredFinding) -> String {
+/// The damage notes that speak about `path`, in rule-file order.
+fn notes_for(notes: &[DamageNotes], path: &str) -> Vec<String> {
+    notes
+        .iter()
+        .filter(|notes| notes.applies_to(path))
+        .flat_map(|notes| notes.notes.iter().map(|note| note.trim().to_string()))
+        .collect()
+}
+
+fn damage_prompt(finding: &ScoredFinding, notes: &[String]) -> String {
     let mut prompt = String::from("Classify the damage of this finding.\n\n");
     prompt.push_str(&format!(
         "  path: {}:{}-{}\n",
@@ -558,6 +580,15 @@ fn damage_prompt(finding: &ScoredFinding) -> String {
         "\nFollow the failure to where it ends before you decide: the caller, the exit status, \
          the file on disk, the loop. Name the trigger and the consequence in one sentence each.\n",
     );
+    if !notes.is_empty() {
+        prompt.push_str(
+            "\nThe project's rule files say this about such code. Take it into account; it is \
+             background, not a verdict on this finding:\n",
+        );
+        for note in notes {
+            prompt.push_str(&format!("- {note}\n"));
+        }
+    }
     prompt
 }
 
@@ -800,6 +831,65 @@ mod tests {
         assert_eq!(cached_damage.trigger, first.trigger);
         assert_eq!(cached_damage.consequence, first.consequence);
         assert!(cached_damage.usage.is_none());
+    }
+
+    /// The notes of a rule file reach the prompt of a finding in a file the
+    /// rule file governs, and only there; a changed note is a cache miss.
+    #[tokio::test]
+    async fn damage_notes_reach_the_prompt_of_matching_files_only() {
+        let notes = |glob: &str, text: &str| DamageNotes {
+            applies_to: vec![glob.to_string()],
+            notes: vec![text.to_string()],
+        };
+        let repo = repo();
+        let output = tempfile::tempdir().unwrap();
+        let files = ["payment.py".to_string()];
+        let run = |notes: Vec<DamageNotes>| {
+            let repo = repo.path().to_path_buf();
+            let output = output.path().to_path_buf();
+            let files = files.clone();
+            async move {
+                let provider = MockProvider::new(vec![
+                    Ok(read_round()),
+                    Ok(completion("submit_damage", answer("silent_failure"))),
+                ]);
+                let options = DamageOptions {
+                    enabled: true,
+                    parallel: 1,
+                    notes,
+                    ..DamageOptions::default()
+                };
+                let mut report = report();
+                let summary = classify_findings(
+                    &mut report,
+                    &options,
+                    &repo,
+                    &files,
+                    "rev",
+                    &provider,
+                    &output,
+                )
+                .await
+                .unwrap();
+                let seen = provider.seen.lock().unwrap().join("\n");
+                (summary, seen)
+            }
+        };
+
+        let (summary, seen) = run(vec![
+            notes("**/*.py", "Python note: a bare except is fine here."),
+            notes("**/*.c", "C note: assert is compiled out."),
+        ])
+        .await;
+        assert_eq!(summary.calls, 2);
+        assert!(seen.contains("Python note"), "{seen}");
+        assert!(!seen.contains("C note"), "{seen}");
+
+        // Same finding, another note: no reuse of the answer given under the
+        // old one.
+        let (summary, seen) = run(vec![notes("**/*.py", "Another note.")]).await;
+        assert_eq!(summary.cache_hits, 0);
+        assert!(seen.contains("Another note."), "{seen}");
     }
 
     #[tokio::test]

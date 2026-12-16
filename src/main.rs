@@ -79,10 +79,11 @@ struct DamageCommandArgs {
     /// The repository the findings point into.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// The rule file of the review, when it adds its own damage categories:
-    /// they are offered as in the review.
+    /// The rule files of the review, when they add damage categories or
+    /// damage notes: the pass uses them as in the review. Repeatable;
+    /// `builtin:c` names a standard rule file.
     #[arg(long, value_name = "FILE")]
-    rules: Option<PathBuf>,
+    rules: Vec<PathBuf>,
     /// Output directory for findings.json, damage.json and the call log.
     #[arg(long, default_value = ".errwise-damage")]
     output: PathBuf,
@@ -368,11 +369,12 @@ struct ReviewArgs {
     /// Output directory for JSON, Markdown and SARIF artifacts.
     #[arg(long, default_value = ".errwise")]
     output: PathBuf,
-    /// Review rules this run applies. A rule file is the project's own rules,
-    /// written down once; its rules are appended to the prompt, and its
-    /// dispositions are what the gate will read once a finding carries a rule.
+    /// Review rules this run applies: a rule file, or a standard one such as
+    /// `builtin:c`. Repeatable; the files apply together. Their rules are
+    /// appended to the prompt, a rule's damage category makes its findings
+    /// block, and their damage notes go to the damage pass.
     #[arg(long, value_name = "FILE")]
-    rules: Option<PathBuf>,
+    rules: Vec<PathBuf>,
     /// Removed in errwise 0.9: a finding blocks when its damage is real.
     /// Accepted only to fail with a message that says so.
     #[arg(long, hide = true, env = "ERRWISE_DEFAULT_DISPOSITION")]
@@ -454,6 +456,7 @@ impl DamageArgs {
             parallel: self.damage_parallel,
             cache_path: self.damage_cache.clone(),
             categories: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
@@ -851,6 +854,19 @@ async fn curate(args: CurateArgs) -> Result<i32> {
     // without one there is none to replace.
     if args.write && rules_path.is_none() {
         anyhow::bail!("--write needs --rules: there is no rule file to replace");
+    }
+    if let Some(path) = &rules_path {
+        if path
+            .to_string_lossy()
+            .starts_with(errwise::rules::BUILTIN_PREFIX)
+        {
+            anyhow::bail!(
+                "`{}` is a standard rule file errwise carries; curate your own rule file, and \
+                 apply both with `--rules {} --rules <yours>`",
+                path.display(),
+                path.display()
+            );
+        }
     }
 
     let existing = errwise::curate::load_or_start(rules_path.as_deref(), scope)?;
@@ -1289,9 +1305,13 @@ async fn run(cli: Cli) -> Result<i32> {
                 );
             }
             damage.check_removed()?;
-            let rules = match &rules_path {
-                Some(path) => Some(errwise::rules::LoadedRules::load(path, common.scope)?),
-                None => None,
+            let rules = if rules_path.is_empty() {
+                None
+            } else {
+                Some(errwise::rules::LoadedRules::load_all(
+                    &rules_path,
+                    Some(common.scope),
+                )?)
             };
             // `args` keeps naming the shared flags: the rest of this arm reads
             // them, and only the gate settings differ from `exploration`.
@@ -1334,7 +1354,8 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             options.damage = damage.options(true);
             if let Some(rules) = &options.rules {
-                options.damage.categories = rules.file.damage_categories.clone();
+                options.damage.categories = rules.damage_categories();
+                options.damage.notes = rules.damage_notes();
             }
             let damage_provider = match &damage.damage_model {
                 Some(model) => Some(errwise::providers::make_provider(
@@ -1366,11 +1387,7 @@ async fn run(cli: Cli) -> Result<i32> {
             };
 
             if let Some(rules) = &options.rules {
-                println!(
-                    "errwise: rules {} — {}",
-                    rules.path.display(),
-                    rules.summary()
-                );
+                println!("errwise: rules {} — {}", rules.display(), rules.summary());
             }
             if args.runs <= 1 {
                 let mut reviewer = Reviewer::new(&provider);
@@ -1476,7 +1493,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     .count();
                 println!(
                     "errwise: rules {} — {gated} finding(s) gated, {blocking} blocking",
-                    rules.path.display()
+                    rules.display()
                 );
             }
             print_refutation(&outcome.run.refutation);
@@ -1759,22 +1776,10 @@ async fn run(cli: Cli) -> Result<i32> {
                 .with_context(|| format!("create {}", args.output.display()))?;
             args.damage.check_removed()?;
             let mut options = args.damage.options(true);
-            if let Some(path) = &args.rules {
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("read rule file {}", path.display()))?;
-                let file = errwise::rules::RuleFile::from_yaml(&text)
-                    .with_context(|| format!("rule file {}", path.display()))?;
-                let scope: errwise::ReviewScope =
-                    serde_yaml::from_str(&file.scope).with_context(|| {
-                        format!(
-                            "rule file {}: unknown scope `{}`",
-                            path.display(),
-                            file.scope
-                        )
-                    })?;
-                file.validate(scope)
-                    .with_context(|| format!("rule file {}", path.display()))?;
-                options.categories = file.damage_categories;
+            if !args.rules.is_empty() {
+                let rules = errwise::rules::LoadedRules::load_all(&args.rules, None)?;
+                options.categories = rules.damage_categories();
+                options.notes = rules.damage_notes();
             }
             let summary = errwise::review::damage::classify_findings(
                 &mut report,

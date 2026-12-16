@@ -294,6 +294,8 @@ applies_to: ["**/*.rs"]
 damage_categories:             # optional: the project's own, on top of the built-in ones
   - id: privilege_escalation
     description: a user gains rights the policy does not grant them
+damage_notes:                  # optional: what the damage pass should know about these files
+  - A failed write to the audit log is reported by the caller in src/audit.rs.
 rules:
   - id: EH-PARTIAL-WRITE
     statement: A file must not be truncated in place; a failed write must leave the original content intact.
@@ -311,8 +313,8 @@ rules:
 ```
 
 The file is validated on load: `kind` must be `errwise-rules`, `version` at least `1`, `scope` must
-match the run, `applies_to` non-empty with valid globs, at least one rule, ids unique, statements
-non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
+match the run or be `any`, `applies_to` non-empty with valid globs, at least one rule, damage note or
+damage category, ids unique, statements and notes non-empty, `damage_categories` ids in lower snake case, unique, not a built-in name and with a
 description, and `damage`, where given, one of the five built-in categories or of the file's own. Unknown
 fields are rejected (a typo is an error, not something silently ignored).
 
@@ -327,9 +329,32 @@ like the built-in ones: the damage pass offers them with their description, rank
 built-in ones in the order the file lists them, and a finding classified as one blocks. A rule may
 name them under `damage:`.
 
+`damage_notes` tells the damage pass facts about the code the file governs: of the language, the
+build or the project, the kind that decide whether a failure happens in normal use. For a finding in
+a file matching `applies_to`, the damage pass gets the notes with the finding; it still decides
+itself. A note never lowers a rule's `damage`: a rule can only raise, and a note only informs the
+pass. The notes are part of the damage cache key, so a changed note classifies again.
+
 The rules are appended to the review prompt as text; the model applies them as prose — they are
 judgements about code, not patterns. The file is the contract and the memory both: curation maintains
 it, review applies it.
+
+### Several rule files and the standard ones
+
+`--rules` repeats, and the files apply together: `--rules builtin:c --rules errwise-rules.yaml`.
+Each rule governs the files its own file's `applies_to` matches, each file's damage notes reach
+findings in its own files, and the damage categories of all files are offered in file order. A rule
+id or a damage category may appear in only one file. `run.json` lists every file with its digest.
+
+errwise carries standard rule files for languages, named `builtin:<name>`:
+
+| Name | For | Carries |
+| --- | --- | --- |
+| `builtin:c` | `**/*.c`, `**/*.h` | damage notes: `assert` and NDEBUG, allocation failure, calls that do not fail, SIGPIPE |
+
+A standard file has `scope: any`, so it fits every scope, and it comes with the errwise release:
+[`rules/c.yaml`](../rules/c.yaml) is its text. `curate` does not revise a standard file; curate your
+own and apply both.
 
 ## The gate
 
@@ -435,7 +460,10 @@ which the damage pass offers first:
 
 A category other than `none` needs a trigger in normal use — a failure the platform documents (EIO,
 ENOSPC, a short write, a timeout, a closed peer) or an input a user can give. Rare is fine; contrived
-is not. Each answer names the trigger and the consequence in one sentence each.
+is not. Each answer names the trigger and the consequence in one sentence each. A write to a peer
+that has closed loses nothing the peer still needs, and a log line or pid file lost to a full disk is
+a side result: both are `none`. Facts of one language or project belong in a rule file's
+`damage_notes`, such as the ones `builtin:c` carries.
 
 The category appears in `findings.json`, `findings.jsonl` (`damage_category`, `damage_trigger`,
 `damage_consequence`, `damage_reason`, next to the agreement fields of a multi-run review),
@@ -448,9 +476,9 @@ Flags: `--damage-model` (also `ERRWISE_DAMAGE_MODEL`), `--damage-steps` (default
 finding the counter-check did not refute is classified; there is no cap. `--damage-category` is no
 longer needed and does nothing.
 
-`errwise damage --findings <findings.json> --repo <path> [--rules <file>]` classifies the findings
-of an existing review without running it again — with the rule file's own categories when `--rules`
-is given — and writes `findings.json`, `damage.json` and the call log
+`errwise damage --findings <findings.json> --repo <path> [--rules <file>]…` classifies the findings
+of an existing review without running it again — with the rule files' own categories and damage
+notes when `--rules` is given — and writes `findings.json`, `damage.json` and the call log
 `damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
 flags.
 
@@ -674,7 +702,7 @@ another price. Without either, the line says `cost unknown`: Errwise keeps no pr
 
 `action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
 code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
-`rules`, `damage-model`, `refute`, `refute-model`, `baseline`, `baseline-aware`, `include`,
+`rules` (one file per line, `builtin:c` included), `damage-model`, `refute`, `refute-model`, `baseline`, `baseline-aware`, `include`,
 `exclude`, `errwise-version` and a few size limits; see [`action.yml`](../action.yml). A finding
 blocks when it does real damage (see [The gate](#the-gate)). `default-disposition` was removed in
 v0.9.0 and fails the step when set; `damage-category` is no longer needed. SARIF upload to code
