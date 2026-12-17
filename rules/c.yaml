@@ -21,7 +21,8 @@ damage_notes:
     A failing malloc, calloc, realloc or strdup is not normal use: with the
     usual memory overcommit these do not fail for small sizes. An allocation
     failure is reachable only when the input sets the size (a length read from
-    a file, the network or the user).
+    a file, the network or the user); a failed allocation of a fixed or small
+    size is a contrived trigger.
   - >-
     Some calls do not fail in normal use: clock_gettime with CLOCK_REALTIME or
     CLOCK_MONOTONIC, getpid, close or fclose of a file opened only for reading.

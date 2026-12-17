@@ -488,10 +488,10 @@ mandatory, and it decides together with the category:
 | Trigger class | Meaning |
 | --- | --- |
 | `normal_use` | a valid input a user can give, the usual configuration, the usual behaviour of peers and services: a client that disconnects, one timeout, a malformed input file, a race under ordinary load. Rare inputs count |
-| `environment_fault` | the machine or the operating system fails: out of memory, a full disk, an I/O error, a descriptor or process limit |
+| `environment_fault` | the machine or the operating system fails: a full disk, an I/O error, a descriptor or process limit, or memory running out for an allocation whose size the input sets |
 | `dependency_outage` | a service the code depends on is down, or overloaded beyond what its client retries |
 | `misconfiguration` | an operator sets an invalid or unusual value: a bad pattern in a setting, a missing environment variable |
-| `contrived` | only a programmer error, a broken invariant, a value the API never returns, or a call that cannot fail with these arguments |
+| `contrived` | only a programmer error, a broken invariant, a value the API never returns, a call that cannot fail with these arguments, or a failed allocation of a fixed or small size |
 
 **Only `normal_use` blocks by default.** A damaging category with any other class is reported —
 `review.md` marks it `not blocking: trigger class` — and does not change the exit code. A project

@@ -125,9 +125,18 @@ they block like the built-in ones. `errwise damage` classifies an existing revie
 
 ### Trigger
 
-The same call classifies what sets the damage off: `normal_use`, `environment_fault` (a full disk, an
-I/O error), `dependency_outage`, `misconfiguration` or `contrived`. By default only `normal_use`
-blocks. A rule file can let other classes block in its files, for example
+The same call classifies what sets the damage off:
+
+- `normal_use`: a valid input, the usual configuration, ordinary behaviour of clients and services
+  (a disconnect, a timeout, an empty file).
+- `environment_fault`: the machine fails: a full disk, an I/O error, a descriptor or process limit,
+  memory running out for an allocation whose size the input sets.
+- `dependency_outage`: a service the code needs is down or overloaded beyond its retries.
+- `misconfiguration`: an operator sets an invalid or unusual value.
+- `contrived`: only a programmer error, a value the API never returns, or a failed allocation of a
+  small fixed size.
+
+By default only `normal_use` blocks. A rule file can let other classes block in its files, for example
 `blocking_triggers: [environment_fault]` for storage code, where a full disk loses user data.
 `review.md` shows the damage and the trigger of every finding, and marks damage that does not block
 because of its trigger.
