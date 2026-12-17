@@ -26,7 +26,7 @@ A pattern that matches nothing is an error.
 
 Until 0.9.0 a separate `errwise exploration` wrote the material for curation. A review without
 `--rules` sees the same and adds the damage pass, so `exploration` is deprecated: it is hidden, prints
-a warning and is removed in 0.10.
+a warning and is removed in 0.11.
 
 ## Install
 
@@ -116,7 +116,7 @@ the failed units, and the exit code is `2`. Only when nothing completed is there
 
 ### `errwise exploration repo|diff` (deprecated)
 
-Deprecated in 0.9.1 and removed in 0.10: run `errwise review repo|diff` without `--rules` and curate
+Deprecated in 0.9.1 and removed in 0.11: run `errwise review repo|diff` without `--rules` and curate
 its `findings.json`. Until then the command still works, and prints a warning.
 
 Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.

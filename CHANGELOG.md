@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 — unreleased
+## 0.10.0 — 2026-12-17
 
 ### Changed — the gate
 
@@ -54,6 +54,10 @@
 
 - The damage prompt says that a write to a peer that has closed loses nothing, and that a log line
   or pid file lost to a full disk is not damage.
+
+### Deprecated
+
+- `errwise exploration` stays deprecated and still works; its removal moves to 0.11.
 
 ## 0.9.1 — 2026-12-15
 

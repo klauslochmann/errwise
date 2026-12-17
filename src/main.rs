@@ -35,7 +35,7 @@ enum Command {
         mode: Box<ReviewCommand>,
     },
     /// Deprecated: use `review repo|diff` without `--rules`, whose
-    /// `findings.json` is curation material. Removed in 0.10.
+    /// `findings.json` is curation material. Removed in 0.11.
     #[command(hide = true)]
     Exploration {
         #[command(subcommand)]
@@ -1522,7 +1522,7 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::Exploration { mode } => {
             eprintln!(
-                "errwise: `exploration` is deprecated and will be removed in 0.10. Run \
+                "errwise: `exploration` is deprecated and will be removed in 0.11. Run \
                  `errwise review repo|diff` without `--rules` instead: its findings.json is \
                  curation material (`errwise curate --from <dir>/findings.json`) and adds the \
                  damage each finding does."
