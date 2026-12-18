@@ -3311,82 +3311,13 @@ fn a_failed_baseline_write_keeps_the_previous_baseline() {
     );
 }
 
-/// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/exploration.rs:330.
-///
-/// `Support.runs` numbers runs by their position among the *successful* ones,
-/// while `runs[].index` keeps the real run number. With run 1 failed, the
-/// observation run 2 made is credited to run 1, a run that reported nothing.
+/// `errwise exploration` was deprecated in 0.9.1 and is removed in 0.11.0.
 #[test]
-fn support_names_the_run_that_reported_the_observation() {
-    // Run 1: a 400 the client does not retry, so the run fails.
-    // Run 2: read, then submit one finding.
-    let (url, _requests, _handle) = mock_server_with_statuses(vec![
-        (
-            400,
-            r#"{"error":{"message":"bad request","type":"invalid_request_error"}}"#.to_string(),
-        ),
-        (200, read_body()),
-        (200, submission_body()),
-    ]);
-    let repo = single_file_repo();
-    let output_dir = tempfile::tempdir().unwrap();
-    let output = errwise()
-        .args([
-            "exploration",
-            "repo",
-            "--repo",
-            repo.path().to_str().unwrap(),
-            "--provider",
-            "openrouter",
-            "--model",
-            "test/model",
-            "--include",
-            "payment.py",
-            "--runs",
-            "2",
-            "--units",
-            "off",
-            "--refute",
-            "off",
-            "--dedup",
-            "exact",
-            "--output",
-            output_dir.path().to_str().unwrap(),
-        ])
-        .env("ERRWISE_ENDPOINT_OPENROUTER", &url)
-        .env("OPENROUTER_API_KEY", "test-key")
-        .output()
-        .unwrap();
+fn the_removed_exploration_command_is_refused() {
+    let output = errwise().args(["exploration", "repo"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let path = output_dir.path().join("exploration.json");
-    let document: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{error}\n{stderr}")),
-    )
-    .unwrap();
-
-    let runs = document["runs"].as_array().unwrap();
-    let statuses: Vec<(u64, &str)> = runs
-        .iter()
-        .map(|run| {
-            (
-                run["index"].as_u64().unwrap(),
-                run["status"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(statuses, vec![(1, "error"), (2, "ok")], "{stderr}");
-
-    let observations = document["observations"].as_array().unwrap();
-    assert_eq!(observations.len(), 1, "{stderr}");
-    assert_eq!(
-        observations[0]["support"]["runs"],
-        serde_json::json!([2]),
-        "the observation is credited to the run that failed"
-    );
-    assert!(
-        stderr.contains("`exploration` is deprecated"),
-        "the deprecated command names its replacement: {stderr}"
-    );
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("exploration"), "{stderr}");
 }
 
 // ---------------------------------------------------------------------------

@@ -47,8 +47,7 @@ pub const DEFAULT_DAMAGE_PARALLEL: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct DamageOptions {
-    /// On for every review; off only for runs that do not gate, such as an
-    /// exploration.
+    /// On for every review the command line starts; `Default` leaves it off.
     pub enabled: bool,
     pub steps: usize,
     pub parallel: usize,

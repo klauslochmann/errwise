@@ -19,14 +19,14 @@ Two commands, three stages:
 | review | `errwise review repo\|diff --rules <file>` | `review.md`, `findings.json`, `results.sarif`, `run.json` | yes |
 
 `curate` reads the `findings.json` a review writes, with each finding's refutation verdict and damage
-category. It still reads an `exploration.json` from the deprecated `exploration` command. `--from` takes
-one or more files and repeats; a quoted pattern is expanded by errwise (`--from
+category. It still reads an `exploration.json` from the removed `exploration` command. `--from`
+takes one or more files and repeats; a quoted pattern is expanded by errwise (`--from
 '~/runs/*/findings.json'`: `*` within one directory, `**` across directories, `{a,b}` alternatives).
 A pattern that matches nothing is an error.
 
 Until 0.9.0 a separate `errwise exploration` wrote the material for curation. A review without
-`--rules` sees the same and adds the damage pass, so `exploration` is deprecated: it is hidden, prints
-a warning and is removed in 0.11.
+`--rules` sees the same and adds the damage pass, so `exploration` was deprecated in 0.9.1 and removed
+in 0.11.0.
 
 ## Install
 
@@ -114,30 +114,12 @@ usual result files (`findings.json`, `review.md`, `results.sarif`, `run.json`), 
 `"status": "partial"`, `coverage.json` lists the unreviewed files as skipped, an `error.json` names
 the failed units, and the exit code is `2`. Only when nothing completed is there no result file.
 
-### `errwise exploration repo|diff` (deprecated)
-
-Deprecated in 0.9.1 and removed in 0.11: run `errwise review repo|diff` without `--rules` and curate
-its `findings.json`. Until then the command still works, and prints a warning.
-
-Reads code and writes observations. It carries **no verdict** and never exits non-zero for a finding.
-It exits `2` only for a technical failure: when a run or a unit failed, `exploration.json` is still
-written from what completed, and the exit code says the exploration is incomplete.
-
-```sh
-errwise exploration repo --repo . --include 'src/**' \
-  --provider openrouter --model <model> --output .errwise/exploration
-```
-
-`exploration.json` records, per observation, what was reported and how uncertain the runs were: how
-many runs reported it (`support`) and what the counter-check said about it. It is deliberately useless
-as a gate — anything that carries a verdict will eventually be used as one.
-
 ### `errwise curate`
 
 Turns one or more findings files plus the current rule file into a **candidate** rule file. `--from`
 repeats, so the findings of many runs are one curation's material; an `exploration.json` from the
-deprecated command is still read and can be mixed in. Each finding goes to the model with its
-refutation verdict and the damage category the damage pass named.
+removed `exploration` command is still read and can be mixed in. Each finding goes to the model
+with its refutation verdict and the damage category the damage pass named.
 
 The same report from different material files (same path, overlapping lines, same quote) is merged
 into one observation that records how often it recurred. When the material fits `--max-material-bytes`
@@ -671,7 +653,7 @@ limit. Cut the network down to the provider where the container runtime allows i
 Flags: `--verify-model` (default: the review model; writing a test that runs takes a capable model),
 `--verify-max` (default 20 findings), `--verify-steps` (default 60 rounds per finding),
 `--verify-parallel` (default 2; tests can compete for a port or a lock). It runs once, on the union,
-after the counter-check; `exploration` does not offer it.
+after the counter-check.
 
 ## Repeated runs and deduplication
 
@@ -781,7 +763,7 @@ review, deduplication, counter-check, damage classification and verification.
 errwise: usage 7 call(s), 24023 tokens (21329 in, 2694 out), $0.00348
 ```
 
-The same total is `usage_total` in `run.json`, `runs.json` (per run), `exploration.json`, `gym.json`
+The same total is `usage_total` in `run.json`, `runs.json` (per run), `gym.json`
 and `error.json`, a footer in `review.md`, and `runs[0].properties.usage` in `results.sarif`.
 
 The cost is what the provider reports (OpenRouter does). For the others, set `THEGAN_PRICE_IN` and

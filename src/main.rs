@@ -34,13 +34,6 @@ enum Command {
         #[command(subcommand)]
         mode: Box<ReviewCommand>,
     },
-    /// Deprecated: use `review repo|diff` without `--rules`, whose
-    /// `findings.json` is curation material. Removed in 0.11.
-    #[command(hide = true)]
-    Exploration {
-        #[command(subcommand)]
-        mode: Box<ExplorationCommand>,
-    },
     /// Turn the findings of review runs into a rule file. Writes a candidate;
     /// a human accepts it.
     Curate(CurateArgs),
@@ -222,19 +215,7 @@ enum ReviewCommand {
     Repo(ReviewArgs),
 }
 
-#[derive(Debug, Subcommand)]
-enum ExplorationCommand {
-    /// Explore changed lines between the merge base and head.
-    Diff(ExplorationArgs),
-    /// Explore all tracked files.
-    Repo(ExplorationArgs),
-}
-
-/// Flags shared by `review` and `exploration`.
-///
-/// Both commands run the same pipeline and differ only in what they do with the
-/// result. Keeping the shared flags here is what stops the two command lines
-/// from drifting apart.
+/// The pipeline flags of `review`: everything but the gate settings.
 #[derive(Debug, Args, Clone)]
 struct ReviewCommon {
     /// Git base ref. The diff starts at merge-base(base, head).
@@ -482,20 +463,6 @@ impl DamageArgs {
         }
         Ok(())
     }
-}
-
-/// Flags of `exploration`.
-///
-/// The gate flags are absent on purpose: exploration never gates, so there is no
-/// `--fail-on` and no baseline. Everything else is shared with `review` through
-/// `ReviewCommon`, so the two command lines cannot drift apart.
-#[derive(Debug, Args, Clone)]
-struct ExplorationArgs {
-    #[command(flatten)]
-    common: ReviewCommon,
-    /// Output directory for `exploration.json` and the pipeline's own artefacts.
-    #[arg(long, default_value = ".errwise-exploration")]
-    output: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -762,11 +729,8 @@ fn usage_summary(usage: &[serde_json::Value]) -> String {
     UsageTotals::of(usage).line()
 }
 
-/// The pipeline options both commands build.
-///
-/// `exploration` and `review` run the same pipeline and differ in what they do
-/// with the result, so the gate settings are parameters: exploration passes its
-/// own (it never gates), review takes them from the command line.
+/// The pipeline options a review builds; the gate settings come from the
+/// command line.
 fn pipeline_options(
     common: &ReviewCommon,
     output: PathBuf,
@@ -784,10 +748,8 @@ fn pipeline_options(
         repo: common.repo.clone(),
         mode,
         scope: Some(common.scope),
-        phase: errwise::scope::PromptPhase::Review,
         extend_prompt: common.extend_prompt.clone(),
         output_dir: output,
-        artefacts: errwise::review::ArtefactMode::Gate,
         rules: None,
         baseline_path,
         include: common.include.clone(),
@@ -1335,8 +1297,7 @@ async fn run(cli: Cli) -> Result<i32> {
                     Some(common.scope),
                 )?)
             };
-            // `args` keeps naming the shared flags: the rest of this arm reads
-            // them, and only the gate settings differ from `exploration`.
+            // `args` keeps naming the pipeline flags the rest of this arm reads.
             let args = common;
 
             // Validate the prompt extension before anything else: a bad file
@@ -1527,142 +1488,6 @@ async fn run(cli: Cli) -> Result<i32> {
             print_usage(&outcome.run.usage_total);
             Ok(outcome.run.exit_code)
         }
-        Command::Exploration { mode } => {
-            eprintln!(
-                "errwise: `exploration` is deprecated and will be removed in 0.11. Run \
-                 `errwise review repo|diff` without `--rules` instead: its findings.json is \
-                 curation material (`errwise curate --from <dir>/findings.json`) and adds the \
-                 damage each finding does."
-            );
-            let (review_mode, args) = match *mode {
-                ExplorationCommand::Diff(args) => (
-                    ReviewMode::Diff {
-                        base: args.common.base.clone(),
-                        head: args.common.head.clone(),
-                    },
-                    args,
-                ),
-                ExplorationCommand::Repo(args) => (ReviewMode::Repo, args),
-            };
-
-            // Same up-front validation as `review`: a bad prompt extension has
-            // to fail once, before the run creates output directories.
-            errwise::scope::ReviewPrompt::load(
-                args.common.scope.profile(),
-                args.common.extend_prompt.as_deref(),
-            )?;
-            let sampling = errwise::providers::sampling_from_env(
-                args.common.provider,
-                args.common.temperature,
-                args.common.provider_slug.clone(),
-                args.common.no_reasoning,
-            )?;
-            let provider = errwise::providers::make_provider(
-                args.common.provider,
-                args.common.model.clone(),
-                sampling.clone(),
-            )?;
-            let refute_provider = match &args.common.refute_model {
-                Some(model) if args.common.refute != errwise::review::RefuteMode::Off => {
-                    Some(errwise::providers::make_provider(
-                        args.common.provider,
-                        model.clone(),
-                        sampling.clone(),
-                    )?)
-                }
-                _ => None,
-            };
-            let dedup_provider = match (&args.common.dedup_model, args.common.dedup) {
-                (Some(model), DedupMode::Llm) => Some(errwise::providers::make_provider(
-                    args.common.provider,
-                    model.clone(),
-                    sampling.clone(),
-                )?),
-                _ => None,
-            };
-
-            // The exploration has its own pipeline: N runs, the union of what
-            // they saw, and `exploration.json`. No rules, no gate, no priority —
-            // an exploration is raw material for curation, never a build
-            // decision, so nothing here builds a gate.
-            let options = errwise::exploration::ExploreOptions {
-                kernel: errwise::review::KernelOptions {
-                    repo: args.common.repo.clone(),
-                    mode: review_mode,
-                    scope: Some(args.common.scope),
-                    extend_prompt: args.common.extend_prompt.clone(),
-                    output_dir: args.output.clone(),
-                    include: args.common.include.clone(),
-                    exclude: args.common.exclude.clone(),
-                    max_file_bytes: args.common.max_file_bytes,
-                    context_lines: args.common.context_lines,
-                    strict: args.common.strict,
-                    sampling,
-                    max_steps: args.common.max_steps,
-                    refute: errwise::review::RefuteOptions {
-                        mode: args.common.refute,
-                        max: args.common.refute_max,
-                        steps: args.common.refute_steps,
-                        parallel: args.common.refute_parallel,
-                        cache_path: args.common.refute_cache.clone(),
-                    },
-                    units: unit_plan(&args.common),
-                },
-                runs: args.common.runs,
-                dedup: DedupOptions {
-                    mode: args.common.dedup,
-                    window: args.common.dedup_window,
-                    batch: args.common.dedup_batch,
-                    cache_path: args.common.dedup_cache.clone(),
-                },
-            };
-            let outcome = errwise::exploration::run(
-                &provider,
-                dedup_provider
-                    .as_ref()
-                    .map(|p| p as &dyn errwise::providers::ReviewProvider),
-                refute_provider
-                    .as_ref()
-                    .map(|p| p as &dyn errwise::providers::ReviewProvider),
-                &options,
-            )
-            .await?;
-
-            println!(
-                "errwise: explored {} run(s), {} observation(s) ({} before dedup, {} merged) — {}",
-                outcome.runs_completed,
-                outcome.observations,
-                outcome.findings_total_across_runs,
-                outcome.merged_away,
-                outcome.path.display()
-            );
-            if outcome.runs_failed > 0 {
-                eprintln!(
-                    "errwise: warning: {} of {} run(s) failed; the support count rests on the {} completed run(s)",
-                    outcome.runs_failed,
-                    outcome.runs_requested,
-                    outcome.runs_completed
-                );
-            }
-            if outcome.runs_partial > 0 {
-                eprintln!(
-                    "errwise: warning: {} of {} run(s) completed only partly (some units failed); their observations are those of the completed units",
-                    outcome.runs_partial,
-                    outcome.runs_requested
-                );
-            }
-            print_usage(&outcome.usage_total);
-            // Exploration never gates: a finding is not a result here, it is raw
-            // material for curation. The exit code says whether the exploration
-            // completed, and nothing else: a failed run or unit is exit 2, with
-            // `exploration.json` still written from what did complete.
-            if outcome.runs_failed > 0 || outcome.runs_partial > 0 {
-                Ok(EXIT_ERROR)
-            } else {
-                Ok(EXIT_OK)
-            }
-        }
-
         Command::Curate(args) => curate(args).await,
 
         Command::Validate(args) => {
