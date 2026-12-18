@@ -4,11 +4,10 @@
 
 ### Changed — the gate
 
-- New trigger class `accepted_misconfiguration`: an operator sets an invalid value the program
-  should reject, and it accepts the value without an error or a warning (a port number that wraps
-  around, a setting line cut off at a buffer limit). The operator cannot notice, so it **blocks by
-  default**, like `normal_use`. `misconfiguration` now means an invalid value the program reports,
-  or an unusual one it accepts by design.
+- A `misconfiguration` trigger now blocks by default together with `silent_failure`, `data_loss`
+  or `data_corruption`: a bad setting the program accepts without a word and that leaves a wrong
+  result or wrong data cannot be noticed by the operator. A crash or a hang on a bad setting shows
+  itself and still does not block. The trigger classes themselves are unchanged.
 - The damage pass classifies the defect, not only the trigger the finding names: when a finding
   names an unlikely trigger (a failed small allocation) but a realistic one (a read error, a short
   read, a closed peer) reaches the same faulty handling, it classifies the realistic one.

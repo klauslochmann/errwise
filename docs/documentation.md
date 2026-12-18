@@ -488,16 +488,17 @@ mandatory, and it decides together with the category:
 | Trigger class | Meaning |
 | --- | --- |
 | `normal_use` | a valid input a user can give, the usual configuration, the usual behaviour of peers and services: a client that disconnects, one timeout, a malformed input file, a race under ordinary load. Rare inputs count |
-| `accepted_misconfiguration` | an operator sets an invalid value the program should reject, and it accepts the value without an error or a warning: a port number that wraps around, a setting line cut off at a buffer limit. The operator cannot notice |
 | `environment_fault` | the machine or the operating system fails: a full disk, an I/O error, a descriptor or process limit, or memory running out for an allocation whose size the input sets |
 | `dependency_outage` | a service the code depends on is down, or overloaded beyond what its client retries |
-| `misconfiguration` | an operator sets an invalid or unusual value that the program reports or accepts by design: a bad pattern in a setting, a missing environment variable |
+| `misconfiguration` | an operator sets an invalid or unusual value: a bad pattern in a setting, a missing environment variable |
 | `contrived` | only a programmer error, a broken invariant, a value the API never returns, a call that cannot fail with these arguments, or a failed allocation of a fixed or small size |
 
-**Only `normal_use` and `accepted_misconfiguration` block by default.** A damaging category with
-any other class is reported — `review.md` marks it `not blocking: trigger class` — and does not
-change the exit code. A project where another class is everyday adds it in a rule file, for the
-files the rule file governs:
+**Only `normal_use` blocks by default — and `misconfiguration` together with `silent_failure`,
+`data_loss` or `data_corruption`**: a bad setting that the program takes without a word and that
+leaves a wrong result, which the operator cannot notice. A crash or a hang on a bad setting shows
+itself and does not block. A damaging category with any other class is reported — `review.md`
+marks it `not blocking: trigger class` — and does not change the exit code. A project where
+another class is everyday adds it in a rule file, for the files the rule file governs:
 
 ```yaml
 kind: errwise-rules

@@ -6,12 +6,12 @@
 //! the trigger and the consequence it rests on, so a category is a claim about
 //! the code that a reader (or a test) can check, not a severity score.
 //!
-//! Every answer also classifies the trigger (`normal_use`,
-//! `accepted_misconfiguration`, `environment_fault`, `dependency_outage`,
-//! `misconfiguration`, `contrived`). Whether that class may block is not the
-//! model's call: `normal_use` and `accepted_misconfiguration` always may, and a
-//! rule file adds more for the files it governs (`blocking_triggers`). It is
-//! decided here, after the answer, so the cache never holds it.
+//! Every answer also classifies the trigger (`normal_use`, `environment_fault`,
+//! `dependency_outage`, `misconfiguration`, `contrived`). Whether that class may
+//! block is not the model's call: `normal_use` always may, `misconfiguration`
+//! may with data loss, data corruption or a silent failure, and a rule file adds
+//! more for the files it governs (`blocking_triggers`). It is decided here,
+//! after the answer, so the cache never holds it.
 //!
 //! The category and the class decide the gate: a finding that is still a
 //! candidate to block blocks when its category names real damage with a
@@ -374,7 +374,8 @@ pub async fn classify_findings(
         // The class is the model's; whether it may block is the rule files'
         // and decided here, so a changed rule file never needs a new call.
         let trigger_blocks = trigger_class.as_deref().is_none_or(|class| {
-            BlockingTriggers::allows(&options.blocking_triggers, class, &item.finding.path)
+            Damage::blocks_by_default(&answer.category, class)
+                || BlockingTriggers::allows(&options.blocking_triggers, class, &item.finding.path)
         });
         let damage = Damage {
             category: answer.category.clone(),
