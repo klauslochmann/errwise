@@ -79,11 +79,55 @@ impl Default for DedupOptions {
     }
 }
 
+/// How many runs have to report a finding before it may block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AgreementRule {
+    /// A strict majority of the completed runs. A finding one run saw is a
+    /// hint.
+    Majority,
+    /// Any run: the union of the runs, the default. Finds what single runs
+    /// miss, at the price of more findings that the counter-check has to stop.
+    /// docs/documentation.md ("Agreement and the quorum") has the measurement
+    /// behind the default.
+    #[default]
+    Any,
+}
+
+impl AgreementRule {
+    /// Smallest `runs_seen` that may block among `runs_total` completed runs.
+    pub fn required(self, runs_total: usize) -> usize {
+        match self {
+            Self::Majority => runs_total / 2 + 1,
+            Self::Any => 1,
+        }
+    }
+
+    /// The rule as `run.json` records it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Majority => "strict_majority",
+            Self::Any => "any",
+        }
+    }
+
+    /// The share of runs a finding has to exceed: a strict majority exceeds
+    /// half of them, the union any share above none.
+    pub fn threshold(self) -> f64 {
+        match self {
+            Self::Majority => 0.5,
+            Self::Any => 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MultiReviewOptions {
     pub review: ReviewOptions,
     pub runs: usize,
     pub dedup: DedupOptions,
+    /// How many runs have to agree before a finding may block.
+    pub agreement: AgreementRule,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,9 +185,10 @@ pub struct DedupReport {
 /// The agreement gate as it was applied to this union.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgreementSummary {
-    /// `strict_majority` when enforced, `disabled` otherwise.
+    /// `strict_majority` or `any` when enforced, `disabled` otherwise.
     pub rule: String,
-    /// The threshold on the record: a strict majority, `0.5`.
+    /// The share of runs a finding has to exceed: `0.5` for a strict
+    /// majority, `0.0` for any run.
     pub threshold: f64,
     /// Runs the caller asked for.
     pub runs_requested: usize,
@@ -151,7 +196,8 @@ pub struct AgreementSummary {
     /// Runs that failed and therefore carry no findings. They are not in the
     /// denominator, so a failure lowers the quorum bar; `warning` records it.
     pub runs_failed: usize,
-    /// Smallest `runs_seen` that blocks: `runs_completed / 2 + 1`.
+    /// Smallest `runs_seen` that blocks: `runs_completed / 2 + 1` for a
+    /// strict majority, `1` for any run.
     pub required: usize,
     /// Findings that met the quorum and block.
     pub blocking: usize,
@@ -305,6 +351,7 @@ impl<'a> MultiReviewer<'a> {
             review: kernel.without_gate(),
             runs,
             dedup: dedup.clone(),
+            agreement: AgreementRule::default(),
         };
         self.run_with(&options).await
     }
@@ -484,6 +531,7 @@ impl<'a> MultiReviewer<'a> {
                 &mut report,
                 &agreement_runs,
                 runs_total,
+                options.agreement,
                 options.review.baseline_aware,
             );
         } else {
@@ -570,15 +618,15 @@ impl<'a> MultiReviewer<'a> {
             };
         let agreement = AgreementSummary {
             rule: if gate_enabled {
-                "strict_majority".into()
+                options.agreement.name().into()
             } else {
                 "disabled".into()
             },
-            threshold: 0.5,
+            threshold: options.agreement.threshold(),
             runs_requested: runs,
             runs_completed: runs_total,
             runs_failed,
-            required: runs_total / 2 + 1,
+            required: options.agreement.required(runs_total),
             blocking: report
                 .findings
                 .iter()
@@ -1351,12 +1399,13 @@ fn annotate_agreement(
     report: &mut ScoredReport,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
     runs_total: usize,
+    rule: AgreementRule,
     baseline_aware: bool,
 ) {
-    let required = runs_total / 2 + 1;
+    let required = rule.required(runs_total);
     for finding in &mut report.findings {
         let seen = runs_seen.get(&scored_key(finding)).map_or(0, BTreeSet::len);
-        let quorum = seen * 2 > runs_total;
+        let quorum = seen >= required;
         // A finding the baseline already excludes cannot block; the baseline,
         // not the quorum, is why it is reported without blocking, so it is not
         // a quorum hint either.
@@ -2449,6 +2498,9 @@ mod tests {
                 mode: dedup,
                 ..DedupOptions::default()
             },
+            // The quorum tests below exercise the majority rule; the default
+            // (`any`) has its own test.
+            agreement: AgreementRule::Majority,
         }
     }
 
@@ -3652,7 +3704,7 @@ mod tests {
         // 2 of 4 is not a majority: the finding is a hint, not a block.
         let fingerprint = scored_key(&report.findings[0]);
         let runs = BTreeMap::from([(fingerprint.clone(), BTreeSet::from([1, 2]))]);
-        annotate_agreement(&mut report, &runs, 4, false);
+        annotate_agreement(&mut report, &runs, 4, AgreementRule::Majority, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert_eq!(
             (
@@ -3668,11 +3720,29 @@ mod tests {
 
         // 3 of 4 is: the finding blocks.
         let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2, 3]))]);
-        annotate_agreement(&mut report, &runs, 4, false);
+        annotate_agreement(&mut report, &runs, 4, AgreementRule::Majority, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(agreement.quorum);
         assert!(!agreement.advisory);
         assert!(report.blocks(false));
+    }
+
+    /// `--agreement any` takes the union: one run of four is enough.
+    #[test]
+    fn with_agreement_any_one_run_is_enough() {
+        let input: ReviewInput = serde_json::from_value(payload(17, 19, "swallowed")).unwrap();
+        let mut report = ScoredReport::unscored(&input.findings);
+        report.findings[0].gate = Some(blocking_gate());
+        let fingerprint = scored_key(&report.findings[0]);
+        let runs = BTreeMap::from([(fingerprint, BTreeSet::from([3]))]);
+        annotate_agreement(&mut report, &runs, 4, AgreementRule::Any, false);
+        let agreement = report.findings[0].agreement.unwrap();
+        assert_eq!((agreement.runs_seen, agreement.required), (1, 1));
+        assert!(agreement.quorum);
+        assert!(!agreement.advisory);
+        assert!(report.blocks(false));
+        assert_eq!(AgreementRule::Any.name(), "any");
+        assert_eq!(AgreementRule::Majority.required(5), 3);
     }
 
     #[test]
@@ -3686,7 +3756,7 @@ mod tests {
         // the baseline, not the quorum, is why it does not block. It must not
         // be reported as a quorum hint.
         let runs = BTreeMap::from([(fingerprint, BTreeSet::from([1, 2]))]);
-        annotate_agreement(&mut report, &runs, 4, true);
+        annotate_agreement(&mut report, &runs, 4, AgreementRule::Majority, true);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(!agreement.quorum);
         assert!(!agreement.advisory);
@@ -3805,7 +3875,7 @@ mod tests {
         let mut report = ScoredReport::unscored(&input.findings);
         assert!(report.findings[0].gate.is_none());
         let runs = BTreeMap::from([(scored_key(&report.findings[0]), BTreeSet::from([1]))]);
-        annotate_agreement(&mut report, &runs, 3, false);
+        annotate_agreement(&mut report, &runs, 3, AgreementRule::Majority, false);
         let agreement = report.findings[0].agreement.unwrap();
         assert!(!agreement.quorum);
         assert!(agreement.advisory);
@@ -3959,6 +4029,34 @@ mod tests {
             assert_eq!(record["agreement_quorum"], false);
             assert_eq!(record["advisory"], true);
         }
+    }
+
+    /// With the default `--agreement any` the same two lone findings block:
+    /// each run's finding is in the union, and one run is enough.
+    #[tokio::test]
+    async fn with_the_default_agreement_a_lone_finding_blocks() {
+        let repo = test_repo();
+        let output = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(
+            vec![
+                payload(17, 19, "commit failure is swallowed"),
+                payload_in("ledger.py", 3, 5, "swallowed commit", "pass"),
+            ],
+            vec![],
+        );
+        let mut options = multi_options(repo.path(), output.path(), 2, DedupMode::Llm);
+        options.agreement = AgreementRule::default();
+        let outcome = MultiReviewer::new(&provider).run(&options).await.unwrap();
+        assert_eq!(outcome.report.findings.len(), 2);
+        for finding in &outcome.report.findings {
+            let agreement = finding.agreement.unwrap();
+            assert_eq!((agreement.runs_seen, agreement.required), (1, 1));
+            assert!(agreement.quorum && !agreement.advisory);
+        }
+        assert!(outcome.run.blocking);
+        assert_eq!(outcome.run.exit_code, 1);
+        assert_eq!(outcome.run.agreement.rule, "any");
+        assert_eq!(outcome.run.agreement.advisory, 0);
     }
 
     /// Errwise review finding (amazon/ergo-1.0, 2026-12-11), src/review/multi.rs:937.

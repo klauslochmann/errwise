@@ -140,9 +140,10 @@ pub struct Agreement {
     pub runs_seen: usize,
     /// Completed runs, the denominator of the quorum.
     pub runs_total: usize,
-    /// `runs_total / 2 + 1`: the smallest `runs_seen` that blocks.
+    /// The smallest `runs_seen` that blocks: `runs_total / 2 + 1` for a
+    /// strict majority, `1` with `--agreement any`.
     pub required: usize,
-    /// `runs_seen * 2 > runs_total`, a strict majority.
+    /// `runs_seen >= required`.
     pub quorum: bool,
     /// The priority is in `fail_on` but the quorum is not met. The finding is
     /// reported, keeps its priority, and does not block.

@@ -120,8 +120,8 @@
         </div>
         <div class="card">
           <h3>A finding has to survive</h3>
-          <p>By default it blocks only when a majority of runs reported it and a refutation pass, which
-            reads the surrounding code, could not refute it.</p>
+          <p>Several runs review the code and their findings are merged. A finding blocks only when a
+            refutation pass, which reads the surrounding code, could not refute it.</p>
         </div>
       </div>
     </div>
@@ -168,7 +168,7 @@ destroyed and the file is left truncated or partially written.
           <h3>Scanning with an agent</h3>
           <p>The model reads the files and reports findings. Code checks that every cited file, line and
             quote exists and that the model read the file first. Several independent runs review the same
-            code; a finding needs a majority of them, one seen by a single run is a hint.</p>
+            code and their findings are merged: a single run finds only part of the defects.</p>
         </div>
         <div class="card">
           <h3>Refutation</h3>

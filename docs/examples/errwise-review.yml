@@ -47,7 +47,7 @@ jobs:
           # openai/gpt-5.6-terra.
           model: deepseek/deepseek-v4.1-flash
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
-          # Three independent runs; a finding blocks only for a strict majority.
+          # Three independent runs; their findings are merged.
           runs: "3"
           # Pass your own rule file here once you have one. Without it every
           # finding blocks.

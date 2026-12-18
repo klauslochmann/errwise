@@ -614,6 +614,7 @@ pub async fn run(options: GymRunOptions) -> Result<GymReport> {
                     mode: crate::review::DedupMode::Exact,
                     ..DedupOptions::default()
                 },
+                agreement: crate::review::multi::AgreementRule::default(),
             })
             .await?;
         (outcome.report, outcome.run.usage_total)

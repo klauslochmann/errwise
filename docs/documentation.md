@@ -407,17 +407,57 @@ an instance of.
 
 ## Agreement and the quorum
 
-A multi-run review merges the runs. A finding blocks only for a strict majority of the completed runs:
+A multi-run review merges the runs. `--agreement` decides how many of the completed runs have to
+report a finding before it may block:
 
-- `required = runs_total / 2 + 1`
-- `quorum = runs_seen * 2 > runs_total`
+- `--agreement any` (the default): one run is enough. The review takes the union of the runs.
+- `--agreement majority`: a strict majority, `required = runs_total / 2 + 1`.
 
 | completed runs | 1 | 2 | 3 | 4 | 5 |
 | --- | --- | --- | --- | --- | --- |
-| must report to block | 1 | 2 | 2 | 3 | 3 |
+| must report to block, `any` | 1 | 1 | 1 | 1 | 1 |
+| must report to block, `majority` | 1 | 2 | 2 | 3 | 3 |
 
-A finding that misses the quorum is still reported, keeps its rule and its damage category, and is
-marked as a hint: `review.md` prints `no quorum · not blocking`, `findings.jsonl` carries
+`quorum = runs_seen >= required`. The counter-check and the damage pass run once on the union in
+both cases, so the rule only decides which findings may block, not what they cost.
+
+### Why the union is the default
+
+A single run finds only part of what the model can find. On tinyproxy (C, 10 single runs with
+`anthropic/claude-haiku-5.5`, 6 with `openai/gpt-6.1-terra`, scored against 31 hand-checked real
+defects), two runs of the same model shared 0.42 (Haiku) and 0.60 (Terra) of their findings
+(Jaccard). Many findings turn up in about every second run. A majority vote drops them as often as
+it keeps them, so it does not converge; the union keeps them.
+
+The multi-run reviews below were simulated from those single runs: findings were merged by location,
+and each merged finding kept the counter-check and damage verdict of one run that reported it, as
+the union pass does. 200 random splits each; *stability* is the Jaccard similarity of the blocking
+sets of two independent reviews.
+
+| model, runs | gate | real defects blocked<br>majority → any | precision<br>majority → any | stability<br>majority → any |
+| --- | --- | --- | --- | --- |
+| Haiku, 3 | `normal_use` | 2.7 → 4.7 | 79% → 71% | 0.30 → 0.28 |
+| Haiku, 3 | `+ environment_fault, dependency_outage` | 5.1 → 7.7 | 39% → 32% | 0.42 → 0.44 |
+| Haiku, 5 | `normal_use` | 2.8 → 5.3 | 79% → 67% | 0.24 → 0.24 |
+| Haiku, 5 | `+ environment_fault, dependency_outage` | 5.4 → 8.6 | 41% → 30% | 0.44 → 0.46 |
+| Terra, 3 | `normal_use` | 5.3 → 9.3 | 49% → 55% | 0.46 → 0.43 |
+| Terra, 3 | `+ environment_fault, dependency_outage` | 9.4 → 14.0 | 39% → 45% | 0.56 → 0.59 |
+
+A single run blocked 2.7 (Haiku) and 6.3 (Terra) real defects with the `normal_use` gate.
+
+- The majority vote buys almost nothing: with Haiku it blocks as many real defects as a single run,
+  with Terra fewer.
+- The union blocks 70–90% more real defects for the same runs.
+- Precision drops by 8–12 points with Haiku and rises with Terra, whose counter-check stops the
+  extra findings.
+- Stability does not change. Neither rule makes two reviews agree; that takes more runs, not a
+  different threshold.
+
+The measurement is one project, location-based merging instead of the LLM dedup, and damage verdicts
+from errwise 0.10. Use `--agreement majority` where a false block costs more than a missed defect.
+
+With `--agreement majority`, a finding that misses the quorum is still reported, keeps its rule
+and its damage category, and is marked as a hint: `review.md` prints `no quorum · not blocking`, `findings.jsonl` carries
 `advisory: true`, SARIF raises it as a `warning`, and it never changes the exit code. With `--runs 1`
 there is no quorum. `--dedup off` disables the gate (there is
 no union to confirm against), and `run.json` says so.
