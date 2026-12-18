@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use errwise::baseline::{Baseline, BaselineChangeKind};
 use errwise::model::{ProviderKind, ReviewInput};
-use errwise::review::multi::DedupMode;
+use errwise::review::multi::{AgreementRule, DedupMode};
 use errwise::review::{
     default_excludes, DedupOptions, MultiReviewOptions, MultiReviewer, ReviewMode, ReviewOptions,
     Reviewer,
@@ -379,6 +379,11 @@ struct ReviewArgs {
     /// Accepted only to fail with a message that says so.
     #[arg(long, hide = true, env = "ERRWISE_DEFAULT_DISPOSITION")]
     default_disposition: Option<String>,
+    /// How many runs have to report a finding before it may block: `any`
+    /// (the union: one run is enough, the default) or `majority` (a strict
+    /// majority of the completed runs; a finding fewer runs saw is a hint).
+    #[arg(long, value_enum, default_value_t = AgreementRule::Any)]
+    agreement: AgreementRule,
     /// Existing baseline JSON.
     #[arg(long)]
     baseline: Option<PathBuf>,
@@ -1270,6 +1275,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 output,
                 rules: rules_path,
                 default_disposition,
+                agreement,
                 baseline,
                 baseline_aware,
                 verify_with_tests,
@@ -1442,6 +1448,7 @@ async fn run(cli: Cli) -> Result<i32> {
                 review: options,
                 runs: args.runs,
                 dedup: dedup_options,
+                agreement,
             };
             // The dedup adjudication is a separate model call with its own tool
             // contract. It may use a different (cheaper) model than the review.

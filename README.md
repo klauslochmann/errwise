@@ -26,8 +26,8 @@ a cent. [Try it yourself](#try-it-in-a-minute).*
   consequence named in one sentence each. A rule in the project's rule file can name that damage up
   front. There is no severity and no confidence score in the decision. Whether something is a
   finding, and what it does, is still the model's call.
-- **A finding has to survive.** With the defaults it blocks only when a majority of the runs reported
-  it and the refutation pass did not refute it or leave it unsure.
+- **A finding has to survive.** Several runs review the code and their findings are merged; a
+  finding blocks only when the refutation pass did not refute it or leave it unsure.
 
 ## What a finding looks like
 
@@ -45,7 +45,7 @@ destroyed and the file is left truncated or partially written; the error path on
 formats the error and the user is left with a corrupted file.
 
 - Rule: EH-PARTIAL-WRITE · damage data_loss, blocks
-- Agreement: 3/3 runs (required 2)
+- Agreement: 3/3 runs (required 1)
 - Refutation: stands. std::fs::write is the sole write path (no temp file, no
   rename, no backup); the failure branch returns text and nothing restores the file
 - Damage: data_loss — the original file is left truncated
@@ -79,9 +79,10 @@ findings, each with the rule it belongs to. Code checks that every cited file, l
 in the source and that the model read the file first.
 
 Several independent runs review the same code (`--runs 3` by default). A model call decides which
-findings from different runs are the same finding (`--dedup llm`, the default); code counts them. A
-finding can block only if a strict majority of the completed runs reported it; one that a single run
-saw is reported as a hint. With `--runs 1` there is no quorum.
+findings from different runs are the same finding (`--dedup llm`, the default); code counts them. By
+default a finding one run reported may block (`--agreement any`): a single run finds only part of
+the defects, and a majority vote discarded real ones without making the result more stable.
+`--agreement majority` lets only findings a strict majority of the runs reported block.
 
 ### Refutation
 

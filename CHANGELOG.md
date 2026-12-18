@@ -4,6 +4,12 @@
 
 ### Changed — the gate
 
+- **A multi-run review takes the union of its runs by default** (`--agreement any`): a finding one
+  run reported may block. On tinyproxy the strict majority blocked no more real defects than a
+  single run, while the union blocked 70–90% more, with stability unchanged and precision 8–12
+  points lower (Haiku) or 6 points higher (Terra). `docs/documentation.md` has the measurement.
+  `--agreement majority` restores the strict majority quorum. `run.json` records the rule
+  (`any` or `strict_majority`) and its threshold.
 - A `misconfiguration` trigger now blocks by default together with `silent_failure`, `data_loss`
   or `data_corruption`: a bad setting the program accepts without a word and that leaves a wrong
   result or wrong data cannot be noticed by the operator. A crash or a hang on a bad setting shows
