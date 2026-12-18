@@ -1,10 +1,26 @@
-# How stable is errwise's gate when the findings are given?
+# How stable is errwise's gate when the findings are given, and how does it compare to a severity gate?
 
 A study on 15 projects in 7 languages, run with errwise 0.11.0 and Haiku on 2026-12-18 and 2026-12-19.
-It cost $10.35 in model calls.
+It cost $10.96 in model calls.
 
 ## Summary
 
+- **The gate is stable, but no more stable than a simple severity gate.** A single-call severity
+  prompt (no tools; block on high or critical) was run on the same findings with the same model.
+  It blocks about as often (22% vs. 21%) and is about as stable:
+
+  | | Block agreement | Kappa | Flip when blocking |
+  |---|---|---|---|
+  | damage/trigger | 0.91 | 0.73 | 0.35 |
+  | severity | 0.92 | 0.77 | 0.30 |
+
+  Stability, given the findings, is not what sets errwise's gate apart.
+- **The two gates block different findings.**
+  - Of the 57 and 66 findings that a majority of passes block, only 18 are the same.
+  - On tinyproxy, where every finding is labelled by hand, damage/trigger blocked 24 findings with
+    precision 0.67, covering 9 distinct real defects. Severity blocked 12 with precision 0.58,
+    covering 5.
+  - This is the difference that matters, but so far it rests on one project and one pass per gate.
 - **The gate decides the same way in 91% of cases.** That is the share of pairs of independent
   damage passes that reach the same block decision for the same finding: 295 findings, 5 passes each,
   15 projects. Fleiss' kappa is 0.73. Damage category and trigger class agree in 86% and 85% of the
@@ -27,9 +43,9 @@ It cost $10.35 in model calls.
   by making `dependency_outage` disappear (39 judgements → 1) and blocks about 30% more. That is a
   product decision, not a clarification. Without it the flip rate moved from 0.34 to 0.32.
 
-In one sentence: *given the same findings, errwise's gate takes the same decision in 9 out of 10
-cases, across 15 projects in 7 languages; where it does not, the finding sits on a real boundary,
-mostly the question whether a failure happens in normal operation.*
+In one sentence: *given the same findings, errwise's gate and a plain severity gate are equally
+stable, about 9 decisions out of 10 the same; they differ in what they block, and on the one project
+with labels, damage/trigger blocked nearly twice as many real defects at higher precision.*
 
 ## Question
 
@@ -184,6 +200,85 @@ The binomial estimate for one pass (0.93 / 0.29) comes out a little more optimis
 0.91 / 0.35. The wobbling findings sit near p = 0.5, where voting does not settle them. A vote would
 triple the cost of the damage pass for a small gain.
 
+## Baseline: a primitive severity gate
+
+### Setup
+
+Many LLM review tools rank findings by a severity level and block above a threshold. That approach
+was run on the same 295 findings, with the same model (`anthropic/claude-haiku-5.5` via OpenRouter),
+the same counter-check verdicts held fixed, and five passes per finding.
+
+- One call per finding, without tools. The call contains the finding's message and suggestion, the
+  code from 40 lines before to 40 lines after the finding's range, and 5 lines around each evidence
+  line in another file.
+- The system prompt:
+
+  > You are a senior engineer reviewing a reported defect in error handling or reliability. Rate its
+  > severity on this scale:
+  > - critical: causes data loss, data corruption, a security breach or an outage in production use.
+  > - high: causes wrong results, crashes or hangs that users are likely to hit.
+  > - medium: wrong behaviour only under unusual conditions, or noticeably degraded error reporting.
+  > - low: minor, cosmetic, or unlikely to matter.
+  >
+  > Answer with one JSON object and nothing else: {"severity": "critical" | "high" | "medium" | "low",
+  > "reason": "<one sentence>"}
+
+- Two thresholds: block on high or critical, and block on critical only.
+- The calls cost about a fifth of a damage pass, since there is no agent loop.
+
+### Stability
+
+| Gate | Block rate | Always | Wobbly | Never | Block agr. | Kappa | Flip when blocking |
+|---|---|---|---|---|---|---|---|
+| damage/trigger (0.11) | 21% | 41 | 52 | 202 | 0.91 | 0.73 | 0.35 |
+| severity high+ | 22% | 42 | 48 | 205 | 0.92 | 0.77 | 0.30 |
+| severity critical | 2% | 0 | 12 | 283 | 0.98 | 0.52 | 0.64 |
+
+Severity labels over all passes: medium 1085, high 296, low 64, critical 30.
+
+At nearly the same block rate, the severity gate is as stable as the damage/trigger gate, slightly
+more by kappa and flip rate. "Critical only" blocks almost nothing: its high agreement is trivial,
+and its kappa and flip rate are poor.
+
+Per language (kappa / flip when blocking, block rate in brackets):
+
+| Language | damage/trigger | severity high+ |
+|---|---|---|
+| C | 0.73 / 0.38 (12%) | 0.81 / 0.26 (20%) |
+| Go | 0.50 / 0.54 (25%) | 0.62 / 0.46 (22%) |
+| JS/TS | 0.76 / 0.31 (23%) | 0.79 / 0.29 (21%) |
+| Java | 0.78 / 0.32 (12%) | 0.71 / 0.36 (24%) |
+| Python | 0.54 / 0.53 (21%) | 0.82 / 0.29 (7%) |
+| Rust | 0.82 / 0.16 (50%) | 0.76 / 0.25 (41%) |
+
+### What they block
+
+Counting a finding as blocked when at least 3 of its 5 passes block:
+
+- damage/trigger blocks 57 findings and severity high+ blocks 66;
+- only 18 findings are blocked by both;
+- 39 are blocked only by damage/trigger, and 48 only by severity.
+
+On tinyproxy, the damage pass and the severity call were each run once on three hand-labelled review
+runs (31 known real defects):
+
+| Gate | Blocked | Real | Theoretical | Debatable | Precision | Distinct real defects |
+|---|---|---|---|---|---|---|
+| damage/trigger (0.11) | 24 | 16 | 3 | 5 | 0.67 | 9 |
+| severity high+ | 12 | 7 | 3 | 2 | 0.58 | 5 |
+| severity critical | 1 | 0 | 1 | 0 | 0.00 | 0 |
+
+Where the two gates disagree on a finding:
+
+- blocked only by damage/trigger: 12 real, 2 theoretical, 3 debatable;
+- blocked only by severity: 3 real, 2 theoretical.
+
+19 real findings are blocked by neither gate.
+
+The severity gate reads less code, but it is told the same thing a reviewer would be told: the
+finding and its surroundings. A severity variant that can read further, as the damage pass does, was
+not tested.
+
 ## Follow-up: can sharper class boundaries reduce the wobble?
 
 ### The rules
@@ -279,8 +374,9 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
 
 ## Conclusions
 
-1. Given fixed findings, the gate is stable in the sense that matters for most findings: 91% agreement,
-   kappa 0.73, the same across 15 projects and 7 languages.
+1. Given fixed findings, the gate is stable for most findings: 91% agreement, kappa 0.73, the same
+   across 15 projects and 7 languages. A plain severity gate is just as stable, so stability alone
+   is no argument for the damage/trigger approach.
 2. The instability is concentrated in about a third of the findings that ever block. They sit on a real
    boundary, mostly whether a failure happens in normal operation.
 3. Neither voting nor sharper wording removes that boundary. The one lever that worked merges
@@ -288,6 +384,10 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
    should be decided as a product question and checked on labelled network defects, not adopted as a
    stability fix.
 4. errwise keeps the trigger classes of 0.11 unchanged; the boundary rules were not adopted.
+5. The case for damage/trigger has to be made on what it blocks. On tinyproxy it blocked nearly twice
+   as many real defects as the severity gate, at higher precision. Showing that more broadly needs
+   labelled findings on more projects. The natural place to start is the 87 findings that only one
+   of the two gates blocks.
 
 ## Limitations
 
@@ -299,7 +399,9 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
   one project.
 - The boundary rule experiment used a test set selected from the main study and a weighted
   extrapolation to all 295 findings.
-- The precision check covers one C project with hand labels and one pass per prompt.
+- The precision checks cover one C project with hand labels and one pass per prompt or gate.
+- The severity baseline is one prompt, without tools. Another wording or code access could change
+  its stability and what it blocks.
 
 ## Cost
 
@@ -313,7 +415,8 @@ All model calls went through OpenRouter.
 | Precision check on tinyproxy (3 runs × 2 prompts) | $0.50 |
 | Fair comparison (102 findings × 5 × 2 prompts) | $3.42 |
 | Without rule 2 (15 findings × 5) | $0.23 |
-| **Total** | **$10.35** |
+| Severity baseline (295 findings × 5, tinyproxy 3 runs) | $0.61 |
+| **Total** | **$10.96** |
 
 The earlier tinyproxy stability runs used here for the counter-check analysis cost $4.63 on
 2026-12-16 and are not included.
@@ -333,3 +436,6 @@ The earlier tinyproxy stability runs used here for the counter-check analysis co
   counter-check verdict, the damage labels, or both differ.
 - **Boundary rules:** the five rules were inserted after the trigger class list in
   `prompts/damage.md` of 0.11.0, and the binary was rebuilt.
+- **Severity baseline:** one chat completion per unrefuted finding, with the prompt and the code
+  excerpt described in the baseline section, and without tools. A finding blocks when the answer is
+  high or critical.
