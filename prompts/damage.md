@@ -43,14 +43,20 @@ occur:
   usual behaviour of peers and services: a client that disconnects, a single
   timeout, a malformed or empty input file, a race under ordinary load. Rare is
   fine: an input few users give is still normal use.
+- accepted_misconfiguration: an operator sets an invalid value that the program
+  should reject, and it accepts the value without an error or a warning and
+  goes on with something other than what was meant: a port number that wraps
+  around, a setting line cut off at a buffer limit, a mask out of range that is
+  read as another one. The operator has no way to notice.
 - environment_fault: the machine or the operating system fails: a full disk, an
   I/O error, a file-descriptor or process limit, or memory running out for an
   allocation whose size the input sets.
 - dependency_outage: a service the code depends on is down, or overloaded beyond
   what its client retries: an unreachable database, throttling that outlasts
   the SDK's own retries.
-- misconfiguration: an operator sets an invalid or unusual value: a bad pattern
-  in a setting, a missing environment variable, a wrong path.
+- misconfiguration: an operator sets an invalid or unusual value, and the
+  program reports it or the value is one it accepts by design: a bad pattern in
+  a setting, a missing environment variable, a wrong path.
 - contrived: only a programmer error, a broken internal invariant, a value the
   API never returns, a call that cannot fail with these arguments, or a failed
   allocation of a fixed or small size sets it off.
@@ -64,6 +70,15 @@ A call that fails only on invalid arguments (EFAULT, EINVAL for an argument the
 code fixes), or a call that the same code just made successfully with the same
 arguments, is contrived: reading the system clock, for example, does not fail.
 Name the errno and say why this call can return it here.
+
+Classify the defect, not only the trigger the finding names. A finding may name
+an unlikely trigger — a failed allocation of a small size, a call that cannot
+fail here — while the same faulty handling is also reached in a realistic way:
+a read error, a short read, a peer that closes, an input or a setting a user
+can give. Look for the most ordinary trigger that reaches the same faulty code
+and classify that one, with the consequence it has. Stay with the code the
+finding reports: a different defect elsewhere is not yours to classify, and if
+no realistic trigger reaches it, keep the one the finding names.
 
 Data is only lost or corrupted if somebody needs it afterwards. A cache, a lock
 record, a time stamp, a temporary file or any other state the program recreates

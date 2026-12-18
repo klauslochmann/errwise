@@ -221,16 +221,20 @@ impl Damage {
 
     /// What has to happen for a defect to fire, as the damage pass classifies
     /// it, in the order the prompt ranks them: the most ordinary first.
-    pub const TRIGGER_CLASSES: [&'static str; 5] = [
+    pub const TRIGGER_CLASSES: [&'static str; 6] = [
         "normal_use",
+        "accepted_misconfiguration",
         "environment_fault",
         "dependency_outage",
         "misconfiguration",
         "contrived",
     ];
 
-    /// The trigger classes that may block without a rule file adding more.
-    pub const DEFAULT_BLOCKING_TRIGGERS: [&'static str; 1] = ["normal_use"];
+    /// The trigger classes that may block without a rule file adding more:
+    /// ordinary use, and an invalid setting the program takes without a word,
+    /// which the operator cannot notice.
+    pub const DEFAULT_BLOCKING_TRIGGERS: [&'static str; 2] =
+        ["normal_use", "accepted_misconfiguration"];
 
     /// Whether the category names real damage: a built-in one of
     /// [`Self::DAMAGING`], or one a rule file added. The damage pass only

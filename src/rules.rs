@@ -1015,6 +1015,22 @@ blocking_triggers: {triggers}
         assert!(format!("{error:#}").contains("duplicate"), "{error:#}");
     }
 
+    /// An invalid setting the program takes without a word blocks by default;
+    /// one it reports, or a value it accepts by design, does not.
+    #[test]
+    fn an_accepted_misconfiguration_blocks_by_default() {
+        assert!(BlockingTriggers::allows(
+            &[],
+            "accepted_misconfiguration",
+            "src/conf.c"
+        ));
+        assert!(!BlockingTriggers::allows(
+            &[],
+            "misconfiguration",
+            "src/conf.c"
+        ));
+    }
+
     #[test]
     fn blocking_triggers_widen_only_the_files_they_govern() {
         let dir = tempfile::tempdir().unwrap();
