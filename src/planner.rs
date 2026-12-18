@@ -14,8 +14,7 @@
 //!
 //! The state is not kept: a plan is not written to an artefact another run reads
 //! back. Two runs of the same commit may group differently, which makes them
-//! independent samples — and is why a repo-wide *review*, as opposed to an
-//! exploration, would have to revisit this.
+//! independent samples.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

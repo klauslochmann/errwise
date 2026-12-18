@@ -18,6 +18,11 @@
   names an unlikely trigger (a failed small allocation) but a realistic one (a read error, a short
   read, a closed peer) reaches the same faulty handling, it classifies the realistic one.
 
+### Removed
+
+- `errwise exploration`, deprecated since 0.9.1. Run `errwise review repo|diff` without `--rules`
+  and curate its `findings.json`; `curate` still reads an older `exploration.json`.
+
 ## 0.10.0 — 2026-12-17
 
 ### Changed — the gate

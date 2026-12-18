@@ -15,7 +15,7 @@ use crate::model::{Finding, ReviewInput, ScoredReport};
 use crate::providers::{
     ProviderEndpoint, ProviderError, ProviderErrorKind, ReviewProvider, SamplingOptions,
 };
-use crate::scope::{PromptPhase, ReviewPrompt, ReviewScope};
+use crate::scope::{ReviewPrompt, ReviewScope};
 use crate::source::{GitSource, Source, WorktreeSource};
 use crate::units::{plan as pack_units, FileEntry, Unit, UnitMode, UnitPlan, UnitReach};
 use crate::usage::UsageTotals;
@@ -169,86 +169,6 @@ pub use multi::{
     MultiRunReport, RunSummary,
 };
 
-/// What a run writes into its output directory.
-///
-/// `Gate` is a check: its findings artefacts, SARIF included, are what a PR
-/// check consumes. `Diagnosis` is a run that is *not* a check — an exploration —
-/// and it leaves the SARIF out, so the output cannot be wired into a scanner by
-/// accident. The remaining artefacts stay as the record of what the run did.
-/// See `docs/Legacy/rule-lifecycle.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ArtefactMode {
-    #[default]
-    Gate,
-    Diagnosis,
-}
-
-impl ArtefactMode {
-    /// Whether the run writes the SARIF a CI scanner reads.
-    pub fn writes_sarif(self) -> bool {
-        matches!(self, Self::Gate)
-    }
-}
-
-/// The configuration the shared kernel needs: where the tree is, what to
-/// select, how to run a turn, and where to write. No decision — no rules, no
-/// gate, no baseline, no artefact mode. The exploration passes one of these to
-/// the driver; the review keeps the same settings and adds the gate beside them.
-#[derive(Debug, Clone)]
-pub struct KernelOptions {
-    pub repo: PathBuf,
-    pub mode: ReviewMode,
-    /// Which prompt/schema/policy profile this run uses. `None` means the
-    /// stable default (`error-handling`); `Some` is an explicit user choice.
-    pub scope: Option<ReviewScope>,
-    pub extend_prompt: Option<PathBuf>,
-    pub output_dir: PathBuf,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub max_file_bytes: usize,
-    pub context_lines: usize,
-    /// Confine the read-only tools to the files under review. Off by default;
-    /// on, a `read` outside the listed files is refused.
-    pub strict: bool,
-    pub sampling: SamplingOptions,
-    pub max_steps: usize,
-    /// The adversarial counter-check the run applies to its findings.
-    pub refute: RefuteOptions,
-    /// How a repo-wide run forms its units. `off` keeps the single turn over
-    /// everything; see `docs/Legacy/repo-units.md`.
-    pub units: UnitPlan,
-}
-
-impl KernelOptions {
-    /// These settings as the driver's `ReviewOptions`, with no decision
-    /// attached: no rules, no gate, no baseline, and the diagnosis artefact.
-    pub fn without_gate(&self) -> ReviewOptions {
-        ReviewOptions {
-            repo: self.repo.clone(),
-            mode: self.mode.clone(),
-            scope: self.scope,
-            extend_prompt: self.extend_prompt.clone(),
-            output_dir: self.output_dir.clone(),
-            include: self.include.clone(),
-            exclude: self.exclude.clone(),
-            max_file_bytes: self.max_file_bytes,
-            context_lines: self.context_lines,
-            strict: self.strict,
-            sampling: self.sampling.clone(),
-            max_steps: self.max_steps,
-            refute: self.refute.clone(),
-            verify: VerifyOptions::default(),
-            damage: DamageOptions::default(),
-            units: self.units.clone(),
-            phase: PromptPhase::Exploration,
-            artefacts: ArtefactMode::Diagnosis,
-            rules: None,
-            baseline_path: None,
-            baseline_aware: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub repo: PathBuf,
@@ -256,15 +176,10 @@ pub struct ReviewOptions {
     /// Which prompt/schema/policy profile this run uses. `None` means the
     /// stable default (`error-handling`); `Some` is an explicit user choice.
     pub scope: Option<ReviewScope>,
-    /// Which phase's prompt this run sends. `Review` unless the caller is an
-    /// exploration, which sends the scope's exploration prompt instead.
-    pub phase: PromptPhase,
     /// Optional prompt extension appended after the built-in prompt of the
     /// scope. Used for language-specific or project-specific review rules.
     pub extend_prompt: Option<PathBuf>,
     pub output_dir: PathBuf,
-    /// What this run writes. `Gate` unless the caller says otherwise.
-    pub artefacts: ArtefactMode,
     /// The rule file this run applies, when the caller gave one. `None` means
     /// the run reviews with the built-in prompt alone.
     pub rules: Option<crate::rules::LoadedRules>,
@@ -733,8 +648,7 @@ struct SelectedFile {
 
 /// The files of one run, and everything derived from the selection: the mode,
 /// the diff scope, the reach set, the source to read from, and the revision the
-/// counter-check keys its cache on. Shared by the review and the exploration,
-/// which differ only in what they do with the findings a run produces.
+/// counter-check keys its cache on.
 struct UnitSelection {
     selected: Vec<SelectedFile>,
     skipped: Vec<SkippedFile>,
@@ -994,8 +908,7 @@ fn select_unit(workspace: &Workspace, options: &ReviewOptions) -> Result<UnitSel
 }
 
 /// What one run's turn produced: the raw findings and the cost of the turn,
-/// with no policy applied. The review scores and gates it; the exploration
-/// records it as it stands.
+/// with no policy applied. The review scores and gates it.
 struct UnitTurn {
     raw: ReviewInput,
     infos: Vec<ReviewInfo>,
@@ -1078,13 +991,6 @@ impl<'a> Reviewer<'a> {
 
     pub async fn run(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
         self.run_with(options).await
-    }
-
-    /// A run that records the findings as they were reported. The exploration's
-    /// entry point on the shared driver; a review differs only by the rules it
-    /// attaches to each finding.
-    pub async fn run_unscored(&self, kernel: &KernelOptions) -> Result<ReviewOutcome> {
-        self.run_with(&kernel.without_gate()).await
     }
 
     pub(crate) async fn run_with(&self, options: &ReviewOptions) -> Result<ReviewOutcome> {
@@ -1525,8 +1431,7 @@ impl<'a> Reviewer<'a> {
         // The prompt is resolved once, here: the built-in one of the phase plus
         // the user's extension, if any. Everything that sends or hashes a prompt
         // uses this value, so what a run records is what it sent.
-        let prompt =
-            ReviewPrompt::load_for(profile, options.phase, options.extend_prompt.as_deref())?;
+        let prompt = ReviewPrompt::load(profile, options.extend_prompt.as_deref())?;
         // The rules are appended after the built-in prompt and after the user's
         // extension: they add to the contract, they never replace it.
         let prompt = match &options.rules {
@@ -2694,15 +2599,13 @@ fn write_run_report(
             &run.usage_total,
         ),
     )?;
-    if options.artefacts.writes_sarif() {
-        write_json(
-            &dir.join("results.sarif"),
-            &crate::report::sarif_with_usage(
-                crate::report::render_sarif(report, options.baseline_aware),
-                &run.usage_total,
-            ),
-        )?;
-    }
+    write_json(
+        &dir.join("results.sarif"),
+        &crate::report::sarif_with_usage(
+            crate::report::render_sarif(report, options.baseline_aware),
+            &run.usage_total,
+        ),
+    )?;
     write_json(&dir.join("run.json"), run)?;
     if let Some(diff) = baseline_diff {
         write_json(&dir.join("baseline-diff.json"), diff)?;
@@ -2873,37 +2776,13 @@ mod tests {
         assert_eq!(record["agreement_quorum"], true);
     }
 
-    #[test]
-    fn the_gateless_kernel_runs_in_the_exploration_phase() {
-        let kernel = KernelOptions {
-            repo: PathBuf::from("/tmp"),
-            mode: ReviewMode::Repo,
-            scope: None,
-            extend_prompt: None,
-            output_dir: PathBuf::from("/tmp"),
-            include: Vec::new(),
-            exclude: Vec::new(),
-            max_file_bytes: 200_000,
-            context_lines: 30,
-            strict: false,
-            sampling: SamplingOptions::default(),
-            max_steps: DEFAULT_MAX_STEPS,
-            refute: RefuteOptions::default(),
-            units: UnitPlan::off(),
-        };
-        assert_eq!(kernel.without_gate().phase, PromptPhase::Exploration);
-        assert_eq!(kernel.without_gate().artefacts, ArtefactMode::Diagnosis);
-    }
-
     fn test_options(repo: &Path, output: &Path) -> ReviewOptions {
         ReviewOptions {
             repo: repo.to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
-            phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
             output_dir: output.to_path_buf(),
-            artefacts: ArtefactMode::default(),
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],
@@ -3622,10 +3501,8 @@ mod tests {
             repo: repo.path().to_path_buf(),
             mode: ReviewMode::Repo,
             scope: None,
-            phase: crate::scope::PromptPhase::Review,
             extend_prompt: None,
             output_dir: output.path().to_path_buf(),
-            artefacts: ArtefactMode::default(),
             rules: None,
             baseline_path: None,
             include: vec!["**".into()],

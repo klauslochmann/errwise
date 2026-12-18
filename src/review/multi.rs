@@ -339,23 +339,6 @@ impl<'a> MultiReviewer<'a> {
         self.run_with(options).await
     }
 
-    /// The union without a rule file. The exploration's entry point on the
-    /// shared driver; a review differs only by the rules it attaches.
-    pub async fn run_unscored(
-        &self,
-        kernel: &crate::review::KernelOptions,
-        dedup: &DedupOptions,
-        runs: usize,
-    ) -> Result<MultiReviewOutcome> {
-        let options = MultiReviewOptions {
-            review: kernel.without_gate(),
-            runs,
-            dedup: dedup.clone(),
-            agreement: AgreementRule::default(),
-        };
-        self.run_with(&options).await
-    }
-
     async fn run_with(&self, options: &MultiReviewOptions) -> Result<MultiReviewOutcome> {
         let started = Instant::now();
         let output = options.review.output_dir.clone();
@@ -700,7 +683,6 @@ impl<'a> MultiReviewer<'a> {
             &run,
             baseline_diff.as_ref(),
             &run_runs,
-            options.review.artefacts,
             options.review.baseline_aware,
         )?;
         write_json(
@@ -1676,7 +1658,6 @@ fn write_union_artifacts(
     run: &MultiRunReport,
     baseline_diff: Option<&crate::baseline::BaselineDiff>,
     runs_seen: &BTreeMap<String, BTreeSet<usize>>,
-    artefacts: crate::review::ArtefactMode,
     baseline_aware: bool,
 ) -> Result<()> {
     write_json(&output.join("findings.raw.json"), union)?;
@@ -1712,15 +1693,13 @@ fn write_union_artifacts(
             &run.usage_total,
         ),
     )?;
-    if artefacts.writes_sarif() {
-        write_json(
-            &output.join("results.sarif"),
-            &crate::report::sarif_with_usage(
-                crate::report::render_sarif(report, baseline_aware),
-                &run.usage_total,
-            ),
-        )?;
-    }
+    write_json(
+        &output.join("results.sarif"),
+        &crate::report::sarif_with_usage(
+            crate::report::render_sarif(report, baseline_aware),
+            &run.usage_total,
+        ),
+    )?;
     Ok(())
 }
 
@@ -2443,26 +2422,6 @@ mod tests {
         repo
     }
 
-    /// The kernel an exploration runs on: the same options without the gate.
-    fn kernel_options(repo: &Path, output: &Path) -> crate::review::KernelOptions {
-        crate::review::KernelOptions {
-            repo: repo.to_path_buf(),
-            mode: ReviewMode::Repo,
-            scope: None,
-            extend_prompt: None,
-            output_dir: output.to_path_buf(),
-            include: vec!["**".into()],
-            exclude: crate::review::default_excludes(),
-            max_file_bytes: 200_000,
-            context_lines: 30,
-            strict: false,
-            sampling: SamplingOptions::default(),
-            max_steps: crate::review::DEFAULT_MAX_STEPS,
-            refute: crate::review::RefuteOptions::default(),
-            units: crate::units::UnitPlan::off(),
-        }
-    }
-
     fn multi_options(
         repo: &Path,
         output: &Path,
@@ -2474,10 +2433,8 @@ mod tests {
                 repo: repo.to_path_buf(),
                 mode: ReviewMode::Repo,
                 scope: None,
-                phase: crate::scope::PromptPhase::Review,
                 extend_prompt: None,
                 output_dir: output.to_path_buf(),
-                artefacts: crate::review::ArtefactMode::default(),
                 rules: Some(blocking_rules()),
                 baseline_path: None,
                 include: vec!["**".into()],
@@ -2850,46 +2807,6 @@ mod tests {
         );
     }
 
-    /// The exploration pipeline goes through the same path, so its inner runs
-    /// must not run the counter-check either.
-    #[tokio::test]
-    async fn an_exploration_run_does_not_run_the_counter_check() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let provider = ScriptedProvider::new(
-            vec![
-                payload(17, 19, "commit failure is swallowed"),
-                payload(17, 19, "commit failure is swallowed"),
-            ],
-            vec![],
-        )
-        .with_refutations(vec![
-            json!({"verdict": "stands", "reason": "the caller checks it"}),
-        ]);
-        let mut kernel = kernel_options(repo.path(), output.path());
-        kernel.refute.mode = crate::review::RefuteMode::All;
-        let outcome = MultiReviewer::new(&provider)
-            .run_unscored(
-                &kernel,
-                &DedupOptions {
-                    mode: DedupMode::Exact,
-                    ..DedupOptions::default()
-                },
-                2,
-            )
-            .await
-            .unwrap();
-        for (index, run) in outcome.runs.iter().enumerate() {
-            assert!(
-                run.run.refutation.is_off(),
-                "exploration run {} must not run the counter-check",
-                index + 1
-            );
-        }
-        assert_eq!(outcome.run.refutation.mode, "all");
-        assert_eq!(outcome.run.refutation.candidates, 1);
-    }
-
     #[tokio::test]
     async fn three_runs_produce_one_union_with_drifted_ranges_merged() {
         let repo = test_repo();
@@ -3116,44 +3033,6 @@ mod tests {
             }
             self.inner.round(incoming, tools)
         }
-    }
-    #[tokio::test]
-    async fn an_exploration_run_with_a_failed_unit_is_partial_and_keeps_its_findings() {
-        let repo = test_repo();
-        let output = tempfile::tempdir().unwrap();
-        let mut kernel = kernel_options(repo.path(), output.path());
-        // One file per unit, one at a time: `ledger.py`, then `payment.py`.
-        kernel.units = crate::units::UnitPlan {
-            mode: crate::units::UnitMode::Pack,
-            pack: crate::units::UnitOptions {
-                max_unit_bytes: 1_000_000,
-                max_files_per_unit: 1,
-            },
-            parallel: 1,
-            ..crate::units::UnitPlan::off()
-        };
-        let provider = FlakyProvider {
-            inner: ScriptedProvider::new(
-                vec![payload(17, 19, "commit failure is swallowed")],
-                vec![],
-            ),
-            calls: std::sync::Arc::new(std::sync::Mutex::new(0)),
-            // The first unit's first call: `ledger.py` fails.
-            fail_on: 1,
-        };
-        let outcome = MultiReviewer::new(&provider)
-            .run_unscored(&kernel, &DedupOptions::default(), 1)
-            .await
-            .unwrap();
-        // The run completed partly: it is not a failed run, it is a partial
-        // one, and the multi-run exits 2 for it.
-        assert_eq!(outcome.run.runs_completed, 1);
-        assert_eq!(outcome.run.runs_failed, 0);
-        assert_eq!(outcome.run.run_reports[0].status, "partial");
-        assert_eq!(outcome.run.exit_code, crate::EXIT_ERROR);
-        // The completed unit's finding survives into the union.
-        assert_eq!(outcome.report.findings.len(), 1);
-        assert_eq!(outcome.report.findings[0].path, "payment.py");
     }
 
     #[tokio::test]
