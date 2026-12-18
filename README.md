@@ -136,8 +136,11 @@ The same call classifies what sets the damage off:
 - `contrived`: only a programmer error, a value the API never returns, or a failed allocation of a
   small fixed size.
 
-By default only `normal_use` blocks. A rule file can let other classes block in its files, for example
-`blocking_triggers: [environment_fault]` for storage code, where a full disk loses user data.
+By default `normal_use` blocks, and `misconfiguration` blocks with `silent_failure`, `data_loss` or
+`data_corruption`: a bad setting that leaves a wrong result nobody notices. A crash or a hang on a
+bad setting shows itself and does not block. A rule file can let other classes block in its files,
+for example `blocking_triggers: [environment_fault]` for storage code, where a full disk loses user
+data.
 `review.md` shows the damage and the trigger of every finding, and marks damage that does not block
 because of its trigger.
 

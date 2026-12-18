@@ -65,6 +65,15 @@ code fixes), or a call that the same code just made successfully with the same
 arguments, is contrived: reading the system clock, for example, does not fail.
 Name the errno and say why this call can return it here.
 
+Classify the defect, not only the trigger the finding names. A finding may name
+an unlikely trigger — a failed allocation of a small size, a call that cannot
+fail here — while the same faulty handling is also reached in a realistic way:
+a read error, a short read, a peer that closes, an input or a setting a user
+can give. Look for the most ordinary trigger that reaches the same faulty code
+and classify that one, with the consequence it has. Stay with the code the
+finding reports: a different defect elsewhere is not yours to classify, and if
+no realistic trigger reaches it, keep the one the finding names.
+
 Data is only lost or corrupted if somebody needs it afterwards. A cache, a lock
 record, a time stamp, a temporary file or any other state the program recreates
 on demand is not data: losing or resetting it costs a recomputation, a retry or

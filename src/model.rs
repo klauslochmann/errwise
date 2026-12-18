@@ -188,7 +188,7 @@ pub struct Damage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_class: Option<String>,
     /// Whether the trigger class may block for this finding's file: the
-    /// default [`Damage::DEFAULT_BLOCKING_TRIGGERS`], plus what the rule files
+    /// defaults of [`Damage::blocks_by_default`], plus what the rule files
     /// governing the file add. A damaging category with a trigger that may
     /// not block does not block. True in a classification without a class.
     #[serde(default = "yes")]
@@ -231,6 +231,21 @@ impl Damage {
 
     /// The trigger classes that may block without a rule file adding more.
     pub const DEFAULT_BLOCKING_TRIGGERS: [&'static str; 1] = ["normal_use"];
+
+    /// The categories a `misconfiguration` trigger blocks with by default:
+    /// an invalid setting that leaves a wrong result or wrong data and reports
+    /// nothing, so the operator cannot notice. A crash or a hang on a bad
+    /// setting shows itself and does not block.
+    pub const MISCONFIGURATION_BLOCKING: [&'static str; 3] =
+        ["data_corruption", "data_loss", "silent_failure"];
+
+    /// Whether `category` with trigger `class` may block without a rule file:
+    /// a class of [`Self::DEFAULT_BLOCKING_TRIGGERS`], or `misconfiguration`
+    /// with a category of [`Self::MISCONFIGURATION_BLOCKING`].
+    pub fn blocks_by_default(category: &str, class: &str) -> bool {
+        Self::DEFAULT_BLOCKING_TRIGGERS.contains(&class)
+            || (class == "misconfiguration" && Self::MISCONFIGURATION_BLOCKING.contains(&category))
+    }
 
     /// Whether the category names real damage: a built-in one of
     /// [`Self::DAMAGING`], or one a rule file added. The damage pass only
@@ -688,6 +703,24 @@ mod tests {
             schema_sha256: "s".into(),
             usage: None,
         }
+    }
+
+    /// A bad setting blocks by default only where nobody can notice it: a
+    /// wrong result or wrong data, not a crash or a hang that shows itself.
+    #[test]
+    fn a_misconfiguration_blocks_by_default_only_when_it_stays_unnoticed() {
+        for category in ["silent_failure", "data_loss", "data_corruption"] {
+            assert!(Damage::blocks_by_default(category, "misconfiguration"));
+        }
+        for category in ["crash", "hang", "none"] {
+            assert!(!Damage::blocks_by_default(category, "misconfiguration"));
+        }
+        assert!(Damage::blocks_by_default("crash", "normal_use"));
+        assert!(!Damage::blocks_by_default(
+            "silent_failure",
+            "environment_fault"
+        ));
+        assert!(!Damage::blocks_by_default("silent_failure", "contrived"));
     }
 
     /// A finding nothing routed and nothing classified: no damage named, so it

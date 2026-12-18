@@ -493,9 +493,12 @@ mandatory, and it decides together with the category:
 | `misconfiguration` | an operator sets an invalid or unusual value: a bad pattern in a setting, a missing environment variable |
 | `contrived` | only a programmer error, a broken invariant, a value the API never returns, a call that cannot fail with these arguments, or a failed allocation of a fixed or small size |
 
-**Only `normal_use` blocks by default.** A damaging category with any other class is reported —
-`review.md` marks it `not blocking: trigger class` — and does not change the exit code. A project
-where another class is everyday adds it in a rule file, for the files the rule file governs:
+**Only `normal_use` blocks by default — and `misconfiguration` together with `silent_failure`,
+`data_loss` or `data_corruption`**: a bad setting that the program takes without a word and that
+leaves a wrong result, which the operator cannot notice. A crash or a hang on a bad setting shows
+itself and does not block. A damaging category with any other class is reported — `review.md`
+marks it `not blocking: trigger class` — and does not change the exit code. A project where
+another class is everyday adds it in a rule file, for the files the rule file governs:
 
 ```yaml
 kind: errwise-rules
