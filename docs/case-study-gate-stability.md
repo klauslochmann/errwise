@@ -1,7 +1,12 @@
 # How stable is errwise's gate when the findings are given, and how does it compare to a severity gate?
 
-A study on 15 projects in 7 languages, run with errwise 0.11.0 and Haiku on 2026-12-18 and 2026-12-19.
-It cost $10.96 in model calls.
+An engineering report on 15 projects in 7 languages, run with errwise 0.11.0 and Haiku on 2026-12-18
+and 2026-12-19. It cost $10.96 in model calls.
+
+This is an internal measurement to guide errwise's development, not a scientific study. There is no
+external ground truth: the precision figures rest on labels from a single labeller, the AI assistant
+that also ran the study, with no second labeller to check agreement. All runs used one model. Read
+the figures as indications, not as established results.
 
 ## Summary
 
@@ -15,12 +20,15 @@ It cost $10.96 in model calls.
   | severity | 0.92 | 0.77 | 0.30 |
 
   Stability, given the findings, is not what sets errwise's gate apart.
-- **The two gates block different findings.**
+- **The two gates block different findings, and neither is clearly more precise.**
   - Of the 57 and 66 findings that a majority of passes block, only 18 are the same.
-  - On tinyproxy, where every finding is labelled by hand, damage/trigger blocked 24 findings with
+  - On tinyproxy, where every finding is labelled, damage/trigger blocked 24 findings with
     precision 0.67, covering 9 distinct real defects. Severity blocked 12 with precision 0.58,
     covering 5.
-  - This is the difference that matters, but so far it rests on one project and one pass per gate.
+  - The 87 findings that only one gate blocks were labelled blind on the other 14 projects. Few of
+    them deserve a block under either gate: 5 of 39 for damage/trigger, 6 of 48 for severity.
+    Damage/trigger picks more findings that are practically unreachable (11 vs. 3).
+  - So the tinyproxy advantage does not carry over to the other projects.
 - **The gate decides the same way in 91% of cases.** That is the share of pairs of independent
   damage passes that reach the same block decision for the same finding: 295 findings, 5 passes each,
   15 projects. Fleiss' kappa is 0.73. Damage category and trigger class agree in 86% and 85% of the
@@ -43,9 +51,13 @@ It cost $10.96 in model calls.
   by making `dependency_outage` disappear (39 judgements → 1) and blocks about 30% more. That is a
   product decision, not a clarification. Without it the flip rate moved from 0.34 to 0.32.
 
+- **The `misconfiguration` trigger blocks mostly noise.** Of the findings blocked only by
+  damage/trigger, the 10 blocked through `misconfiguration` were none worth a block (4 minor, 6
+  practically unreachable).
+
 In one sentence: *given the same findings, errwise's gate and a plain severity gate are equally
-stable, about 9 decisions out of 10 the same; they differ in what they block, and on the one project
-with labels, damage/trigger blocked nearly twice as many real defects at higher precision.*
+stable, about 9 decisions out of 10 the same; they block different findings, and these figures do not
+show either one as more precise.*
 
 ## Question
 
@@ -279,6 +291,55 @@ The severity gate reads less code, but it is told the same thing a reviewer woul
 finding and its surroundings. A severity variant that can read further, as the damage pass does, was
 not tested.
 
+The severity prompt names the same kinds of damage that errwise treats as real (data loss, data
+corruption, crashes, hangs) and asks for "production use" or failures "users are likely to hit". It
+has no trigger classes, no `misconfiguration` rule and no counter-check of its own. The comparison
+therefore tests whether splitting the judgement into damage category and trigger class adds anything,
+not damage/trigger against a prompt that says nothing about damage.
+
+### Labels of the disputed findings
+
+The 87 findings that a majority of passes block under only one gate (39 damage/trigger, 48 severity)
+were labelled on the 14 projects other than tinyproxy.
+
+- **Blind:** the labeller saw the finding's message, suggestion, code and evidence, shuffled. The
+  gate, the damage answers, the severity answers and the counter-check verdict were hidden until all
+  87 had a label.
+- **Labeller:** the AI assistant that ran the study, not a human. It knew errwise's blocking
+  criterion, and earlier in the study it had looked at some of the wobbling findings.
+- **Criterion:** errwise's own. Labels:
+  - block: real damage in normal use;
+  - minor: a real defect with limited effect, or one that needs an I/O error, a full disk, a
+    database failure or on-disk corruption;
+  - theoretical: practically unreachable;
+  - false: not a defect.
+
+| Blocked only by | Findings | block | minor | theoretical | false |
+|---|---|---|---|---|---|
+| damage/trigger | 39 | 5 (13%) | 23 | 11 (28%) | 0 |
+| severity high+ | 48 | 6 (12%) | 38 | 3 (6%) | 1 |
+
+The findings blocked only by damage/trigger, by the trigger class most passes gave:
+
+| Trigger class | Findings | block | minor | theoretical |
+|---|---|---|---|---|
+| `normal_use` | 29 | 5 | 19 | 5 |
+| `misconfiguration` | 10 | 0 | 4 | 6 |
+
+What the two gates got right where they disagree:
+- **damage/trigger:** configuration files that cannot be read are skipped silently; archive entries
+  that cannot be read are dropped with exit status 0; streamed model output gets the literal text
+  `undefined`.
+- **severity:** server failures that exit with status 0; an error reply from a proxy that ends an
+  export as a success with a partial file; a crash on the first request when a supported setting is
+  on; a hang when a download fails part-way.
+
+Both lists are of the same kind. Most of what either gate blocks on its own is a real but limited
+defect.
+
+The labels lean towards errwise's criterion, which should favour damage/trigger. Even so,
+damage/trigger did not come out ahead.
+
 ## Follow-up: can sharper class boundaries reduce the wobble?
 
 ### The rules
@@ -384,10 +445,16 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
    should be decided as a product question and checked on labelled network defects, not adopted as a
    stability fix.
 4. errwise keeps the trigger classes of 0.11 unchanged; the boundary rules were not adopted.
-5. The case for damage/trigger has to be made on what it blocks. On tinyproxy it blocked nearly twice
-   as many real defects as the severity gate, at higher precision. Showing that more broadly needs
-   labelled findings on more projects. The natural place to start is the 87 findings that only one
-   of the two gates blocks.
+5. These measurements do not show damage/trigger to be more precise than a severity gate. On
+   tinyproxy it blocked more real defects. On the 87 disputed findings from the other projects, both
+   gates were equally weak, and damage/trigger blocked more findings that are practically unreachable.
+   What damage/trigger does offer is a stated reason for each decision: a damage category and a
+   trigger that a user can check and argue with. Whether that helps users was not measured.
+6. The `misconfiguration` trigger is a candidate for change. None of the 10 disputed findings it
+   blocked deserved a block.
+7. A claim that damage/trigger is better would need a different study: defects confirmed from
+   outside (for example from fix commits), human labellers with measured agreement, more than one
+   model, and recall as well as precision.
 
 ## Limitations
 
@@ -399,7 +466,11 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
   one project.
 - The boundary rule experiment used a test set selected from the main study and a weighted
   extrapolation to all 295 findings.
-- The precision checks cover one C project with hand labels and one pass per prompt or gate.
+- The precision checks cover one C project and one pass per prompt or gate, plus 87 disputed findings.
+  The 87 were labelled by an AI, not a human, by one labeller only, and against errwise's own criterion.
+  How much a second labeller would agree was not measured.
+- Nothing here measures recall: real defects that neither gate blocks, or that the review never
+  found, are outside the study.
 - The severity baseline is one prompt, without tools. Another wording or code access could change
   its stability and what it blocks.
 
