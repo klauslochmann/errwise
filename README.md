@@ -340,6 +340,8 @@ The full report is [docs/case-study-errwise.md](docs/case-study-errwise.md).
 - [docs/case-study-gate-stability.md](docs/case-study-gate-stability.md): how stable the gate's
   decision is when the findings are given, over 15 projects in 7 languages, compared with a plain
   severity gate.
+- [docs/case-study-specialised-reviewer.md](docs/case-study-specialised-reviewer.md): whether a
+  reviewer specialised on error handling is more stable than a general one, on 5 projects.
 - [docs/Legacy/](docs/Legacy/): earlier design notes and measurement campaigns. They describe how
   the design came about and may not match the current behaviour.
 
