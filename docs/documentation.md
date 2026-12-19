@@ -555,6 +555,11 @@ notes when `--rules` is given — and writes `findings.json`, `damage.json` and 
 `damage.jsonl` to `--output` (default `.errwise-damage`). It takes the same provider and `--damage-*`
 flags.
 
+How stable the decision is: with the findings held fixed, five damage passes per finding took the same
+block decision in 91% of the pairs over 15 projects in 7 languages (kappa 0.73). A plain severity
+prompt is as stable but blocks largely different findings. See
+[case-study-gate-stability.md](case-study-gate-stability.md).
+
 ## Verification with tests
 
 `errwise review … --verify-with-tests --unsafe` adds a last pass: for every finding the counter-check

@@ -337,6 +337,9 @@ The full report is [docs/case-study-errwise.md](docs/case-study-errwise.md).
   with every finding verified by hand.
 - [docs/case-study-errwise.md](docs/case-study-errwise.md): errwise reviewing its own code, with
   every finding verified and the real ones fixed.
+- [docs/case-study-gate-stability.md](docs/case-study-gate-stability.md): how stable the gate's
+  decision is when the findings are given, over 15 projects in 7 languages, compared with a plain
+  severity gate.
 - [docs/Legacy/](docs/Legacy/): earlier design notes and measurement campaigns. They describe how
   the design came about and may not match the current behaviour.
 
