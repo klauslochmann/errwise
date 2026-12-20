@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed — the gate
+
+- **The damage pass names the ordinary trigger and judges reported failures by what the user is
+  left with.** `prompts/damage.md` corrects four reasoning errors that kept block-worthy defects
+  from blocking: of several triggers it names the one met first in everyday use, not a descriptor
+  limit or a full disk; ordinary machine state (files, permissions, certificates, ports, settings)
+  is `normal_use`, not `environment_fault`; a reported failure is `none` only when the caller can
+  act on it; and the "non-zero exit is not a crash" exception covers one-job command-line programs,
+  not servers, daemons or request handlers. On 18 block-worthy defects the share of blocked
+  judgements rose from 57% to 78%; on 40 labelled minor or theoretical findings, 3 more were blocked
+  by majority. `docs/case-study-gate-stability.md` has the measurement. The trigger classes and
+  the gate rule are unchanged.
+
 ## 0.11.0 — 2026-12-18
 
 ### Changed — the gate

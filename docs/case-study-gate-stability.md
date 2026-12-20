@@ -433,6 +433,63 @@ the new one: two real hits fewer, within the noise of one pass per prompt.
 tinyproxy has hardly any network dependencies, so this check says nothing about the extra blocks rule
 2 causes.
 
+## Follow-up: why block-worthy defects are not blocked
+
+A later study (`case-study-specialised-reviewer.md`) found that the gate blocks only about half of the
+block-worthy defects the review finds. This follow-up reads the damage judgements of 18 block-worthy
+defects: 11 from the labelled disputed findings above and 7 from proxydetox. The damage category was
+mostly right. The defects were not blocked because the model reasoned about the trigger in four
+recurring, general ways:
+
+1. It named the most exotic trigger instead of the ordinary one: a file-descriptor limit or a full
+   disk instead of a port in use or a missing write permission.
+2. It called ordinary machine state an `environment_fault`, for example the content of the
+   platform's certificate store.
+3. In network software it called a single failed call to a service a `dependency_outage`.
+4. It called a failure `none` because an error was reported, although the program fails at its own
+   job on a valid request. It also applied the rule "a command-line program that exits non-zero is
+   not a crash" to a long-running proxy server.
+
+`prompts/damage.md` was changed to correct these as general guidance, not as patterns:
+
+- Of several triggers, name the one a user meets first in everyday use.
+- A machine whose state differs from what the code expects has not failed: files, permissions,
+  certificates, ports and settings vary, and meeting them is `normal_use`.
+- A reported failure is `none` only when the caller can act on it.
+- The command-line exception does not cover servers, daemons and request handlers.
+- Do not reach for a rarer trigger to get a severer category.
+
+Point 3 was tested as a separate variant (a single failed call in network software is
+`normal_use`), because it changes what errwise blocks. That is the product question raised by rule 2
+above.
+
+Test: the 18 block-worthy defects and 40 labelled control findings (minor or theoretical), drawn
+at random from the disputed findings and proxydetox. Haiku, `errwise damage`, refutation fixed to
+"stands", 3 passes per variant and 6 for the old prompt. The success criterion was fixed in advance:
+the block rate on block-worthy defects rises clearly above 56%, and at most 3 more control findings
+are blocked by majority.
+
+| Prompt | Block-worthy judgements blocked | Block-worthy defects blocked by majority (of 18) | Control findings blocked by majority (of 40) |
+|---|---|---|---|
+| 0.11.0 (6 passes) | 57% | 9 | 14 |
+| New wording without the last rule | 76% | 13 | 19 |
+| Same, plus the network rule | 83% | 15 | 20 |
+| **New wording (adopted)** | **78%** | **14** | **17** |
+
+- The adopted wording meets the criterion: 3 more control findings are blocked.
+- One of the 3 is a label error. The certificate-store panic in proxydetox was labelled minor here but
+  block in the later study, where it was checked against the library: the panic fires on any error
+  loading the store.
+- Another is a failed unlink of a temporary upload file in etherpad, which ends a server process through an
+  unhandled rejection. That block is defensible.
+- The network rule blocks 1 more block-worthy defect and 3 more control findings than the adopted
+  wording. It was not adopted.
+- Two block-worthy defects stay unblocked in every variant. Both are servers that exit 0 after an
+  error. The model keeps naming a descriptor limit on accept as the trigger and does not find the
+  bind failure at start-up. That is a search problem the wording does not reach.
+- The three new variants differ by less than the noise of 3 passes. Only the distance to the 0.11.0
+  prompt is clear.
+
 ## Conclusions
 
 1. Given fixed findings, the gate is stable for most findings: 91% agreement, kappa 0.73, the same
@@ -444,7 +501,10 @@ tinyproxy has hardly any network dependencies, so this check says nothing about 
    `dependency_outage` into `normal_use`, which changes what errwise blocks. If that is wanted, it
    should be decided as a product question and checked on labelled network defects, not adopted as a
    stability fix.
-4. errwise keeps the trigger classes of 0.11 unchanged; the boundary rules were not adopted.
+4. errwise keeps the trigger classes of 0.11 unchanged; the boundary rules were not adopted. The
+   wording of `prompts/damage.md` was later corrected for four general reasoning errors behind
+   missed blocks (see the follow-up). That raised the share of blocked block-worthy judgements from
+   57% to 78%, at the cost of 3 more blocked control findings out of 40.
 5. These measurements do not show damage/trigger to be more precise than a severity gate. On
    tinyproxy it blocked more real defects. On the 87 disputed findings from the other projects, both
    gates were equally weak, and damage/trigger blocked more findings that are practically unreachable.
@@ -488,6 +548,8 @@ All model calls went through OpenRouter.
 | Without rule 2 (15 findings × 5) | $0.23 |
 | Severity baseline (295 findings × 5, tinyproxy 3 runs) | $0.61 |
 | **Total** | **$10.96** |
+
+The follow-up on missed blocks (58 findings, 4 prompt variants, 15 passes in all) cost a further $2.47.
 
 The earlier tinyproxy stability runs used here for the counter-check analysis cost $4.63 on
 2026-12-16 and are not included.
