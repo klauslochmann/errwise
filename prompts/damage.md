@@ -19,8 +19,11 @@ when the defect fires:
 - crash: a realistic failure terminates the process, a worker or a long-running
   service, although it should have been reported or handled — above all a
   library that takes its host down, or a failure that never reaches a caller
-  who was ready to handle it. A command-line program that stops with an error
-  message and a non-zero exit status is not a crash.
+  who was ready to handle it. A command-line program that does one job and
+  stops with an error message and a non-zero exit status is not a crash. A
+  server, a daemon or a request handler is not such a program: when it exits,
+  or fails a valid request it should have answered, because its own code broke
+  on the ordinary path, that is a crash, even if an error is logged or returned.
 - silent_failure: the main result of the operation — what the user or the
   caller asked for — is wrong or incomplete, and nothing reports it: exit 0, Ok,
   a default value, an empty list, a half-done operation reported as done. Only
@@ -29,8 +32,11 @@ when the defect fires:
   program the exit status is the report: a failure that only prints a warning
   or an error to stderr and still exits 0 is a silent failure.
 - none: none of the above. A failure that is reported to the caller or the
-  user is none, and so is missing context, a poor message, or damage to a side
-  result only.
+  user is none when the caller can act on it — a bad input to fix, a service
+  to retry, a setting to correct — and so is missing context, a poor message,
+  or damage to a side result only. A report does not make the damage go away
+  when the program fails at its own job on a valid request: then classify what
+  the user is left with.
 - unsure: the code you can read is not enough to decide.
 
 When more than one category fits, take the first that fits in this order:
@@ -45,7 +51,10 @@ occur:
   fine: an input few users give is still normal use.
 - environment_fault: the machine or the operating system fails: a full disk, an
   I/O error, a file-descriptor or process limit, or memory running out for an
-  allocation whose size the input sets.
+  allocation whose size the input sets. A machine whose state differs from
+  what the code expects has not failed: the files, directories, permissions,
+  certificates, ports and settings found on real machines vary, and meeting
+  them is normal_use.
 - dependency_outage: a service the code depends on is down, or overloaded beyond
   what its client retries: an unreachable database, throttling that outlasts
   the SDK's own retries.
@@ -57,7 +66,10 @@ occur:
 
 When more than one class fits — a defect that a user input and a full disk can
 both set off — take the first in this order. Classify the trigger the damage
-category rests on.
+category rests on. Do not reach for a rarer trigger to get a severer category:
+when an ordinary trigger already does damage of one of the kinds above, report
+that trigger and that damage, even if a full disk or an I/O error at the same
+point would do more.
 
 The trigger must be reachable at this very point, not only listed in a manual.
 A call that fails only on invalid arguments (EFAULT, EINVAL for an argument the
@@ -70,7 +82,10 @@ an unlikely trigger — a failed allocation of a small size, a call that cannot
 fail here — while the same faulty handling is also reached in a realistic way:
 a read error, a short read, a peer that closes, an input or a setting a user
 can give. Look for the most ordinary trigger that reaches the same faulty code
-and classify that one, with the consequence it has. Stay with the code the
+and classify that one, with the consequence it has. When a call can fail for
+several reasons, ask which of them a user meets first in everyday use — not
+which one is the most dramatic or the easiest to name. A rare limit or an
+exhausted resource is seldom the first answer. Stay with the code the
 finding reports: a different defect elsewhere is not yours to classify, and if
 no realistic trigger reaches it, keep the one the finding names.
 
