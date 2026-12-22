@@ -779,7 +779,7 @@ another price. Without either, the line says `cost unknown`: Errwise keeps no pr
 ## GitHub Action
 
 `action.yml` installs the released binary (checksum verified), runs a review and exposes its exit
-code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `scope`,
+code. Inputs: `mode` (`diff`/`repo`), `base`, `head`, `provider`, `model`, `api-key`, `runs`, `agreement`, `scope`,
 `rules` (one file per line, `builtin:c` included), `damage-model`, `refute`, `refute-model`, `baseline`, `baseline-aware`, `include`,
 `exclude`, `errwise-version` and a few size limits; see [`action.yml`](../action.yml). A finding
 blocks when it does real damage (see [The gate](#the-gate)). `default-disposition` was removed in
