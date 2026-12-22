@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::git::GitRepo;
 
@@ -106,6 +107,46 @@ impl Workspace {
             Self::Git(repo) => repo.tracked_files(),
             Self::Plain(root) => walk(root),
         }
+    }
+
+    /// A digest over the paths and the contents of `files` as they are on disk,
+    /// so an answer about the code is not reused after an edit nobody has
+    /// committed. Files below `skip` are left out: an output directory inside
+    /// a plain tree changes with every run. A tracked file that was deleted, or
+    /// that is not a regular file, counts by its path and that fact alone.
+    pub fn content_digest(&self, files: &[String], skip: &Path) -> Result<String> {
+        let mut hasher = Sha256::new();
+        for file in files {
+            let path = self.root().join(file);
+            if path.starts_with(skip) {
+                continue;
+            }
+            hasher.update((file.len() as u64).to_le_bytes());
+            hasher.update(file.as_bytes());
+            let content = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {
+                    let mut handle = std::fs::File::open(&path)
+                        .with_context(|| format!("open {}", path.display()))?;
+                    let mut content = Sha256::new();
+                    std::io::copy(&mut handle, &mut content)
+                        .with_context(|| format!("read {}", path.display()))?;
+                    Some(content.finalize())
+                }
+                Ok(_) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()))
+                }
+            };
+            match content {
+                Some(digest) => {
+                    hasher.update([1]);
+                    hasher.update(digest);
+                }
+                None => hasher.update([0]),
+            }
+        }
+        Ok(format!("sha256:{:x}", hasher.finalize()))
     }
 }
 

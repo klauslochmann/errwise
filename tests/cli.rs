@@ -571,6 +571,59 @@ fn single_file_repo() -> tempfile::TempDir {
     dir
 }
 
+/// `errwise damage` reads the work tree, so its cache must not outlive an edit
+/// that was never committed — in a repository and in a plain directory, where
+/// the output directory may lie inside the tree.
+#[test]
+fn the_damage_command_does_not_reuse_an_answer_after_an_uncommitted_edit() {
+    for plain in [false, true] {
+        let repo = single_file_repo();
+        if plain {
+            std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let findings = scratch.path().join("findings.json");
+        std::fs::write(
+            &findings,
+            serde_json::json!({"findings": [{
+                "fingerprint": "payment.py:17-19", "path": "payment.py",
+                "line_start": 17, "line_end": 19, "message": "commit failure is swallowed",
+                "suggestion": null, "evidence": [], "confidence": 0.9
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let output = repo.path().join(".errwise-damage");
+        let calls = || {
+            let (url, _requests, _handle) = mock_server(damage_bodies("silent_failure").to_vec());
+            let run = errwise()
+                .args(["damage", "--provider", "openai", "--model", "gpt-5.1"])
+                .arg("--findings")
+                .arg(&findings)
+                .arg("--repo")
+                .arg(repo.path())
+                .arg("--output")
+                .arg(&output)
+                .env("ERRWISE_ENDPOINT_OPENAI", &url)
+                .env("OPENAI_API_KEY", "test-key")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.code(), Some(0), "plain={plain}: {stderr}");
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(output.join("damage.json")).unwrap())
+                    .unwrap();
+            summary["calls"].as_u64().unwrap()
+        };
+        assert_eq!(calls(), 2, "plain={plain}: the first run asks the model");
+        assert_eq!(calls(), 0, "plain={plain}: nothing changed");
+        let source = repo.path().join("payment.py");
+        let text = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(&source, format!("{text}\n# edited\n")).unwrap();
+        assert_eq!(calls(), 2, "plain={plain}: the file changed");
+    }
+}
+
 #[test]
 fn endpoint_override_and_extra_headers_reach_the_provider() {
     // Read first, then submit: the loop refuses a submission with nothing read

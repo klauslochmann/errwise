@@ -26,6 +26,16 @@
 - The action accepts `provider: anthropic` and `provider: google`; it rejected both.
 - The action has an `agreement` input (`any` or `majority`) for `--agreement`.
 
+### Fixed
+
+- `errwise damage` keys its cache on the content of the files, not on `HEAD` alone. After an edit
+  that was not committed, or any edit in a plain directory, it replayed the old answers when the
+  output directory or `--damage-cache` was reused. `errwise review` was not affected.
+- The answer schema of the damage pass (`schemas/damage.schema.json`) says the same as
+  `prompts/damage.md`: the exit status rule, servers and request handlers under `crash`, ordinary
+  machine state under `normal_use`, and small allocations under `contrived`. The model reads both.
+  The effect on the answers was not measured.
+
 ## 0.11.0 — 2026-12-18
 
 ### Changed — the gate
