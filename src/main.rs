@@ -1751,4 +1751,68 @@ mod tests {
             "no entry reported tokens, yet the line says: {line}"
         );
     }
+
+    /// The action repeats defaults and provider names of the command line, and
+    /// both have drifted from it before.
+    #[test]
+    fn action_matches_the_command_line() {
+        use clap::{CommandFactory, ValueEnum};
+
+        let action: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../action.yml")).unwrap();
+        let mut cli = Cli::command();
+        cli.build();
+        let review = cli
+            .find_subcommand("review")
+            .and_then(|review| review.find_subcommand("repo"))
+            .unwrap();
+        // `base` is left out: the action uses the repository's default branch.
+        for name in [
+            "head",
+            "provider",
+            "scope",
+            "output",
+            "runs",
+            "refute",
+            "unit-bytes",
+            "unit-files",
+            "unit-parallel",
+            "max-file-bytes",
+            "context-lines",
+        ] {
+            let flag = review
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(name))
+                .unwrap_or_else(|| panic!("no flag --{name}"));
+            assert_eq!(
+                action["inputs"][name]["default"].as_str(),
+                flag.get_default_values()[0].to_str(),
+                "default of `{name}`"
+            );
+        }
+
+        let run = action["runs"]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|step| step["id"].as_str() == Some("run"))
+            .unwrap();
+        let providers: Vec<String> = ProviderKind::value_variants()
+            .iter()
+            .map(|kind| kind.to_possible_value().unwrap().get_name().to_owned())
+            .collect();
+        let accepted = format!("case \"$INPUT_PROVIDER\" in {})", providers.join("|"));
+        assert!(
+            run["run"].as_str().unwrap().contains(&accepted),
+            "the action does not accept exactly {providers:?}"
+        );
+        for (kind, name) in ProviderKind::value_variants().iter().zip(&providers) {
+            let key = run["env"][kind.api_key_env()].as_str().unwrap_or_default();
+            assert!(
+                key.contains(&format!("inputs.provider == '{name}'")),
+                "{} is not set for {name}",
+                kind.api_key_env()
+            );
+        }
+    }
 }
