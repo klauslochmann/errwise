@@ -20,7 +20,7 @@ use errwise::{EXIT_ERROR, EXIT_OK};
     name = "errwise",
     version,
     about = "Error-handling and reliability review: an LLM observes, your rule file decides what blocks",
-    long_about = "Errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and gates on a rule file a human accepted.\nThe model names the rule a finding belongs to; the rule's disposition decides whether it blocks, and --default-disposition (blocking unless set) decides for findings no rule decides. There is no severity and no confidence gate.\nExit codes: 0 no blocking finding, 1 at least one, 2 a technical failure. Invalid submissions never pass silently."
+    long_about = "Errwise finds error-handling and reliability defects with an LLM, tries to refute every finding, and classifies the damage each remaining one does.\nA finding blocks when the rule it names carries a damage category, or when the damage pass finds real damage (data corruption, data loss, crash, hang, silent failure) with a trigger that may block: normal use by default. Rule files are optional. There is no severity and no confidence gate.\nExit codes: 0 no blocking finding, 1 at least one, 2 a technical failure. Invalid submissions never pass silently."
 )]
 struct Cli {
     #[command(subcommand)]
