@@ -34,7 +34,9 @@
 - The answer schema of the damage pass (`schemas/damage.schema.json`) says the same as
   `prompts/damage.md`: the exit status rule, servers and request handlers under `crash`, ordinary
   machine state under `normal_use`, and small allocations under `contrived`. The model reads both.
-  The effect on the answers was not measured.
+  The effect on the answers was not measured. Existing damage caches are asked again once.
+- `errwise --help` describes the gate as it is since 0.9.0: damage decides, and rule files are
+  optional. It still named the removed `--default-disposition`.
 
 ## 0.11.0 — 2026-12-18
 

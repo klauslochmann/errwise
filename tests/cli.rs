@@ -4074,6 +4074,17 @@ fn an_endless_prompt_extension_is_refused_at_the_cap() {
     );
 }
 
+/// The top-level help describes the gate as it is, not the setting 0.9 removed.
+#[test]
+fn the_help_does_not_name_removed_gate_settings() {
+    let output = errwise().arg("--help").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("damage"), "{help}");
+    assert!(!help.contains("disposition"), "{help}");
+    assert!(!help.contains("--damage-max"), "{help}");
+}
+
 /// errwise 0.9 removed `--default-disposition`, `--damage-max` and the rule
 /// field `default:`. Each fails before any model call, with a message that
 /// says what replaced it.
