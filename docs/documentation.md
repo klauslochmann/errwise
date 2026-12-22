@@ -492,9 +492,9 @@ which the damage pass offers first:
 | `data_loss` | data is afterwards gone, truncated, or never written although it should have been |
 | `data_corruption` | data is present but wrong — inconsistent, duplicated, failing its checksum — or a side effect is carried out twice |
 | `hang` | no progress, and nothing bounds it: an endless loop, a busy spin, a deadlock, a wait without a timeout, a retry without a limit |
-| `crash` | a realistic failure terminates the process, a worker or a service although it should have been reported — a library that takes its host down. A command-line program that stops with an error message and a non-zero exit is not a crash |
+| `crash` | a realistic failure terminates the process, a worker or a service although it should have been reported — a library that takes its host down. A command-line program that does one job and stops with an error message and a non-zero exit is not a crash; a server, a daemon or a request handler that exits or fails a valid request because its own code broke is one, even if an error is logged |
 | `silent_failure` | the main result the user or caller asked for is wrong or incomplete, and nothing reports it. A wrong diagnostic, display, status line or hint does not count. For a command-line program the exit status is the report: a warning on stderr with exit 0 is a silent failure |
-| `none` | none of these: the failure is reported, only context is missing, or only a side result suffers |
+| `none` | none of these: the failure is reported to someone who can act on it, only context is missing, or only a side result suffers |
 | `unsure` | the code the call could read is not enough to decide |
 
 Each answer names the trigger and the consequence in one sentence each. A write to a peer that has
@@ -509,7 +509,7 @@ mandatory, and it decides together with the category:
 
 | Trigger class | Meaning |
 | --- | --- |
-| `normal_use` | a valid input a user can give, the usual configuration, the usual behaviour of peers and services: a client that disconnects, one timeout, a malformed input file, a race under ordinary load. Rare inputs count |
+| `normal_use` | a valid input a user can give, the usual configuration, the usual behaviour of peers and services: a client that disconnects, one timeout, a malformed input file, a race under ordinary load, files, permissions, certificates and ports that differ from what the code expects. Rare inputs count |
 | `environment_fault` | the machine or the operating system fails: a full disk, an I/O error, a descriptor or process limit, or memory running out for an allocation whose size the input sets |
 | `dependency_outage` | a service the code depends on is down, or overloaded beyond what its client retries |
 | `misconfiguration` | an operator sets an invalid or unusual value: a bad pattern in a setting, a missing environment variable |

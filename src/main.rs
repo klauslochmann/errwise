@@ -1608,7 +1608,6 @@ async fn run(cli: Cli) -> Result<i32> {
                 .with_context(|| format!("parse {}", args.findings.display()))?;
             let workspace = errwise::workspace::Workspace::discover(&args.repo)?;
             let files = workspace.files()?;
-            let revision = workspace.head()?.unwrap_or_else(|| "worktree".into());
             let sampling = errwise::providers::sampling_from_env(
                 args.provider,
                 args.temperature,
@@ -1623,6 +1622,17 @@ async fn run(cli: Cli) -> Result<i32> {
             let provider = errwise::providers::make_provider(args.provider, model, sampling)?;
             std::fs::create_dir_all(&args.output)
                 .with_context(|| format!("create {}", args.output.display()))?;
+            // The cache is keyed on the content the model reads, not on `HEAD`
+            // alone: the call reads the work tree, uncommitted edits included.
+            let output = args
+                .output
+                .canonicalize()
+                .with_context(|| format!("resolve {}", args.output.display()))?;
+            let revision = format!(
+                "head={}:tree={}",
+                workspace.head()?.unwrap_or_default(),
+                workspace.content_digest(&files, &output)?
+            );
             args.damage.check_removed()?;
             let mut options = args.damage.options(true);
             if !args.rules.is_empty() {
