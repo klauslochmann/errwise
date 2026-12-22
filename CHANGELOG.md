@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- An agent skill, `skills/errwise/SKILL.md`: a coding agent runs `errwise` on the current changes,
+  checks and explains the findings, and fixes them on request.
+
 ## 0.12.0 — 2026-12-23
 
 ### Changed — the gate

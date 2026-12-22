@@ -205,6 +205,21 @@ crates.io, with Rust 1.96 or newer: `cargo install errwise`.
 There is also a GitHub Action ([action.yml](action.yml)); an example workflow is in
 [docs/examples/errwise-review.yml](docs/examples/errwise-review.yml).
 
+## Use it from a coding agent
+
+[skills/errwise/SKILL.md](skills/errwise/SKILL.md) is an agent skill on top of the binary: the agent
+runs `errwise` on your current changes, checks each blocking finding against the code, explains it,
+and fixes it when you ask. It needs `errwise` installed and a provider key. For Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/errwise
+curl -fsSL https://raw.githubusercontent.com/klauslochmann/errwise/master/skills/errwise/SKILL.md \
+  -o ~/.claude/skills/errwise/SKILL.md
+```
+
+Then ask it to "run errwise on my changes". To share the skill with a project, put the file in the
+repository's `.claude/skills/errwise/` instead.
+
 ## Try it in a minute
 
 The repository has a small payments module with three planted defects and a rule file with three
