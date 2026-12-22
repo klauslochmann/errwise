@@ -15,6 +15,17 @@
   by majority. `docs/case-study-gate-stability.md` has the measurement. The trigger classes and
   the gate rule are unchanged.
 
+### Changed — the GitHub Action
+
+- `unit-files` defaults to `0` (no cap), as the command line does since 0.7.0. The action still
+  passed 8, so a `mode: repo` run was split into more units than the same run on the command line.
+  Set `unit-files: "8"` to keep the old split.
+
+### Added
+
+- The action accepts `provider: anthropic` and `provider: google`; it rejected both.
+- The action has an `agreement` input (`any` or `majority`) for `--agreement`.
+
 ## 0.11.0 — 2026-12-18
 
 ### Changed — the gate

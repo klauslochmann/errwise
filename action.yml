@@ -19,7 +19,7 @@ inputs:
     required: false
     default: HEAD
   provider:
-    description: openai or openrouter
+    description: openai, openrouter, anthropic or google (the last two need errwise v0.6.2 or newer)
     required: false
     default: openai
   model:
@@ -53,6 +53,10 @@ inputs:
     description: Independent reviews to merge; 1 is the cheapest
     required: false
     default: "3"
+  agreement:
+    description: How many runs must report a finding before it may block (any or majority); empty means the errwise default, any since v0.11.0. Needs errwise v0.11.0 or newer
+    required: false
+    default: ""
   refute:
     description: Counter-check findings before reporting (all, blocking or off)
     required: false
@@ -89,7 +93,7 @@ inputs:
   unit-files:
     description: Most files in one unit when units are on; 0 means no cap
     required: false
-    default: "8"
+    default: "0"
   unit-parallel:
     description: Units in flight at once
     required: false
@@ -170,6 +174,8 @@ runs:
         ERRWISE_MODEL: ${{ inputs.model }}
         OPENAI_API_KEY: ${{ inputs.provider == 'openai' && inputs.api-key || '' }}
         OPENROUTER_API_KEY: ${{ inputs.provider == 'openrouter' && inputs.api-key || '' }}
+        ANTHROPIC_API_KEY: ${{ inputs.provider == 'anthropic' && inputs.api-key || '' }}
+        GEMINI_API_KEY: ${{ inputs.provider == 'google' && inputs.api-key || '' }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_BASE: ${{ inputs.base }}
         INPUT_HEAD: ${{ inputs.head }}
@@ -188,6 +194,7 @@ runs:
         INPUT_MAX_FILE_BYTES: ${{ inputs.max-file-bytes }}
         INPUT_CONTEXT_LINES: ${{ inputs.context-lines }}
         INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_AGREEMENT: ${{ inputs.agreement }}
         INPUT_REFUTE: ${{ inputs.refute }}
         INPUT_REFUTE_MODEL: ${{ inputs.refute-model }}
         INPUT_DAMAGE_CATEGORY: ${{ inputs.damage-category }}
@@ -195,8 +202,9 @@ runs:
       run: |
         set -uo pipefail
         case "$INPUT_MODE" in diff|repo) ;; *) echo "mode must be diff or repo" >&2; exit 2 ;; esac
-        case "$INPUT_PROVIDER" in openai|openrouter) ;; *) echo "provider must be openai or openrouter" >&2; exit 2 ;; esac
+        case "$INPUT_PROVIDER" in openai|openrouter|anthropic|google) ;; *) echo "provider must be openai, openrouter, anthropic or google" >&2; exit 2 ;; esac
         case "$INPUT_SCOPE" in error-handling|reliability|all) ;; *) echo "scope must be error-handling, reliability or all" >&2; exit 2 ;; esac
+        case "$INPUT_AGREEMENT" in ""|any|majority) ;; *) echo "agreement must be any or majority" >&2; exit 2 ;; esac
         case "$INPUT_REFUTE" in all|blocking|off) ;; *) echo "refute must be all, blocking or off" >&2; exit 2 ;; esac
         if [[ -n "$INPUT_DEFAULT_DISPOSITION" ]]; then
           echo "default-disposition was removed in errwise v0.9.0: a finding blocks when its rule or the damage pass names real damage (data_corruption, data_loss, crash, hang, silent_failure). Remove the input" >&2; exit 2
@@ -212,6 +220,7 @@ runs:
         # action keeps working with an `errwise-version` that predates them.
         # Only for an older errwise-version: v0.9.0 always classifies damage.
         [[ "$INPUT_DAMAGE_CATEGORY" != "true" ]] || args+=(--damage-category)
+        [[ -z "$INPUT_AGREEMENT" ]] || args+=(--agreement "$INPUT_AGREEMENT")
         [[ -z "$INPUT_DAMAGE_MODEL" ]] || args+=(--damage-model "$INPUT_DAMAGE_MODEL")
         [[ -z "$INPUT_REFUTE_MODEL" ]] || args+=(--refute-model "$INPUT_REFUTE_MODEL")
         if [[ "$INPUT_MODE" == "diff" ]]; then
